@@ -1,0 +1,26 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>115Pad 网页投屏</title>
+<style>
+    body {
+        width: 280px;
+        margin: 0;
+        padding: 14px;
+        background: #141418;
+        color: #eee;
+        font: 13px/1.65 system-ui, -apple-system, sans-serif;
+    }
+    h3 { margin: 0 0 8px; font-size: 15px; }
+    p { margin: 0 0 8px; color: rgba(255, 255, 255, .72); }
+    b { color: #fff; }
+    #status { margin-top: 10px; font-size: 12px; }
+    .ok { color: #8fd19e; }
+    .bad { color: #ff9a9a; }
+    .hint { color: rgba(255, 255, 255, .4); font-size: 11px; }
+</style>
+<h3>115Pad 网页投屏</h3>
+<p>网页开始播放后，点页面右侧的 <b>「投屏 · N」</b>，选一个地址就能投。</p>
+<p>投屏才需要 115pad 开着（后台也行）；第一次投屏前先在 115pad 里投过一次，让它记住电视。</p>
+<p class="hint">投屏接口：127.0.0.1:47891（只绑回环，局域网访问不到）。</p>
+<div id="status">正在检查 115pad…</div>
+<script src="popup.js"></script>
