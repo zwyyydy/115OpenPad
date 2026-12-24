@@ -216,5 +216,9 @@ class NfoMergerTest {
     @Test
     fun manualEditInvalidExistingReturnsNull() {
         assertNull(NfoMerger.replaceManaged("not xml", "<movie><title>x</title></movie>"))
+        // 真实形状的畸形 nfo（实测 abc-123：actor 开 9 闭 10，多余闭合标签）同样解析失败；
+        // 手动编辑对这类片不再中止，改为按表单内容整份替换（旧文件在回收站可还原）
+        val malformed = "<movie><title>x</title><actor><name>a</name></actor></actor><year>2020</year></movie>"
+        assertNull(NfoMerger.replaceManaged(malformed, "<movie><title>y</title></movie>"))
     }
 }

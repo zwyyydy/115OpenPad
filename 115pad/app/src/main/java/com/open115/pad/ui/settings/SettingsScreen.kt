@@ -9,6 +9,8 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.material3.Button
@@ -18,6 +20,7 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -36,8 +39,6 @@ import androidx.compose.material.icons.outlined.ChevronRight
 import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.ExpandLess
 import androidx.compose.material.icons.outlined.Info
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Surface
@@ -48,6 +49,7 @@ import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.LinearProgressIndicator
@@ -60,6 +62,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
@@ -86,11 +89,14 @@ import androidx.compose.ui.unit.sp
 import androidx.core.content.FileProvider
 import coil.compose.SubcomposeAsyncImage
 import com.open115.pad.AppContainer
+import com.open115.pad.data.DoubleTapAction
+import com.open115.pad.data.FileItem
 import com.open115.pad.data.ImageUrlResolver
 import com.open115.pad.data.OpenApi
 import com.open115.pad.data.BackupKind
 import com.open115.pad.data.BackupManager
 import com.open115.pad.data.BackupPrefs
+import com.open115.pad.data.BackupProgress
 import com.open115.pad.data.StartPage
 import com.open115.pad.data.ThemeMode
 import com.open115.pad.data.UserInfo
@@ -105,6 +111,9 @@ import com.open115.pad.ui.theme.AppColors
 import com.open115.pad.ui.theme.AppSlider
 import com.open115.pad.ui.theme.SectionHeader
 import com.open115.pad.ui.theme.AppSwitch
+import com.open115.pad.ui.theme.AppRadius
+import com.open115.pad.ui.theme.liquidGlass
+import com.open115.pad.ui.theme.LiquidTopBar
 import com.open115.pad.util.AppLog
 import com.open115.pad.util.Format
 import kotlinx.coroutines.CoroutineScope
@@ -149,17 +158,10 @@ fun UserInfoCard(modifier: Modifier = Modifier, api: OpenApi? = null, full: Bool
         }
     }
 
-    // 壁纸激活时用户卡玻璃化（跟随"卡片不透明度"设置）；未激活保持 M3 默认实底
-    val glass = com.open115.pad.ui.theme.LocalWallpaperGlass.current
-    Card(
-        modifier = modifier.fillMaxWidth(),
-        colors = CardDefaults.cardColors(
-            containerColor = if (glass.active) {
-                com.open115.pad.ui.theme.AppColors.Card.copy(alpha = glass.cardAlpha)
-            } else {
-                MaterialTheme.colorScheme.surfaceContainerHighest
-            },
-        ),
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .liquidGlass(RoundedCornerShape(16.dp), elevation = 8.dp),
     ) {
         when {
             loading && info == null -> Box(
@@ -169,7 +171,7 @@ fun UserInfoCard(modifier: Modifier = Modifier, api: OpenApi? = null, full: Bool
 
             info != null -> {
                 val u = info!!
-                Column(Modifier.padding(16.dp)) {
+                Column(Modifier.fillMaxWidth().padding(16.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         SubcomposeAsyncImage(
                             model = u.avatar,
@@ -236,12 +238,20 @@ fun SettingsScreen(container: AppContainer) {
     /** 手机模式下是否已点进某个分类。平板两栏同屏，不需要这个状态 */
     var phoneOpened by rememberSaveable { mutableStateOf(false) }
     var showEditAppId by remember { mutableStateOf(false) }
+    var showWebSession by remember { mutableStateOf(false) }
     var showEditDanmuApi by remember { mutableStateOf(false) }
-    var showEditDanmuBlocklist by remember { mutableStateOf(false) }
+    /** 非 null = 正在选"要恢复哪个版本的备份" */
+    var restorePickerKind by remember { mutableStateOf<BackupKind?>(null) }
     var clientId by remember { mutableStateOf("") }
+
+    /** 网页会话（云解压/目录树）：独立于开放平台令牌 */
+    val webCookies by container.session.webSessionFlow.collectAsState(initial = null)
 
     val speedBoost by container.playerPrefs.speedBoost.collectAsState(initial = 2.5f)
     val seekSeconds by container.playerPrefs.seekSeconds.collectAsState(initial = 10)
+    val dtLeft by container.playerPrefs.doubleTapLeftAction.collectAsState(initial = DoubleTapAction.REWIND)
+    val dtMiddle by container.playerPrefs.doubleTapMiddleAction.collectAsState(initial = DoubleTapAction.PLAY_PAUSE)
+    val dtRight by container.playerPrefs.doubleTapRightAction.collectAsState(initial = DoubleTapAction.FORWARD)
     val miniProgress by container.playerPrefs.alwaysShowMiniProgress.collectAsState(initial = true)
     val rememberBrightness by container.playerPrefs.rememberBrightness.collectAsState(initial = true)
     val playerCacheEnabled by container.playerPrefs.cacheEnabled.collectAsState(initial = true)
@@ -255,19 +265,28 @@ fun SettingsScreen(container: AppContainer) {
     val showSpecBadge by container.playerPrefs.showSpecBadge.collectAsState(initial = true)
     /** 列表里的视频预览条开关（文件页那套缓存照旧，只是显示与否） */
     val videoStrip by container.filesPrefs.videoStrip.collectAsState(initial = true)
+    val newMarkEnabled by container.filesPrefs.newMarkEnabled.collectAsState(initial = false)
     val subtitleTextSize by container.playerPrefs.subtitleTextSize.collectAsState(initial = 18f)
     val subtitleBottomPercent by container.playerPrefs.subtitleBottomPercent.collectAsState(initial = 0)
     val softwareDecode by container.playerPrefs.softwareDecode.collectAsState(initial = false)
     val labFilterEnabled by container.playerPrefs.labFilterEnabled.collectAsState(initial = false)
+    val labVideoReplaceEnabled by container.filesPrefs.videoReplaceEnabled.collectAsState(initial = false)
+    val labVideoReplaceTags by container.filesPrefs.videoReplaceTags.collectAsState(initial = "")
+    // 弹幕只留总开关与源地址；观感参数（显示区域/密度/字号/不透明度/速度/缓存/屏蔽词）
+    // 全在播放器的弹幕面板里调（设置页不再重复一份 —— 之前 8 行双份维护是排版乱的大头）
     val labDanmuEnabled by container.playerPrefs.labDanmuEnabled.collectAsState(initial = false)
     val labDanmuApi by container.playerPrefs.labDanmuApi.collectAsState(initial = "")
-    val labDanmuArea by container.playerPrefs.labDanmuArea.collectAsState(initial = 50)
-    val labDanmuTextSize by container.playerPrefs.labDanmuTextSize.collectAsState(initial = 16f)
-    val labDanmuOpacity by container.playerPrefs.labDanmuOpacity.collectAsState(initial = 1f)
-    val labDanmuScroll by container.playerPrefs.labDanmuScroll.collectAsState(initial = 1f)
-    val labDanmuBlocklist by container.playerPrefs.labDanmuBlocklist.collectAsState(initial = "")
-    val labDanmuDensity by container.playerPrefs.labDanmuDensity.collectAsState(initial = 100)
-    val labDanmuCacheDays by container.playerPrefs.labDanmuCacheDays.collectAsState(initial = 7)
+    // API 访问统计（实验室）：tick 每秒跳一次，让摘要随滚动窗口更新，但不会每请求重组整页
+    val apiStatsEnabled by container.appPrefs.apiAccessStatsEnabled.collectAsState(initial = false)
+    val apiStatsTick by container.apiAccessStats.tick.collectAsState(initial = 0L)
+    val apiSnapshots by container.apiAccessStats.snapshots.collectAsState(initial = emptyList())
+    val apiStatsSummary = remember(apiStatsEnabled, apiStatsTick) {
+        if (apiStatsEnabled) container.apiAccessStats.summaryText()
+        else "开关关闭时不记录；打开后按接口类型统计 1/30/60 分钟调用次数。"
+    }
+    val apiStatsSnapshot = remember(apiStatsEnabled, apiSnapshots) {
+        container.apiAccessStats.snapshotListText()
+    }
     val autoSubmitClipboard by container.downloadPrefs.autoSubmitClipboardDownload
         .collectAsState(initial = false)
     val startPage by container.appPrefs.startPage.collectAsState(initial = StartPage.FILES)
@@ -277,7 +296,6 @@ fun SettingsScreen(container: AppContainer) {
     val wallpaperBlur by container.appPrefs.wallpaperBlur.collectAsState(initial = 0.3f)
     val glassCardAlpha by container.appPrefs.glassCardAlpha.collectAsState(initial = 0.78f)
     val glassGapDp by container.appPrefs.glassGapDp.collectAsState(initial = 8)
-    val glassRadiusDp by container.appPrefs.glassRadiusDp.collectAsState(initial = 14)
     val mediaCacheEnabled by container.mediaPrefs.cacheEnabled.collectAsState(initial = true)
     val mediaCacheMaxMb by container.mediaPrefs.cacheMaxMb
         .collectAsState(initial = com.open115.pad.data.media.MediaPrefs.DEFAULT_MAX_MB)
@@ -493,6 +511,9 @@ fun SettingsScreen(container: AppContainer) {
         playerSection(
             speedBoost = speedBoost,
             seekSeconds = seekSeconds,
+            dtLeft = dtLeft,
+            dtMiddle = dtMiddle,
+            dtRight = dtRight,
             miniProgress = miniProgress,
             rememberBrightness = rememberBrightness,
             softwareDecode = softwareDecode,
@@ -500,11 +521,22 @@ fun SettingsScreen(container: AppContainer) {
             subtitleBottomPercent = subtitleBottomPercent,
             onSpeedBoost = { v -> scope.launch { container.playerPrefs.setSpeedBoost((v / 0.5f).roundToInt() * 0.5f) } },
             onSeekSeconds = { sec -> scope.launch { container.playerPrefs.setSeekSeconds(sec) } },
+            onDtLeft = { a -> scope.launch { container.playerPrefs.setDoubleTapLeftAction(a) } },
+            onDtMiddle = { a -> scope.launch { container.playerPrefs.setDoubleTapMiddleAction(a) } },
+            onDtRight = { a -> scope.launch { container.playerPrefs.setDoubleTapRightAction(a) } },
             onMiniProgress = { v -> scope.launch { container.playerPrefs.setAlwaysShowMiniProgress(v) } },
             onRememberBrightness = { v -> scope.launch { container.playerPrefs.setRememberBrightness(v) } },
             onSoftwareDecode = { v -> scope.launch { container.playerPrefs.setSoftwareDecode(v) } },
             onSubtitleTextSize = { v -> scope.launch { container.playerPrefs.setSubtitleTextSize((v / 2).roundToInt() * 2f) } },
             onSubtitleBottomPercent = { v -> scope.launch { container.playerPrefs.setSubtitleBottomPercent((v / 5).roundToInt() * 5) } },
+            showClock = showClock,
+            showBattery = showBattery,
+            showNetSpeed = showNetSpeed,
+            showSpecBadge = showSpecBadge,
+            onShowClock = { v -> scope.launch { container.playerPrefs.setShowClock(v) } },
+            onShowBattery = { v -> scope.launch { container.playerPrefs.setShowBattery(v) } },
+            onShowNetSpeed = { v -> scope.launch { container.playerPrefs.setShowNetSpeed(v) } },
+            onShowSpecBadge = { v -> scope.launch { container.playerPrefs.setShowSpecBadge(v) } },
         ),
         uiSection(
             themeMode = themeMode,
@@ -514,7 +546,6 @@ fun SettingsScreen(container: AppContainer) {
             wallpaperBlur = wallpaperBlur,
             glassCardAlpha = glassCardAlpha,
             glassGapDp = glassGapDp,
-            glassRadiusDp = glassRadiusDp,
             onPickWallpaper = { wallpaperPicker.launch(arrayOf("image/*")) },
             onClearWallpaper = {
                 scope.launch {
@@ -528,19 +559,12 @@ fun SettingsScreen(container: AppContainer) {
             onWallpaperBlur = { v -> scope.launch { container.appPrefs.setWallpaperBlur(v) } },
             onGlassCardAlpha = { v -> scope.launch { container.appPrefs.setGlassCardAlpha(v) } },
             onGlassGapDp = { v -> scope.launch { container.appPrefs.setGlassGapDp(v) } },
-            onGlassRadiusDp = { v -> scope.launch { container.appPrefs.setGlassRadiusDp(v) } },
             startPage = startPage,
-            showClock = showClock,
-            showBattery = showBattery,
-            showNetSpeed = showNetSpeed,
-            showSpecBadge = showSpecBadge,
             onStartPage = { p -> scope.launch { container.appPrefs.setStartPage(p) } },
-            onShowClock = { v -> scope.launch { container.playerPrefs.setShowClock(v) } },
-            onShowBattery = { v -> scope.launch { container.playerPrefs.setShowBattery(v) } },
-            onShowNetSpeed = { v -> scope.launch { container.playerPrefs.setShowNetSpeed(v) } },
-            onShowSpecBadge = { v -> scope.launch { container.playerPrefs.setShowSpecBadge(v) } },
             videoStrip = videoStrip,
             onVideoStrip = { v -> scope.launch { container.filesPrefs.setVideoStrip(v) } },
+            newMarkEnabled = newMarkEnabled,
+            onNewMarkEnabled = { v -> scope.launch { container.filesPrefs.setNewMarkEnabled(v) } },
         ),
         downloadSection(
             autoSubmitClipboard = autoSubmitClipboard,
@@ -597,6 +621,9 @@ fun SettingsScreen(container: AppContainer) {
                     withContext(Dispatchers.IO) {
                         container.mediaCache.clear()
                         ImageUrlResolver.clearMediaCache(container.cacheDir)
+                        // 内存里那份"pickCode → 路径"同步失效：文件刚删，留着会让界面
+                        // 拿死路径去加载（Coil 报错、卡片停在占位色）
+                        container.imageUrlResolver.invalidateResolvedPaths()
                     }
                     cacheUsageKey++
                 }
@@ -649,28 +676,24 @@ fun SettingsScreen(container: AppContainer) {
             // 分钟级的活，切页/返回把设置页销毁时协程会被连坐砍掉（临时 zip 一起报废）。
             // transferScope 与上传同源，页面没了照样跑完
             backgroundScope = container.transferScope,
+            onPickRestore = { kind -> restorePickerKind = kind },
         ),
         labSection(
             labFilterEnabled = labFilterEnabled,
             onLabFilterEnabled = { v -> scope.launch { container.playerPrefs.setLabFilterEnabled(v) } },
+            labVideoReplaceEnabled = labVideoReplaceEnabled,
+            onLabVideoReplaceEnabled = { v -> scope.launch { container.filesPrefs.setVideoReplaceEnabled(v) } },
+            videoReplaceTags = labVideoReplaceTags,
+            onVideoReplaceTags = { v -> scope.launch { container.filesPrefs.setVideoReplaceTags(v) } },
             labDanmuEnabled = labDanmuEnabled,
             labDanmuApi = labDanmuApi,
-            labDanmuArea = labDanmuArea,
-            labDanmuTextSize = labDanmuTextSize,
-            labDanmuOpacity = labDanmuOpacity,
-            labDanmuScroll = labDanmuScroll,
-            labDanmuBlocklist = labDanmuBlocklist,
-            labDanmuDensity = labDanmuDensity,
-            labDanmuCacheDays = labDanmuCacheDays,
             onLabDanmuEnabled = { v -> scope.launch { container.playerPrefs.setLabDanmuEnabled(v) } },
-            onLabDanmuArea = { v -> scope.launch { container.playerPrefs.setLabDanmuArea(v) } },
-            onLabDanmuTextSize = { v -> scope.launch { container.playerPrefs.setLabDanmuTextSize(v) } },
-            onLabDanmuOpacity = { v -> scope.launch { container.playerPrefs.setLabDanmuOpacity(v) } },
-            onLabDanmuScroll = { v -> scope.launch { container.playerPrefs.setLabDanmuScroll(v) } },
-            onLabDanmuDensity = { v -> scope.launch { container.playerPrefs.setLabDanmuDensity(v) } },
-            onLabDanmuCacheDays = { v -> scope.launch { container.playerPrefs.setLabDanmuCacheDays(v.toInt()) } },
             onEditDanmuApi = { showEditDanmuApi = true },
-            onEditDanmuBlocklist = { showEditDanmuBlocklist = true },
+            apiStatsEnabled = apiStatsEnabled,
+            onApiStatsEnabled = { v -> scope.launch { container.appPrefs.setApiAccessStatsEnabled(v) } },
+            apiStatsSummary = apiStatsSummary,
+            apiStatsSnapshot = apiStatsSnapshot,
+            onClearApiStats = { container.apiAccessStats.clear() },
             avatarSourceEnabled = avatarSourceEnabled,
             avatarSourceUrl = avatarSourceUrl,
             avatarIndexNote = when {
@@ -777,6 +800,10 @@ fun SettingsScreen(container: AppContainer) {
         accountSection(
             clientId = clientId,
             onEditAppId = { showEditAppId = true },
+            webConnected = webCookies != null,
+            webUid = webCookies?.masked ?: "",
+            webApp = webCookies?.app ?: com.open115.pad.data.WebLoginApp.WEB.id,
+            onManageWeb = { showWebSession = true },
             onLogout = { scope.launch { container.session.logout() } },
         ),
         aboutSection(
@@ -787,16 +814,17 @@ fun SettingsScreen(container: AppContainer) {
     val current = sections.first { it.category == selected }
 
     Column(Modifier.fillMaxSize()) {
-        TopAppBar(title = { Text("设置") })
+        LiquidTopBar(
+        title = { Text("设置") },
+    )
         when {
-            // 手机：分类列表页（账号卡只在根页，进二级页后让位给内容）
+            // 手机：分类列表页（账号信息已移入「账号」分类页）
             compact && !phoneOpened -> Column(Modifier.fillMaxSize()) {
-                UserInfoCard(Modifier.padding(horizontal = 16.dp, vertical = 8.dp), api = container.openApi, full = true)
                 CategoryList(
                     selected = null,
                     compact = true,
                     onSelect = { selected = it; phoneOpened = true },
-                    modifier = Modifier.fillMaxSize(),
+                    modifier = Modifier.fillMaxSize().padding(horizontal = 16.dp),
                 )
             }
 
@@ -806,7 +834,14 @@ fun SettingsScreen(container: AppContainer) {
                 PaneHeader(current.category.label) { phoneOpened = false }
                 key(current.category) {
                     FadeIn(Modifier.fillMaxSize()) {
-                        SettingsPane(current, showTitle = false, compact = true, modifier = Modifier.fillMaxSize())
+                        // 右侧补 12dp：内容卡只缩左不缩右（平板要与账号卡右缘齐平），
+                        // 手机上不能因此贴到屏幕边
+                        SettingsPane(
+                            current,
+                            showTitle = false,
+                            compact = true,
+                            modifier = Modifier.fillMaxSize().padding(end = 12.dp),
+                        )
                     }
                 }
             }
@@ -818,15 +853,26 @@ fun SettingsScreen(container: AppContainer) {
                     .widthIn(max = 920.dp)
                     .align(Alignment.CenterHorizontally),
             ) {
-                UserInfoCard(Modifier.padding(horizontal = 16.dp, vertical = 8.dp), api = container.openApi, full = true)
                 Row(Modifier.fillMaxSize()) {
-                    CategoryList(
-                        selected = selected,
-                        compact = false,
-                        onSelect = { selected = it },
-                        modifier = Modifier.width(240.dp).fillMaxHeight(),
-                    )
-                    VerticalDivider(color = AppColors.Divider)
+                    // 一级菜单 + 分割线包在同一个 IntrinsicSize.Min 行里：
+                    // ① 分割线与菜单卡**等高** —— 菜单卡现在贴内容高度，旧实现里线会拖到
+                    //    卡底以下悬空一截（用户截图圈过）；
+                    // ② 线在 240dp 菜单卡与右栏之间的余量里**水平居中**（左右各 6dp），
+                    //    不再贴着菜单卡的边缘。
+                    // IntrinsicSize.Min 取内容高度并受窗口约束：条目少时线随卡变短，
+                    // 条目放不下时菜单卡照常滚动、线撑满可视高度，两种形态都对。
+                    Row(Modifier.height(IntrinsicSize.Min)) {
+                        CategoryList(
+                            selected = selected,
+                            compact = false,
+                            onSelect = { selected = it },
+                            modifier = Modifier.width(240.dp),
+                        )
+                        VerticalDivider(
+                            modifier = Modifier.fillMaxHeight().padding(start = 6.dp, end = 6.dp),
+                            color = AppColors.Divider,
+                        )
+                    }
                     key(current.category) {
                         FadeIn(Modifier.weight(1f).fillMaxHeight()) {
                             SettingsPane(current, showTitle = true, compact = false, modifier = Modifier.fillMaxSize())
@@ -850,6 +896,13 @@ fun SettingsScreen(container: AppContainer) {
         )
     }
 
+    if (showWebSession) {
+        com.open115.pad.ui.components.WebSessionDialog(
+            container = container,
+            onDismiss = { showWebSession = false },
+        )
+    }
+
     if (showEditDanmuApi) {
         TextEntryDialog(
             title = "弹幕源地址",
@@ -860,19 +913,6 @@ fun SettingsScreen(container: AppContainer) {
                 scope.launch { container.playerPrefs.setLabDanmuApi(newUrl) }
             },
             onDismiss = { showEditDanmuApi = false },
-        )
-    }
-
-    if (showEditDanmuBlocklist) {
-        TextEntryDialog(
-            title = "弹幕屏蔽词",
-            label = "逗号 / 顿号 / 换行分隔",
-            initial = labDanmuBlocklist,
-            onConfirm = { newWords ->
-                showEditDanmuBlocklist = false
-                scope.launch { container.playerPrefs.setLabDanmuBlocklist(newWords) }
-            },
-            onDismiss = { showEditDanmuBlocklist = false },
         )
     }
 
@@ -922,6 +962,41 @@ fun SettingsScreen(container: AppContainer) {
         )
     }
 
+    restorePickerKind?.let { kind ->
+        // 恢复备份：先选版本（列表从云端现拉），选定后整包下载 + 解压回插，
+        // 进度通过 BackupManager.progress 回到设置页的「恢复」行
+        BackupRestorePickerDialog(
+            backup = container.backupManager,
+            kind = kind,
+            onDismiss = { restorePickerKind = null },
+            onPick = { file ->
+                restorePickerKind = null
+                // 恢复是长活（下载整包 + 解压 + 回插），一律交给 transferScope：页面没了也跑完。
+                // ⚠️ 收尾的 Toast 必须切回主线程：transferScope 跑在 Default 线程池上，
+                //    没有 Looper 的线程调 Toast.makeText 直接 NPE（实测整包恢复完崩在收尾）。
+                container.transferScope.launch {
+                    val r = container.backupManager.restore(kind, file)
+                    when (r) {
+                        is BackupManager.RestoreResult.Ok -> {
+                            withContext(Dispatchers.Main) {
+                                android.widget.Toast.makeText(context, r.message, android.widget.Toast.LENGTH_LONG).show()
+                            }
+                            if (r.needsRestart) {
+                                // 配置/操作记录是 DataStore 文件覆盖：进程内存里还是旧值，
+                                // 不重启的话内存里的旧值随时会把刚恢复的文件盖回去
+                                delay(1200)
+                                Runtime.getRuntime().exit(0)
+                            }
+                        }
+                        is BackupManager.RestoreResult.Failed -> withContext(Dispatchers.Main) {
+                            android.widget.Toast.makeText(context, r.message, android.widget.Toast.LENGTH_LONG).show()
+                        }
+                    }
+                }
+            },
+        )
+    }
+
     // 裁切流程浮层：横竖各裁一次，全部完成才落壁纸偏好。
     // 必须放在主布局**之后**发射：它不是 Dialog、跟主布局是同一个容器 Box 里的兄弟节点，
     // Box 按组合顺序绘制——放在前面会被整页设置内容压在底下（ WallpaperCropFlow 的 BackHandler
@@ -953,54 +1028,69 @@ private fun CategoryList(
     onSelect: (SettingsCategory) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    Column(
-        modifier
-            .verticalScroll(rememberScrollState())
-            .padding(horizontal = 8.dp, vertical = 6.dp),
-        verticalArrangement = Arrangement.spacedBy(2.dp),
-    ) {
-        SettingsCategory.entries.forEach { c ->
-            val active = c == selected
-            Row(
-                Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(if (active) AppColors.AccentSoft else Color.Transparent)
-                    .clickable { onSelect(c) }
-                    .padding(horizontal = 12.dp, vertical = if (compact) 12.dp else 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                Icon(
-                    c.icon,
-                    contentDescription = null,
-                    modifier = Modifier.size(20.dp),
-                    tint = if (active) AppColors.AccentDeep else AppColors.TextSecondary,
-                )
-                Column(Modifier.weight(1f)) {
-                    Text(
-                        c.label,
-                        fontSize = 14.sp,
-                        fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
-                        color = if (active) AppColors.AccentDeep else AppColors.TextPrimary,
+    // 一级菜单跟右侧内容组同款卡底：壁纸模式（透明壁纸）下裸列表浮在壁纸上，
+    // 右侧卡片不透明度调高后两边反差极大，菜单看着像没画完 —— 垫上同参数的玻璃卡
+    // （不透明度跟随「卡片不透明度」），非壁纸模式则与右侧分组卡同为 Card 白底。
+    //
+    // 结构：外层滚动视口 + 内层贴内容的卡 —— 卡片高度跟随条目数，不再为了撑满整列
+    // 在最后一条下面拖出一大段空白（用户报过）；条目超出视口时照常滚动。
+    Column(modifier.verticalScroll(rememberScrollState())) {
+        Column(
+            Modifier
+                .liquidGlass(RoundedCornerShape(16.dp), elevation = 6.dp)
+                .padding(horizontal = 8.dp, vertical = 4.dp),
+        ) {
+            SettingsCategory.entries.forEachIndexed { i, c ->
+                // 行间细分隔线，与右侧内容组的内嵌列表一致；内缩到与行文字起点对齐
+                // （容器 8 + 行内 12 + 图标 20 + 间距 12 = 52，去掉容器 8 → 44）
+                if (i > 0) {
+                    HorizontalDivider(
+                        modifier = Modifier.padding(start = 44.dp),
+                        color = AppColors.Divider,
                     )
-                    if (compact) {
+                }
+                val active = c == selected
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(if (active) AppColors.AccentSoft else Color.Transparent)
+                        .clickable { onSelect(c) }
+                        .padding(horizontal = 12.dp, vertical = if (compact) 12.dp else 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Icon(
+                        c.icon,
+                        contentDescription = null,
+                        modifier = Modifier.size(20.dp),
+                        tint = if (active) AppColors.AccentDeep else AppColors.TextSecondary,
+                    )
+                    Column(Modifier.weight(1f)) {
                         Text(
-                            c.blurb,
-                            fontSize = 12.sp,
-                            color = AppColors.TextTertiary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
+                            c.label,
+                            fontSize = 14.sp,
+                            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                            color = if (active) AppColors.AccentDeep else AppColors.TextPrimary,
+                        )
+                        if (compact) {
+                            Text(
+                                c.blurb,
+                                fontSize = 12.sp,
+                                color = AppColors.TextTertiary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                    if (compact) {
+                        Icon(
+                            Icons.Outlined.ChevronRight,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp),
+                            tint = AppColors.TextTertiary,
                         )
                     }
-                }
-                if (compact) {
-                    Icon(
-                        Icons.Outlined.ChevronRight,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp),
-                        tint = AppColors.TextTertiary,
-                    )
                 }
             }
         }
@@ -1040,27 +1130,59 @@ private fun SettingsPane(
     Box(modifier) {
         Column(
             Modifier
-                .widthIn(max = 640.dp)
+                // 不设 640dp 上限：栏位宽时内容列到不了容器右缘，与上方账号卡的右边缘
+                // 错开一截（容器上限 920dp 兜着，行宽不会失控）
+                .fillMaxWidth()
                 .fillMaxHeight()
                 .verticalScroll(rememberScrollState())
+                // 视口顶部圆角：滚动时分组卡从顶边滑出、被视口切成直角很难看
+                // （用户报"二级菜单最上部分改圆角"）；给视口裁出与卡片同款的圆角，
+                // 卡片贴着圆角边缘滑过。未滚动时与卡片自身圆角重合，无额外变化。
+                .clip(RoundedCornerShape(topStart = AppRadius.md, topEnd = AppRadius.md))
                 .padding(bottom = 24.dp),
         ) {
             if (showTitle) {
                 Text(
                     section.category.label,
                     style = MaterialTheme.typography.titleMedium,
-                    modifier = Modifier.padding(start = 16.dp, top = 10.dp, end = 16.dp),
+                    // 28 = 卡片左缩进 12 + 卡内行内容 16：标题文字与卡内第一行文字对齐
+                    modifier = Modifier.padding(start = 28.dp, top = 10.dp, end = 16.dp),
                 )
             }
             Text(
                 section.category.blurb,
                 style = MaterialTheme.typography.bodySmall,
                 color = AppColors.TextTertiary,
-                modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+                modifier = Modifier.padding(start = 28.dp, top = 4.dp, bottom = 4.dp, end = 16.dp),
             )
+            // 账号信息卡收进「账号」分类页：进菜单才展示，不再常驻设置首页顶部
+            if (section.category == SettingsCategory.ACCOUNT) {
+                UserInfoCard(
+                    Modifier.padding(start = 12.dp, top = 8.dp, bottom = 4.dp),
+                    full = true,
+                )
+            }
+            // iOS 分组内嵌列表（Inset Grouped）：一组一张 12dp 圆角卡，行间内缩分隔线。
+            // 行本身仍是无底 ItemShell——容器给底色、行只负责内容，分隔线内缩 16dp 与文字对齐。
+            // 壁纸激活时卡底跟 AppCard 同款玻璃化（不透明度跟随"卡片不透明度"设置）。
+            // 只缩左不缩右：右边缘要与上方账号卡齐平（左缩进给分隔线留的呼吸位）。
             section.groups.forEach { g ->
                 g.label?.let { SectionHeader(it) }
-                g.items.forEach { SettingItemRow(it, compact) }
+                Column(
+                    Modifier
+                        .padding(start = 12.dp)
+                        .liquidGlass(RoundedCornerShape(16.dp), elevation = 6.dp),
+                ) {
+                    g.items.forEachIndexed { i, item ->
+                        if (i > 0) {
+                            HorizontalDivider(
+                                modifier = Modifier.padding(start = 16.dp),
+                                color = AppColors.Divider,
+                            )
+                        }
+                        SettingItemRow(item, compact)
+                    }
+                }
             }
         }
     }
@@ -1353,6 +1475,9 @@ private fun ActionRow(item: ActionItem) {
 private fun playerSection(
     speedBoost: Float,
     seekSeconds: Int,
+    dtLeft: DoubleTapAction,
+    dtMiddle: DoubleTapAction,
+    dtRight: DoubleTapAction,
     miniProgress: Boolean,
     rememberBrightness: Boolean,
     softwareDecode: Boolean,
@@ -1360,34 +1485,44 @@ private fun playerSection(
     subtitleBottomPercent: Int,
     onSpeedBoost: (Float) -> Unit,
     onSeekSeconds: (Int) -> Unit,
+    onDtLeft: (DoubleTapAction) -> Unit,
+    onDtMiddle: (DoubleTapAction) -> Unit,
+    onDtRight: (DoubleTapAction) -> Unit,
     onMiniProgress: (Boolean) -> Unit,
     onRememberBrightness: (Boolean) -> Unit,
     onSoftwareDecode: (Boolean) -> Unit,
     onSubtitleTextSize: (Float) -> Unit,
     onSubtitleBottomPercent: (Float) -> Unit,
+    showClock: Boolean,
+    showBattery: Boolean,
+    showNetSpeed: Boolean,
+    showSpecBadge: Boolean,
+    onShowClock: (Boolean) -> Unit,
+    onShowBattery: (Boolean) -> Unit,
+    onShowNetSpeed: (Boolean) -> Unit,
+    onShowSpecBadge: (Boolean) -> Unit,
 ): SettingsSection = section(SettingsCategory.PLAYER) {
     group("播放")
     switch(
         id = "software_decode",
         title = "软件解码",
-        subtitle = "花屏 / 黑屏 / 撕裂 / 起播失败时打开，改完重进播放器生效",
-        detail = "默认用硬件解码（省电、发热低）。打开后改用 CPU 软解；个别编码没有软解时会自动回退硬解。",
+        subtitle = "花屏、黑屏或起播失败时开启，重进播放器生效",
+        detail = "默认硬解，更省电；开启后改用 CPU 软解，必要时自动回退硬解。",
         checked = softwareDecode,
         onChange = onSoftwareDecode,
     )
     switch(
         id = "mini_progress",
         title = "常驻迷你进度条",
-        subtitle = "控制栏隐藏时，底部保留一条 3dp 细进度条",
-        detail = "唤出控制栏会自动让位给大进度条。关闭后全屏不留任何进度元素。",
+        subtitle = "控制栏隐藏时，底部保留细进度条",
         checked = miniProgress,
         onChange = onMiniProgress,
     )
     switch(
         id = "remember_brightness",
         title = "记忆上次播放亮度",
-        subtitle = "下次打开播放器时，直接沿用上次调好的亮度",
-        detail = "左侧上下滑动的亮度手势只对当前这次播放有效；打开后退出时会记住，下次进播放器直接套用。关闭则每次都用系统亮度。",
+        subtitle = "记住上次播放亮度，下次直接沿用",
+        detail = "关闭后每次使用系统亮度。",
         checked = rememberBrightness,
         onChange = onRememberBrightness,
     )
@@ -1400,7 +1535,7 @@ private fun playerSection(
         value = speedBoost,
         range = 1.5f..4f,
         steps = 4,
-        subtitle = "长按画面时按这个倍数播放，松手恢复",
+        subtitle = "长按画面倍速播放，松手恢复",
         onChange = onSpeedBoost,
     )
     // 4 档离散值：滑块走的是下标，回调里再映射回秒数
@@ -1408,13 +1543,44 @@ private fun playerSection(
     val seekIndex = seekOptions.indexOf(seekSeconds).coerceAtLeast(0).toFloat()
     slider(
         id = "seek_seconds",
-        title = "双击快进 / 快退",
+        title = "双击快进 / 快退步长",
         valueText = "${seekSeconds} 秒",
         value = seekIndex,
         range = 0f..3f,
         steps = 2,
-        subtitle = "双击左 / 右半屏跳转的步长",
+        subtitle = "双击快退 / 快进跳转的秒数",
         onChange = { v -> onSeekSeconds(seekOptions[v.toInt().coerceIn(0, seekOptions.lastIndex)]) },
+    )
+    // 三区动作各自可配：选项文案把当前步长带出来，改上面的滑块这里跟着变
+    val dtOptions = listOf(
+        "快退 ${seekSeconds} 秒" to DoubleTapAction.REWIND,
+        "快进 ${seekSeconds} 秒" to DoubleTapAction.FORWARD,
+        "播放 / 暂停" to DoubleTapAction.PLAY_PAUSE,
+        "无操作" to DoubleTapAction.NONE,
+    )
+    choice(
+        id = "doubletap_left",
+        title = "双击左区",
+        subtitle = "左侧区域双击",
+        options = dtOptions,
+        selected = dtLeft,
+        onSelect = onDtLeft,
+    )
+    choice(
+        id = "doubletap_middle",
+        title = "双击中区",
+        subtitle = "中间区域双击",
+        options = dtOptions,
+        selected = dtMiddle,
+        onSelect = onDtMiddle,
+    )
+    choice(
+        id = "doubletap_right",
+        title = "双击右区",
+        subtitle = "右侧区域双击",
+        options = dtOptions,
+        selected = dtRight,
+        onSelect = onDtRight,
     )
 
     group("外挂字幕")
@@ -1434,9 +1600,17 @@ private fun playerSection(
         value = subtitleBottomPercent.toFloat(),
         range = 0f..50f,
         steps = 9,
-        subtitle = "画面底部有内容挡住字幕时往上抬",
+        subtitle = "底部内容遮挡时上移字幕",
         onChange = onSubtitleBottomPercent,
     )
+
+    // 从「界面」分区搬进来的：这四项描述的是播放器全屏时的右上角状态栏，
+    // 放在界面设置里用户找不到（原位置在界面组的尾部，与播放器相隔一整页）
+    group("全屏播放时右上角")
+    switch("hud_clock", "显示实时时间", "显示系统时间", checked = showClock, onChange = onShowClock)
+    switch("hud_battery", "显示电池电量", "显示电池图标与电量", checked = showBattery, onChange = onShowBattery)
+    switch("hud_netspeed", "显示实时网速", "显示当前缓冲速度", checked = showNetSpeed, onChange = onShowNetSpeed)
+    switch("hud_spec", "显示规格标签", "显示分辨率、HDR、帧率与编码", checked = showSpecBadge, onChange = onShowSpecBadge)
 }
 
 private fun uiSection(
@@ -1447,32 +1621,24 @@ private fun uiSection(
     wallpaperBlur: Float,
     glassCardAlpha: Float,
     glassGapDp: Int,
-    glassRadiusDp: Int,
     onPickWallpaper: () -> Unit,
     onClearWallpaper: () -> Unit,
     onWallpaperMask: (Float) -> Unit,
     onWallpaperBlur: (Float) -> Unit,
     onGlassCardAlpha: (Float) -> Unit,
     onGlassGapDp: (Int) -> Unit,
-    onGlassRadiusDp: (Int) -> Unit,
     startPage: StartPage,
-    showClock: Boolean,
-    showBattery: Boolean,
-    showNetSpeed: Boolean,
-    showSpecBadge: Boolean,
     onStartPage: (StartPage) -> Unit,
-    onShowClock: (Boolean) -> Unit,
-    onShowBattery: (Boolean) -> Unit,
-    onShowNetSpeed: (Boolean) -> Unit,
-    onShowSpecBadge: (Boolean) -> Unit,
     videoStrip: Boolean,
     onVideoStrip: (Boolean) -> Unit,
+    newMarkEnabled: Boolean,
+    onNewMarkEnabled: (Boolean) -> Unit,
 ): SettingsSection = section(SettingsCategory.UI) {
     choice(
         id = "theme",
         title = "外观",
         subtitle = "明亮 / 黑暗 / 跟随系统",
-        detail = "黑暗作用于文件、传输、设置等页面。媒体库恒为深色（沉浸式看片），播放器自成暗色空间，均不受此开关影响。",
+        detail = "仅影响文件、传输、设置等页面；媒体库与播放器始终为深色。",
         options = listOf("明亮" to ThemeMode.LIGHT, "黑暗" to ThemeMode.DARK, "跟随系统" to ThemeMode.SYSTEM),
         selected = themeMode,
         onSelect = onThemeMode,
@@ -1481,8 +1647,7 @@ private fun uiSection(
     choice(
         id = "start_page",
         title = "启动首页",
-        subtitle = "程序启动后默认显示哪一页，下次启动生效",
-        detail = "选「媒体库」时启动会直接落到媒体库页（它会收起左侧导航栏）。",
+        subtitle = "启动后默认显示的页面（下次启动生效）",
         options = listOf("文件" to StartPage.FILES, "媒体库" to StartPage.MEDIA),
         selected = startPage,
         onSelect = onStartPage,
@@ -1491,11 +1656,18 @@ private fun uiSection(
     switch(
         id = "video_strip",
         title = "列表里显示视频预览条",
-        subtitle = "视频行下面横排 2~10 帧（按片长），可横向滑动",
-        detail = "帧取自 115 最小转码档的分片头，抓的时候每帧约 376KB 流量，缓存里只占约 12KB。" +
-            "关掉只是不显示，已经抓好的帧还在（可在「存储与缓存」里清掉）。",
+        subtitle = "视频行下方显示 2~10 帧预览（可横滑）",
+        detail = "每帧约 376KB 流量；关闭后不再显示，已缓存的帧仍可在「存储与缓存」中清理。",
         checked = videoStrip,
         onChange = onVideoStrip,
+    )
+    switch(
+        id = "new_mark",
+        title = "新入库红点标记",
+        subtitle = "新出现的条目显示红点，打开或操作后消失",
+        detail = "只标开启后新出现的条目；文件夹不重复标内部文件。",
+        checked = newMarkEnabled,
+        onChange = onNewMarkEnabled,
     )
 
     group("壁纸（仅明亮模式显示）")
@@ -1522,7 +1694,7 @@ private fun uiSection(
             // 三根百分比滑块一律 10% 一格（steps = 间隔数，9 → 0/10/…/100 共 11 档）。
             // 早先这两根是 10（每格 9.09%，显示成 9%、18%…），跟「卡片不透明度」对不齐
             steps = 9,
-            subtitle = "壁纸上的白色蒙版：越高越像磨砂纸，文字越清楚",
+            subtitle = "白色遮罩越强，文字越清楚",
             onChange = onWallpaperMask,
         )
         slider(
@@ -1542,7 +1714,7 @@ private fun uiSection(
             value = glassCardAlpha,
             range = 0f..1f,
             steps = 9,
-            subtitle = "列表行玻璃卡的底，越低玻璃感越强、越依赖遮罩",
+            subtitle = "玻璃卡底色不透明度，越低越通透",
             onChange = onGlassCardAlpha,
         )
         slider(
@@ -1552,26 +1724,10 @@ private fun uiSection(
             value = glassGapDp.toFloat(),
             range = 0f..16f,
             steps = 7,
-            subtitle = "卡片之间露壁纸的缝隙宽度",
+            subtitle = "卡片之间的间距（列表与网格均生效）",
             onChange = { onGlassGapDp(it.roundToInt()) },
         )
-        slider(
-            id = "glass_radius",
-            title = "卡片圆角",
-            valueText = "$glassRadiusDp dp",
-            value = glassRadiusDp.toFloat(),
-            range = 0f..28f,
-            steps = 13,
-            subtitle = "0 = 直角",
-            onChange = { onGlassRadiusDp(it.roundToInt()) },
-        )
     }
-
-    group("全屏播放时右上角")
-    switch("hud_clock", "显示实时时间", "当前系统时钟，每分钟同步", checked = showClock, onChange = onShowClock)
-    switch("hud_battery", "显示电池电量", "微型电池图标 + 百分比", checked = showBattery, onChange = onShowBattery)
-    switch("hud_netspeed", "显示实时网速", "当前加载缓冲速率，每秒刷新", checked = showNetSpeed, onChange = onShowNetSpeed)
-    switch("hud_spec", "显示规格标签", "画质规格胶囊，如 4K HDR · HEVC", checked = showSpecBadge, onChange = onShowSpecBadge)
 }
 
 private fun downloadSection(
@@ -1581,16 +1737,16 @@ private fun downloadSection(
     switch(
         id = "clipboard_auto",
         title = "剪贴板链接自动提交",
-        subtitle = "复制下载链接后切回本应用即静默提交云下载",
-        detail = "关闭后改为先弹确认。磁力 / 电驴 / 直链 / 网盘分享均可识别。",
+        subtitle = "复制下载链接后，切回应用自动提交",
+        detail = "关闭后提交前会确认；支持磁力、电驴、直链与网盘分享。",
         checked = autoSubmitClipboard,
         onChange = onAutoSubmitClipboard,
     )
     info(
         id = "external_intent",
         title = "外部唤起下载",
-        subtitle = "支持 mypad://download?url=… 、pan115://… 、magnet: 与「分享到」",
-        detail = "外部唤起会直接提交，无需二次确认。",
+        subtitle = "支持 mypad://、pan115://、magnet:、ed2k: 与系统分享",
+        detail = "外部唤起会直接提交，不再确认。",
     )
 }
 
@@ -1614,17 +1770,12 @@ private fun taskSection(
         id = "api_rate",
         title = "全局请求间隔",
         subtitle = if (apiRateMs <= 0) {
-            "已关闭：请求有多快发多快"
+            "已关闭：不限制请求频率"
         } else {
-            "相邻两次请求至少隔 ${apiRateMs}ms，连续快点会被拉平"
+            "相邻请求至少间隔 ${apiRateMs}ms"
         },
-        detail = "115 对同一个账号有频率限制，短时间密集请求会被临时挡下（提示操作频繁）。" +
-            "这里给日常操作保个底：浏览文件、搜索、查看图片/视频、改名、删除等。" +
-            "间隔只在“距上次请求不足这么久”时才等 —— 正常点击的间隔通常远大于几百毫秒，" +
-            "所以基本感觉不到，只有连点、或一次动作触发一串请求时才会被拉平。\n\n" +
-            "下面这些不受它影响：图片与缩略图字节、视频播放与缓冲、大文件上传分片 —— " +
-            "它们跟接口不是同一条通道，限速只会白白拖慢它们。\n\n" +
-            "媒体库扫描与分类整理各自有分档限速，用它们自己的档位，不叠加。",
+        detail = "限制文件、搜索、改名、删除等日常接口请求，连点或批量操作时自动拉平。" +
+            "图片、视频、上传分片以及媒体库扫描和分类整理不受影响。",
         options = com.open115.pad.data.AppPrefs.API_RATE_OPTIONS,
         selected = apiRateMs,
         onSelect = onApiRate,
@@ -1634,15 +1785,12 @@ private fun taskSection(
         id = "keep_alive",
         title = "任务进行时防止被杀",
         subtitle = if (keepAlive) {
-            "已开启：有任务时挂一条常驻通知，进程不易被系统回收"
+            "已开启：有任务时显示常驻通知"
         } else {
-            "关着：切后台或锁屏后，任务可能被系统中断"
+            "已关闭：后台任务可能被系统中断"
         },
-        detail = "扫描媒体库、上传、重命名都是本机在跑：切到后台或锁屏之后系统可能回收进程，" +
-            "任务就断在半路（扫描和上传能从断点续，但白等一轮）。\n\n" +
-            "打开后：有任务在跑时挂一个前台服务 —— 这是 Android 上唯一官方支持的\"别杀我\"手段，" +
-            "代价是任务期间有一条常驻通知；任务跑完，通知和服务一起消失。\n\n" +
-            "本机下载不受影响（那是系统的下载器在跑，应用关了也照下）；云下载在 115 服务端跑，同理不需要它。",
+        detail = "扫描、上传、重命名等本机任务在后台或锁屏时可能被中断。" +
+            "开启后任务期间启用前台服务，并显示常驻通知；任务结束自动消失。系统下载与 115 云下载不受影响。",
         checked = keepAlive,
         onChange = onKeepAlive,
     )
@@ -1650,26 +1798,24 @@ private fun taskSection(
         id = "battery_whitelist",
         title = "电池优化白名单",
         subtitle = if (batteryWhitelisted) {
-            "已在白名单：系统不会因省电策略限制后台"
+            "已在白名单"
         } else {
-            "未加入：点一下去系统里允许"
+            "未加入，点此前往系统设置"
         },
-        detail = "华为 / 小米 / OPPO / vivo 这类系统除了前台服务，还有自家的省电策略 —— " +
-            "加进电池优化白名单能少一层被杀的由头。\n\n" +
-            "这些系统往往还有独立的「自启动」「后台弹出界面」（各家叫法不同），" +
-            "那些开关本应用看不到、也改不了，得在系统设置里手动打开。",
+        detail = "部分系统的省电策略会额外杀后台，加入白名单可减少误杀。" +
+            "自启动、后台弹出界面等权限仍需在系统设置中手动开启。",
         onClick = onRequestBattery,
     )
     info(
         id = "keep_alive_note",
         title = "从最近任务里划掉应用，任务仍会停止",
-        subtitle = "多数系统都是这个规矩，只能靠系统设置里的自启动 / 后台白名单兜底",
+        subtitle = "只能靠系统自启动 / 后台白名单兜底",
     )
 }
 
 /**
  * 备份分类：四类数据（配置 / 媒体库数据 / 文件操作记录 / 媒体库记录）各自
- * 开关 + 间隔 + 立即备份 + 恢复最近一份。数据来源与实现见 data/BackupManager.kt。
+ * 开关 + 间隔 + 立即备份 + 选版本恢复。数据来源与实现见 data/BackupManager.kt。
  *
  * 结果提示用 Toast：设置页没有 snackbar 宿主，而 lastAt 更新会自动把各行副标题刷成
  * "上次：刚刚" —— 成功走行内反馈，失败/需要重启的动作用 Toast 兜底。
@@ -1681,12 +1827,13 @@ private fun backupSection(
     scope: CoroutineScope,
     /** 比页面活得久的 scope（transferScope）：备份/恢复不随本页销毁被砍 */
     backgroundScope: CoroutineScope,
+    /** 打开"选择备份版本"弹层：版本列表与恢复动作在页面层（那里才有 Toast/重启收尾） */
+    onPickRestore: (BackupKind) -> Unit,
 ): SettingsSection {
     val context = LocalContext.current
     // 备份进度是 BackupManager 里的 StateFlow：谁启动的、跑了多久都记在那边，
     // 手动备份切页再回来时这里照样能接上（协程本身在 backgroundScope 里跑）
     val bp by backup.progress.collectAsState()
-    var restoring by remember { mutableStateOf<BackupKind?>(null) }
 
     val configState by backupPrefs.state(BackupKind.CONFIG).collectAsState(BackupPrefs.KindState(false, 24, 0))
     val oplogState by backupPrefs.state(BackupKind.OPLOG).collectAsState(BackupPrefs.KindState(false, 24, 0))
@@ -1701,23 +1848,33 @@ private fun backupSection(
         android.widget.Toast.makeText(context, text, android.widget.Toast.LENGTH_LONG).show()
     }
 
-    suspend fun doRestore(kind: BackupKind) {
-        restoring = kind
-        val r = backup.restoreLatest(kind)
-        restoring = null
-        when (r) {
-            is BackupManager.RestoreResult.Ok -> {
-                if (r.needsRestart) {
-                    // 配置类是 DataStore 文件覆盖：进程内存里还是旧值，必须重启才不会
-                    // 被旧值覆盖回去 —— 提示后由用户点「退出应用」杀进程，重开即生效
-                    toast(r.message)
-                    delay(1200)
-                    Runtime.getRuntime().exit(0)
-                } else {
-                    toast(r.message)
+    // 从本地导入：一个 launcher 管三类（循环内别直接 remember —— 位置记忆化会串），
+    // 触发时先记下是哪个 kind，选完回来按它恢复
+    var importKind by remember { mutableStateOf<BackupKind?>(null) }
+    val importPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        val kind = importKind
+        importKind = null
+        if (uri != null && kind != null && !bp.running) {
+            backgroundScope.launch {
+                val r = backup.restoreLocal(kind, uri)
+                withContext(Dispatchers.Main) {
+                    toast("「${kind.label}」$r")
+                    if (r is BackupManager.RestoreResult.Ok && r.needsRestart) {
+                        // 配置/操作记录是 DataStore 文件覆盖：进程内存里还是旧值，不重启的话
+                        // 内存里的旧值随时会把刚恢复的文件盖回去 —— 与云端恢复同一收尾
+                        delay(1200)
+                        Runtime.getRuntime().exit(0)
+                    }
                 }
             }
-            is BackupManager.RestoreResult.Failed -> toast(r.message)
+        }
+    }
+
+    // 各类导出包的预估大小（源字节和）：组合期拉一次，够导出行的副标题用
+    val estimates = remember { mutableStateMapOf<BackupKind, Long>() }
+    LaunchedEffect(Unit) {
+        for (k in BackupKind.entries) {
+            estimates[k] = backup.estimateSize(k)
         }
     }
 
@@ -1725,16 +1882,17 @@ private fun backupSection(
         info(
             id = "backup_dir",
             title = "备份目录",
-            subtitle = "云端根目录下的「115Pad备份」，首次备份自动创建；每类保留最近 ${BackupManager.KEEP} 份",
+            subtitle = "云端「115Pad备份」目录，每类保留最近 ${BackupManager.KEEP} 份",
         )
         for (kind in BackupKind.entries) {
             val st = states.getValue(kind)
-            val mine = bp.kind == kind && bp.running
+            val backingUp = bp.running && bp.kind == kind && bp.mode == BackupProgress.Mode.Backup
+            val restoringNow = bp.running && bp.kind == kind && bp.mode == BackupProgress.Mode.Restore
             group(kind.label)
             switch(
                 id = "backup_auto_${kind.key}",
                 title = "自动备份",
-                subtitle = "开启后按下方间隔自动备份到云端",
+                subtitle = "按下方间隔自动备份",
                 checked = st.enabled,
                 onChange = { v -> scope.launch { backupPrefs.setEnabled(kind, v) } },
             )
@@ -1755,19 +1913,20 @@ private fun backupSection(
                 id = "backup_now_${kind.key}",
                 title = "立即备份${kind.label}",
                 subtitle = when {
-                    mine -> "正在备份… ${bp.phaseLabel}" + if (bp.percent > 0) " ${bp.percent}%" else ""
+                    backingUp -> "正在备份… ${bp.phaseLabel}" + if (bp.percent > 0) " ${bp.percent}%" else ""
                     st.lastAt > 0 -> "上次：" + Format.ago(st.lastAt)
                     else -> "从未备份"
                 },
                 // 打包按字节、上传按分片，都折成了 0..1 的行内进度条（备份正在别的页面跑也能看到）
-                progress = if (mine) bp.percent / 100f else null,
+                progress = if (backingUp) bp.percent / 100f else null,
                 onClick = {
                     // ★ 发到 backgroundScope：本页销毁（切页/返回）不会连坐协程；
                     //   真正的一次一个由 BackupManager 里的锁兜着（自动备份同时到点也不会撞上）
                     if (!bp.running) {
                         backgroundScope.launch {
                             val r = backup.backup(kind)
-                            toast("「${kind.label}」$r")
+                            // Toast 必须回主线程：backgroundScope 在 Default 线程池上，没 Looper（实测会 NPE）
+                            withContext(Dispatchers.Main) { toast("「${kind.label}」$r") }
                         }
                     }
                 },
@@ -1775,21 +1934,56 @@ private fun backupSection(
             action(
                 id = "backup_restore_${kind.key}",
                 title = "恢复${kind.label}",
-                subtitle = "用云端最新一份备份" + when (kind) {
-                    BackupKind.CONFIG, BackupKind.OPLOG -> "覆盖本机（恢复后需重启 App）"
-                    BackupKind.MEDIA -> "覆盖库数据与记录，图片合并（已有图片保留）"
-                    else -> "覆盖本机"
-                },
-                confirm = if (kind == BackupKind.MEDIA) {
-                    "将用云端最新一份「${kind.label}」备份覆盖本机的库数据与记录，并合并图片缓存（不清现有图片），确定继续？"
-                } else {
-                    "将用云端最新一份「${kind.label}」备份覆盖本机数据，确定继续？"
-                },
-                onClick = {
-                    if (restoring == null) {
-                        // 恢复同样是长活（下载整包 + 解压 + 回插），一并交给 backgroundScope
-                        backgroundScope.launch { doRestore(kind) }
+                subtitle = when {
+                    restoringNow -> "正在恢复… ${bp.phaseLabel}" + if (bp.percent > 0) " ${bp.percent}%" else ""
+                    else -> "选择要恢复的版本" + when (kind) {
+                        BackupKind.CONFIG, BackupKind.OPLOG -> "（完成后需重启）"
+                        BackupKind.MEDIA -> "（覆盖库数据，图片合并）"
+                        else -> ""
                     }
+                },
+                // 下载按字节、解压/回插按读取进度，都和备份一样折成行内进度条
+                progress = if (restoringNow) bp.percent / 100f else null,
+                onClick = { onPickRestore(kind) },
+            )
+            val est = estimates[kind] ?: 0L
+            val exporting = bp.running && bp.kind == kind && bp.mode == BackupProgress.Mode.Export
+            action(
+                id = "backup_export_${kind.key}",
+                title = "导出${kind.label}到本地",
+                subtitle = when {
+                    exporting -> "正在导出… ${bp.phaseLabel}" + if (bp.percent > 0) " ${bp.percent}%" else ""
+                    est > 0L -> "保存到 Download/115OpenPad/（约 ${Format.size(est)}）"
+                    else -> "保存到 Download/115OpenPad/"
+                },
+                // 导出与备份共用同一条进度流（Mode.Export），行内进度条同样折 0..1
+                progress = if (exporting) bp.percent / 100f else null,
+                onClick = {
+                    if (!bp.running) {
+                        backgroundScope.launch {
+                            val r = backup.exportLocal(kind)
+                            // Toast 必须回主线程：backgroundScope 在 Default 线程池上，没 Looper（见「立即备份」行）
+                            withContext(Dispatchers.Main) { toast("「${kind.label}」$r") }
+                        }
+                    }
+                },
+            )
+            action(
+                id = "backup_import_${kind.key}",
+                title = "从本地导入${kind.label}",
+                subtitle = when {
+                    // 本地导入与云端恢复共用 Mode.Restore：两行的进度条会同时亮（同一条流，两行都认）
+                    restoringNow -> "正在导入… ${bp.phaseLabel}" + if (bp.percent > 0) " ${bp.percent}%" else ""
+                    else -> "从本机 zip 恢复" + when (kind) {
+                        BackupKind.CONFIG, BackupKind.OPLOG -> "（完成后需重启）"
+                        BackupKind.MEDIA -> "（覆盖库数据，图片合并）"
+                        else -> ""
+                    }
+                },
+                progress = if (restoringNow) bp.percent / 100f else null,
+                onClick = {
+                    importKind = kind
+                    importPicker.launch(arrayOf("application/zip"))
                 },
             )
         }
@@ -1830,10 +2024,8 @@ private fun storageSection(
         switch(
             id = "player_cache",
             title = "播放缓存",
-            subtitle = "看过的内容缓存到本机：往回拖进度、重新进同一部片都直接读缓存",
-            detail = "115 的播放地址每次请求都换签名，缓存改按内容标识（文件 sha1 + 档位 + 分片号）存放，" +
-                "所以换地址、退出重进都能复用；超过上限自动淘汰最久没用到的那批分片。登出会整个清空。" +
-                "「预下载」决定要不要主动往后灌满这些空间。",
+            subtitle = "缓存看过的视频分片，回看或重进直接读取",
+            detail = "超过上限自动淘汰最久未用的分片；退出登录会清空。",
             checked = playerCacheEnabled,
             onChange = onPlayerCacheEnabled,
         )
@@ -1854,13 +2046,8 @@ private fun storageSection(
             range = 128f..DYN_POS.toFloat(),
             // 128MB 一格；末位是「动态」挡（比 4096 多一格）
             steps = (DYN_POS - 128) / 128 - 1,
-            subtitle = "播放缓存最多占多少本机空间；装不下整部片时按当前进度滚动，进度之前的旧内容会被舍弃",
-            detail = "「动态」= 按这部片自己算：留片长的 5% 左右（5% 的时长 ≈ 5% 的体积），" +
-                "片长不足 5 分钟的按整片缓存。缓存写满之后 media3 每写一块都要先淘汰一块（边写边删），" +
-                "实测会把速度从 25MB/s 拖到 ~1MB/s（清空缓存立刻恢复满速，所以问题在淘汰而不在网速）；" +
-                "现在开播前会先成批清掉最久没用到的旧片，灌满之后按当前进度滚动：舍弃进度之前的旧内容" +
-                "（保留最近 2 分钟给小幅回退）、继续往前灌 —— 一部比缓存还大的片也能一路边看边缓存，" +
-                "这些裁剪都发生在写路径之外。",
+            subtitle = "播放缓存上限，建议不低于 512MB（4K 单块约 25~50MB）",
+            detail = "「动态」按片长的 5% 计算，短片按整片缓存。缓存满后按当前进度滚动，保留最近 2 分钟便于回退。",
             onChange = { v ->
                 val mb = (v / 128).toInt() * 128
                 onPlayerCacheMaxMb(
@@ -1871,14 +2058,9 @@ private fun storageSection(
         switch(
             id = "player_prefetch",
             title = "预下载",
-            subtitle = "播放时往后预下载、满了按当前进度滚动继续灌，进度条上显示已缓存的范围（淡蓝那段）",
-            detail = "打开后进播放器就把后面的内容按顺序存进本机（只占上面的上限空间、不吃内存）：" +
-                "缓存过的部分往回拖、重进这部片都不用重新下载；到片尾自动停。" +
-                "灌满上限后不会停：按当前进度滚动，舍弃进度之前的旧内容（保留最近 2 分钟给小幅回退）、" +
-                "继续往前灌，所以比缓存还大的片也是从开始一直缓存到片尾。" +
-                "播放自己下的也会进缓存，这里是再把空余带宽也用上 —— 链路慢时预下载自然跑得慢（播放优先）。" +
-                "用蜂窝网络时不预下载；右上角状态栏的「缓存 N MB」随时能看已经存了多少。" +
-                "缓存快满时会先自动清掉最久没用到的旧片再往下灌。",
+            subtitle = "播放时向后预下载，进度条淡蓝段显示已缓存范围",
+            detail = "缓存占用上面设定的空间，不使用内存；回看或重进无需重新下载。" +
+                "缓存满后按进度滚动，保留最近 2 分钟；蜂窝网络下不预下载。",
             checked = playerPrefetchEnabled,
             onChange = onPlayerPrefetchEnabled,
         )
@@ -1886,9 +2068,8 @@ private fun storageSection(
             id = "player_clear",
             title = "清空播放缓存",
             subtitle = if (usage.ready) "已下载的视频分片，当前 ${fmtBytes(usage.videoBytes)}" else "计算中…",
-            detail = "清掉后往回拖进度、重进看过的片都要重新下载。" +
-                "它只装云端片源的已下载分片，播放本机文件不进这里。",
-            confirm = "将清掉已缓存的视频分片。往回拖进度会重新下载。",
+            detail = "只包含云端片源的已下载分片；清空后回看需重新下载。",
+            confirm = "清空已缓存的视频分片？回看时需重新下载。",
             onClick = onClearPlayerCache,
         )
 
@@ -1896,9 +2077,8 @@ private fun storageSection(
         switch(
             id = "media_cache",
             title = "媒体库缓存",
-            subtitle = "海报与简介（.nfo）缓存到本机，减少 115 接口调用",
-            detail = "已缓存的海报进海报墙不再解析直链，重扫一个库也不再重复下载 .nfo。" +
-                "关闭后不读写磁盘缓存（已存的不动，要腾空间点下面的清空）。",
+            subtitle = "缓存海报与 .nfo，减少接口调用",
+            detail = "关闭后不再读写磁盘缓存，已有缓存不会被删除。",
             checked = mediaCacheEnabled,
             onChange = onMediaCacheEnabled,
         )
@@ -1911,7 +2091,7 @@ private fun storageSection(
             range = mp.MIN_MAX_MB.toFloat()..unlimitedPos.toFloat(),
             // Slider 的 steps 是"两端点之间的刻度数"，所以要减 1
             steps = mediaCacheSliderSteps(),
-            subtitle = "上限主要限制海报，简介按上限的 5% 另算",
+            subtitle = "上限用于海报，简介另占 5%",
             onChange = { v ->
                 val mb = (v / mp.STEP_MB).toInt().toLong() * mp.STEP_MB
                 onMediaCacheMaxMb(if (mb >= unlimitedPos) mp.UNLIMITED_MB else mb)
@@ -1923,7 +2103,7 @@ private fun storageSection(
             subtitle = if (usage.ready) {
                 "海报 ${fmtBytes(usage.mediaPosterBytes)} · 简介 ${fmtBytes(usage.mediaTextBytes)}"
             } else "计算中…",
-            confirm = "将清掉已缓存的海报与简介。下次进海报墙会重新解析直链并下载。",
+            confirm = "清空已缓存的海报与简介？下次将重新下载。",
             onClick = onClearMedia,
         )
 
@@ -1937,37 +2117,32 @@ private fun storageSection(
             value = previewCacheMaxMb.toFloat(),
             range = pp.MIN_MAX_MB.toFloat()..pp.MAX_MAX_MB.toFloat(),
             steps = (pp.MAX_MAX_MB - pp.MIN_MAX_MB) / pp.STEP_MB - 1,
-            subtitle = "超过上限就按「最久没看」把最早的清掉，封面与预览条一起算",
-            detail = "清的是最久没打开过的那批片（看到的算「看过」，所以常看的不会被新抓的挤掉）。" +
-                "调小上限后立刻淘汰一次，不用等下次抓帧。" +
-                "上限越大，翻列表越不容易因为缓存没命中而重新抓帧（每帧约 376KB 流量）。",
+            subtitle = "超出后淘汰最久未用的封面与预览帧",
+            detail = "调小上限会立即淘汰一次；命中缓存可减少重新抓帧的流量。",
             onChange = { v -> onPreviewCacheMaxMb((v / pp.STEP_MB).toInt() * pp.STEP_MB) },
         )
         action(
             id = "preview_clear",
             title = "清除视频预览缓存",
             subtitle = if (usage.ready) "列表缩略图 + 预览条，当前 ${fmtBytes(usage.previewBytes)}" else "计算中…",
-            detail = "115 不给视频缩略图：这些帧是打开视频时自动抓的、也能按目录批量抓。" +
-                "一张封面（长边 640）加 2~10 帧预览条（长边 320，按片长定），抓的时候每帧约 376KB 流量。" +
-                "缓存下来后翻列表不再请求。清掉后下次进列表会重新抓。",
-            confirm = "将清掉已缓存的视频预览图。再看列表会重新抓取。",
+            detail = "包含视频封面与 2~10 帧预览条，抓取时每帧约 376KB 流量；清空后下次打开列表会重新抓取。",
+            confirm = "清空已缓存的视频预览图？再看列表会重新抓取。",
             onClick = onClearPreview,
         )
         action(
             id = "huge_clear",
             title = "清除超大图缓存",
-            subtitle = if (usage.ready) "超过 10MB 的原图落盘（分块解码用），当前 ${fmtBytes(usage.hugeBytes)}" else "计算中…",
-            detail = "浏览超大图时会先把原图存到本机，翻回来不必重下。超过 200MB 自动淘汰最久未用的。",
-            confirm = "将清掉已落盘的超大图原图。下次打开会重新下载。",
+            subtitle = if (usage.ready) "超过 10MB 的原图，当前 ${fmtBytes(usage.hugeBytes)}" else "计算中…",
+            detail = "超过 200MB 自动淘汰最久未用的原图。",
+            confirm = "清空已落盘的超大图？下次打开会重新下载。",
             onClick = onClearHuge,
         )
         action(
             id = "image_clear",
             title = "清除图片缓存",
             subtitle = if (usage.ready) "画廊原图与缩略图，当前 ${fmtBytes(usage.imageBytes)}" else "计算中…",
-            detail = "画廊浏览过的图片按文件标识缓存在本机，关掉画廊再进来、重启应用都能直接命中。" +
-                "上限由图片库自己按可用空间分配（最多 250MB），超了自动淘汰最久未用的。",
-            confirm = "将清掉画廊已缓存的图片。下次浏览会重新下载。",
+            detail = "最多占用 250MB，超出自动淘汰最久未用的图片。",
+            confirm = "清空已缓存的画廊图片？下次浏览会重新下载。",
             onClick = onClearImage,
         )
     }
@@ -1993,18 +2168,15 @@ private fun pipelineSection(
     switch(
         id = "pad_enabled",
         title = "自动同步",
-        subtitle = if (enabled) "每 $pollMinutes 分钟看一次信号目录" else "已关闭",
-        detail = "服务器每轮刮削跑完会往 115 里写一个信号文件（默认是媒体库根目录下的 " +
-            "${PadSync.SIGNAL_DIR_NAME}，内容是这次变了哪些目录）。打开后 App 会在后台轮询那个目录 ——" +
-            "没新文件时一轮只有 1 次列目录请求；发现变动就**只扫那几个目录**来更新媒体库，" +
-            "不必整库重扫。信号不只看新增：重刮过的老片也会带上（元数据原地更新同样要重新索引）。",
+        subtitle = if (enabled) "每 $pollMinutes 分钟检查一次" else "已关闭",
+        detail = "服务器每轮刮削后会写入变动清单，只重扫其中的目录。无新信号时每轮仅一次列目录请求。",
         checked = enabled,
         onChange = onEnabled,
     )
     choice(
         id = "pad_poll_minutes",
         title = "轮询间隔",
-        subtitle = "服务器写信号之后，最迟多久被 App 处理",
+        subtitle = "信号写入后最迟多久处理",
         options = listOf("5 分钟" to 5, "10 分钟" to 10, "30 分钟" to 30, "1 小时" to 60),
         selected = pollMinutes,
         onSelect = onPollMinutes,
@@ -2012,52 +2184,43 @@ private fun pipelineSection(
     action(
         id = "pad_dir",
         title = "信号目录",
-        subtitle = dirName.ifBlank { "自动查找（媒体库根下的 ${PadSync.SIGNAL_DIR_NAME}）" },
-        detail = "默认自动在媒体库根目录下面找 ${PadSync.SIGNAL_DIR_NAME}，不用配。" +
-            "只有在服务器把信号写在别处时才需要手选 —— 选到那个目录本身即可。",
+        subtitle = dirName.ifBlank { "自动查找（媒体库根或上一级）" },
+        detail = "默认在媒体库根或上一级查找 ${PadSync.SIGNAL_DIR_NAME}；放在别处时手动选择该目录。",
         onClick = onPickDir,
     )
     action(
         id = "pad_sync_now",
         title = "立即同步",
         subtitle = note.ifBlank { "还没同步过" },
-        detail = "不等下一轮，马上读一次信号目录。服务器刚跑完刮削、想立刻看到结果时用它。" +
-            "同步本身不扫目录，它只是把变动的目录排进扫描队列（进度看媒体库页的扫描卡片）。",
+        detail = "立即读取一次信号，把变动目录加入扫描队列；不等下一轮轮询。",
         onClick = onSyncNow,
     )
     action(
         id = "pad_manual_sync",
         title = "手动同步文件…",
-        subtitle = "挑一份信号，先比对库里同步过没有",
-        detail = "自动同步失败（限流/网络抖动）、或者想指定服务器某一轮的结果时用。" +
-            "选一份信号文件后会先跟本地库比对：库里已有条目的目录标「已同步」，没有的标「未同步」——" +
-            "可以只同步没同步的，也可以全部重新同步。这条路不受轮询游标影响，也不会推进它。",
+        subtitle = "选择信号文件，比对后按需同步",
+        detail = "自动同步失败或想指定某轮结果时使用；会标出已同步 / 未同步的目录，可只同步未同步项。不推进轮询进度。",
         onClick = onManualSync,
     )
     info(
         id = "pad_last",
         title = "上次同步",
         subtitle = Format.ago(lastAt),
-        detail = "上面「立即同步」那行显示的是最近一次同步的结果：读了几份信号、" +
-            "排了多少个目录进扫描队列、清掉了几个已移走的目录。",
+        detail = "最近一次成功同步的时间。",
     )
     info(
         id = "pad_signal_format",
         title = "信号文件格式",
         subtitle = "自己搭流水线看这里",
-        detail = "信号就是一个 JSON 文件，放进「信号目录」、文件名用时间戳（如 20260928-103138.json）：\n" +
+        detail = "JSON 文件名用时间戳（如 20260928-103138.json）：\n" +
             "{\n" +
-            "  \"dirs\": [\"/媒体库根/子目录/ABC-123 示例演员\"],\n" +
-            "  \"gone\": [\"/媒体库根/ABC-123\"]\n" +
+            "  \"dirs\": [\"/媒体库根/子目录/abc-123 示例演员\"],\n" +
+            "  \"gone\": [\"/媒体库根/abc-123\"]\n" +
             "}\n" +
-            "· dirs = 需要重扫的目录（115 里的绝对路径）。要写到「影片目录」那一层，且必须落在某个" +
-            "媒体库的根目录下，否则会被忽略\n" +
-            "· gone = 已经移走/删掉的目录（可不写）。App 会清掉这些路径下的索引\n" +
-            "· 重刮过的老片也要写进 dirs —— App 会先清该目录的 nfo/海报缓存再重扫，" +
-            "否则 115 原地覆盖的新内容看不到\n" +
-            "· 只放新文件、别改已写过的：App 按文件名排序，只处理没读过的那些\n" +
-            "· 可选字段 codes / actors 仅用于日志排查，App 不依赖\n" +
-            "· 每轮只需 1 次列目录请求；有信号时每个变动目录再花几次（列目录 + nfo/海报）",
+            "· dirs：需重扫的影片目录（必须位于媒体库根下；重刮老片也要写入）\n" +
+            "· gone：已移走或删除的目录，可省略\n" +
+            "· 只处理未读过的新文件，不要修改已写入的文件\n" +
+            "· 可选字段 codes / actors 仅用于日志排查",
     )
 }
 
@@ -2066,22 +2229,14 @@ private fun labSection(
     onLabFilterEnabled: (Boolean) -> Unit,
     labDanmuEnabled: Boolean,
     labDanmuApi: String,
-    labDanmuArea: Int,
-    labDanmuTextSize: Float,
-    labDanmuOpacity: Float,
-    labDanmuScroll: Float,
-    labDanmuBlocklist: String,
-    labDanmuDensity: Int,
-    labDanmuCacheDays: Int,
     onLabDanmuEnabled: (Boolean) -> Unit,
-    onLabDanmuArea: (Int) -> Unit,
-    onLabDanmuTextSize: (Float) -> Unit,
-    onLabDanmuOpacity: (Float) -> Unit,
-    onLabDanmuScroll: (Float) -> Unit,
-    onLabDanmuDensity: (Int) -> Unit,
-    onLabDanmuCacheDays: (Float) -> Unit,
     onEditDanmuApi: () -> Unit,
-    onEditDanmuBlocklist: () -> Unit,
+    /** 实验室：API 访问统计开关与两块只读读数 */
+    apiStatsEnabled: Boolean,
+    onApiStatsEnabled: (Boolean) -> Unit,
+    apiStatsSummary: String,
+    apiStatsSnapshot: String,
+    onClearApiStats: () -> Unit,
     avatarSourceEnabled: Boolean,
     avatarSourceUrl: String,
     /** 动作行的副标题：索引状态 / 出错信息 */
@@ -2146,141 +2301,209 @@ private fun labSection(
     onLabMagnetToken: (String) -> Unit,
     onLabMagnetPreviewEnabled: (Boolean) -> Unit,
     onLabMagnetPreviewEndpoint: (String) -> Unit,
+    /** 视频替换（FilesPrefs）：文件页多选栏的「替换」键，把新源换进媒体库对应影片 */
+    labVideoReplaceEnabled: Boolean,
+    onLabVideoReplaceEnabled: (Boolean) -> Unit,
+    /** 替换时写入 nfo 的自定义标签（逗号/顿号/换行分隔） */
+    videoReplaceTags: String,
+    onVideoReplaceTags: (String) -> Unit,
     onTestMagnet: () -> Unit,
 ): SettingsSection = section(SettingsCategory.LAB) {
+    labPlayerItems(
+        labFilterEnabled = labFilterEnabled,
+        onLabFilterEnabled = onLabFilterEnabled,
+        labDanmuEnabled = labDanmuEnabled,
+        onLabDanmuEnabled = onLabDanmuEnabled,
+        labDanmuApi = labDanmuApi,
+        onEditDanmuApi = onEditDanmuApi,
+    )
+    labApiStatsItems(
+        apiStatsEnabled = apiStatsEnabled,
+        onApiStatsEnabled = onApiStatsEnabled,
+        apiStatsSummary = apiStatsSummary,
+        apiStatsSnapshot = apiStatsSnapshot,
+        onClearApiStats = onClearApiStats,
+    )
+    labScrapeSourceItems(
+        sourceOptions = sourceOptions,
+        selectedSourceId = selectedSourceId,
+        tmdbApiKey = tmdbApiKey,
+        tmdbApiBase = tmdbApiBase,
+        tmdbImageBase = tmdbImageBase,
+        metatubeUrl = metatubeUrl,
+        metatubeToken = metatubeToken,
+        jsDirLabel = jsDirLabel,
+        onSetSource = onSetSource,
+        onTmdbApiKey = onTmdbApiKey,
+        onTmdbApiBase = onTmdbApiBase,
+        onTmdbImageBase = onTmdbImageBase,
+        onMetatubeUrl = onMetatubeUrl,
+        onMetatubeToken = onMetatubeToken,
+        onManageSources = onManageSources,
+        onPickJsDir = onPickJsDir,
+    )
+    labScrapeBehaviorItems(
+        scrapeStillsMax = scrapeStillsMax,
+        onScrapeStillsMax = onScrapeStillsMax,
+        scrapeAutoFirst = scrapeAutoFirst,
+        onScrapeAutoFirst = onScrapeAutoFirst,
+    )
+    labProxyItems(
+        tmdbProxy = tmdbProxy,
+        onTmdbProxy = onTmdbProxy,
+    )
+    labAiItems(
+        aiEndpoint = aiEndpoint,
+        aiApiKey = aiApiKey,
+        aiModel = aiModel,
+        aiTemplateOptions = aiTemplateOptions,
+        aiScrapeTpl = aiScrapeTpl,
+        aiRenameTpl = aiRenameTpl,
+        onAiEndpoint = onAiEndpoint,
+        onAiApiKey = onAiApiKey,
+        onAiModel = onAiModel,
+        onAiScrapeTpl = onAiScrapeTpl,
+        onAiRenameTpl = onAiRenameTpl,
+        onManageTemplates = onManageTemplates,
+    )
+    labAvatarItems(
+        avatarSourceEnabled = avatarSourceEnabled,
+        avatarSourceUrl = avatarSourceUrl,
+        avatarIndexNote = avatarIndexNote,
+        avatarCoverageNote = avatarCoverageNote,
+        onAvatarSourceEnabled = onAvatarSourceEnabled,
+        onAvatarSourceUrl = onAvatarSourceUrl,
+        onRefreshAvatarIndex = onRefreshAvatarIndex,
+    )
+    labVideoReplaceItems(
+        labVideoReplaceEnabled = labVideoReplaceEnabled,
+        onLabVideoReplaceEnabled = onLabVideoReplaceEnabled,
+        videoReplaceTags = videoReplaceTags,
+        onVideoReplaceTags = onVideoReplaceTags,
+    )
+    labMagnetItems(
+        labMagnetEnabled = labMagnetEnabled,
+        labMagnetEndpoint = labMagnetEndpoint,
+        labMagnetToken = labMagnetToken,
+        magnetTestNote = magnetTestNote,
+        labMagnetPreviewEnabled = labMagnetPreviewEnabled,
+        labMagnetPreviewEndpoint = labMagnetPreviewEndpoint,
+        onLabMagnetEnabled = onLabMagnetEnabled,
+        onLabMagnetEndpoint = onLabMagnetEndpoint,
+        onLabMagnetToken = onLabMagnetToken,
+        onLabMagnetPreviewEnabled = onLabMagnetPreviewEnabled,
+        onLabMagnetPreviewEndpoint = onLabMagnetPreviewEndpoint,
+        onTestMagnet = onTestMagnet,
+    )
+}
+
+// ---------------- 实验室分组函数（按功能域排：播放器 → 刮削链 → AI → 头像 → 文件页 → 云下载） ----------------
+//
+// 之前的乱源：顶部 10 行（滤镜+弹幕全套）没有小标题；弹幕 8 行观感参数与播放器弹幕面板完全重复
+// （面板本来就是"看着画面调"设计的，设置页那份是纯冗余）；文件页的视频替换插在播放器与媒体库功能
+// 中间；代理藏在「刮削行为」里却还被网页外链播放、浏览器插件共用。
+// 现在每个域一个 labXxxItems 扩展函数（内容只是从原来平铺里原样搬来的），labSection 只负责排顺序
+// —— 以后加实验室功能 = 新建一个域函数插进上面清单，不再往一个大函数里继续堆。
+
+private fun SettingsSectionBuilder.labPlayerItems(
+    labFilterEnabled: Boolean,
+    onLabFilterEnabled: (Boolean) -> Unit,
+    labDanmuEnabled: Boolean,
+    onLabDanmuEnabled: (Boolean) -> Unit,
+    labDanmuApi: String,
+    onEditDanmuApi: () -> Unit,
+) {
+    group("播放器增强")
     switch(
         id = "video_filter",
         title = "视频滤镜",
-        subtitle = "播放器右侧多一个「滤镜」按钮：8 个预设 + 6 个参数滑块",
-        detail = "画面由 GPU 多过一道着色器，4K 高码率片源会略微增加耗电；选「原图」或关掉本开关时" +
-            "仍走原来的渲染路径，零额外开销。VR 视角下滤镜不生效（那条路径的画面由 VR 视窗自己画）。",
+        subtitle = "播放器增加滤镜按钮，含预设与 7 项参数",
+        detail = "4K 高码率下会增加少量耗电；选「原图」或关闭后零额外开销。VR 模式下不生效。",
         checked = labFilterEnabled,
         onChange = onLabFilterEnabled,
     )
     switch(
         id = "danmu",
         title = "弹幕",
-        subtitle = "播放器底部多一个「弹幕」按钮：点开就是弹幕面板，配置都在里面改",
-        detail = "弹幕从**兼容弹弹play 协议**的源拉取（自托管 danmu_api / 弹弹play 官方 / 局域网实例），本机缓存" +
-            "匹配结果与弹幕本体，接口有频控所以同一集短时间内不会重复请求。剧集按文件名里的集号对号入座；" +
-            "电影取搜索的第一条。匹配不上的片（含大部分番号内容）就是没有弹幕，属正常。" +
-            "本页这些参数在播放器的弹幕面板里也能改，改完立刻上看效果、同时写回这里。",
+        subtitle = "播放器增加弹幕按钮，观感参数在面板内调整",
+        detail = "从兼容弹弹play 的源拉取并缓存；按文件名集号匹配，匹配不到则无弹幕。接口有频控，同一集不会短时间重复请求。",
         checked = labDanmuEnabled,
         onChange = onLabDanmuEnabled,
-    )
-    choice(
-        id = "danmu_area",
-        title = "弹幕显示区域",
-        subtitle = "弹幕铺满屏幕上部多少",
-        options = listOf("1/4 屏" to 25, "半屏" to 50, "3/4 屏" to 75, "满屏" to 100),
-        selected = labDanmuArea,
-        onSelect = onLabDanmuArea,
-    )
-    choice(
-        id = "danmu_density",
-        title = "弹幕密度",
-        subtitle = "实际显示多少比例的弹幕（按时间轴均匀抽稀）",
-        options = listOf("25%" to 25, "50%" to 50, "75%" to 75, "100%" to 100),
-        selected = labDanmuDensity,
-        onSelect = onLabDanmuDensity,
-    )
-    slider(
-        id = "danmu_cache_days",
-        title = "弹幕缓存时效",
-        valueText = "$labDanmuCacheDays 天",
-        value = labDanmuCacheDays.toFloat(),
-        range = 1f..30f,
-        steps = 29,
-        subtitle = "期内同一部片直接用本机缓存，不再走网络",
-        onChange = onLabDanmuCacheDays,
-    )
-    slider(
-        id = "danmu_text_size",
-        title = "弹幕字号",
-        valueText = "${labDanmuTextSize.toInt()} sp",
-        value = labDanmuTextSize,
-        range = 12f..28f,
-        steps = 7,
-        onChange = onLabDanmuTextSize,
-    )
-    slider(
-        id = "danmu_opacity",
-        title = "弹幕不透明度",
-        valueText = "${(labDanmuOpacity * 100).toInt()}%",
-        value = labDanmuOpacity,
-        range = 0.3f..1f,
-        steps = 6,
-        onChange = onLabDanmuOpacity,
-    )
-    slider(
-        id = "danmu_scroll",
-        title = "弹幕速度",
-        valueText = "${"%.2f".format(labDanmuScroll)}×",
-        value = labDanmuScroll,
-        range = 0.5f..2f,
-        steps = 5,
-        subtitle = "数值越大滚得越快",
-        onChange = onLabDanmuScroll,
-    )
-    action(
-        id = "danmu_blocklist",
-        title = "弹幕屏蔽词",
-        subtitle = labDanmuBlocklist.ifBlank { "未设置" },
-        detail = "逗号/顿号/换行分隔。弹幕文本里含任一关键词就不显示（子串匹配、忽略大小写）。" +
-            "播放器里的弹幕面板也能改，那边改完立刻生效。",
-        onClick = onEditDanmuBlocklist,
     )
     action(
         id = "danmu_api",
         title = "弹幕源地址",
-        subtitle = labDanmuApi.ifBlank { "未设置（弹幕需自填源地址）" },
-        detail = "任何兼容弹弹play 协议的 HTTP 服务都行。播放器里的弹幕面板也能改 ——" +
-            "在那边改完会连本条目的弹幕缓存一起作废、立刻按新源重新匹配。",
+        subtitle = labDanmuApi.ifBlank { "未设置（需填写弹幕源）" },
+        detail = "兼容弹弹play 协议的 HTTP 地址；在播放器弹幕面板修改后会清空当前条目缓存并重新匹配。",
         onClick = onEditDanmuApi,
     )
-    group("演员头像")
+}
+
+/** 实验室：115 API 访问统计（频控规则未知，先留现场再分析） */
+private fun SettingsSectionBuilder.labApiStatsItems(
+    apiStatsEnabled: Boolean,
+    onApiStatsEnabled: (Boolean) -> Unit,
+    apiStatsSummary: String,
+    apiStatsSnapshot: String,
+    onClearApiStats: () -> Unit,
+) {
+    group("API 访问统计")
     switch(
-        id = "avatar_source",
-        title = "演员头像补全（头像仓库）",
-        subtitle = "没有本地 .actors 头像的演员，按名字去头像仓库取一张",
-        detail = "只在点「更新头像索引」时联网一次（下载十几 MB 的索引，之后查名字是纯本地的）；" +
-            "头像图交给图片库加载并落盘缓存，同一张只下一次。**名字对不上就保持首字母圆底** —— " +
-            "不猜、不会配错脸。注意这类仓库以日文原名为主，中文译名不一定能对上，覆盖情况看下面两行。",
-        checked = avatarSourceEnabled,
-        onChange = onAvatarSourceEnabled,
+        id = "api_access_stats",
+        title = "记录 115 API 访问次数",
+        subtitle = "统计各接口滚动访问次数，触发上限时留样",
+        detail = "记录 /open/* 请求（auth 与图片 CDN 除外）；触发上限时保存窗口计数与服务端返回，最多 500 条。",
+        checked = apiStatsEnabled,
+        onChange = onApiStatsEnabled,
     )
-    text(
-        id = "avatar_source_url",
-        title = "头像源地址",
-        subtitle = "留空即用默认镜像；地址说变就变时可自行替换（改完记得重新更新索引）",
-        value = avatarSourceUrl,
-        placeholder = ActorAvatarSource.DEFAULT_BASE,
-        onChange = onAvatarSourceUrl,
+    info(
+        id = "api_stats_live",
+        title = "实时计数",
+        subtitle = apiStatsSummary,
+    )
+    info(
+        id = "api_stats_limit",
+        title = "上限现场（全部）",
+        subtitle = apiStatsSnapshot,
     )
     action(
-        id = "avatar_source_refresh",
-        title = "更新头像索引",
-        subtitle = avatarIndexNote,
-        detail = "从上面的地址下载索引并在本机建一份紧凑索引，只在你点这里时发生，" +
-            "扫描媒体库、进详情页都不会自己联网。",
-        onClick = onRefreshAvatarIndex,
+        id = "api_stats_clear",
+        title = "清空访问统计",
+        subtitle = "清空计数与上限记录，不影响接口请求",
+        onClick = onClearApiStats,
     )
-    if (avatarCoverageNote.isNotBlank()) {
-        info(id = "avatar_source_coverage", title = "本库覆盖情况", subtitle = avatarCoverageNote)
-    }
+}
+
+private fun SettingsSectionBuilder.labScrapeSourceItems(
+    sourceOptions: List<Pair<String, String>>,
+    selectedSourceId: String,
+    tmdbApiKey: String,
+    tmdbApiBase: String,
+    tmdbImageBase: String,
+    metatubeUrl: String,
+    metatubeToken: String,
+    jsDirLabel: String,
+    onSetSource: (String) -> Unit,
+    onTmdbApiKey: (String) -> Unit,
+    onTmdbApiBase: (String) -> Unit,
+    onTmdbImageBase: (String) -> Unit,
+    onMetatubeUrl: (String) -> Unit,
+    onMetatubeToken: (String) -> Unit,
+    onManageSources: () -> Unit,
+    onPickJsDir: () -> Unit,
+) {
     group("元数据源")
     info(
         id = "source_how",
         title = "怎么用",
-        subtitle = "三种源选一个当「当前源」，下面就是各自的配置；媒体库「⋯」批量补、详情页魔杖单条刮",
-        detail = "TMDB（内置）：检索主流片，自备 key，国内要反代或代理；" +
-            "HTTP 服务源：自建的开源聚合服务，番号类检索最合适，App 只发 HTTP；" +
-            "JS 源：一段脚本一个源，写法见「管理 JS 源」的内置示例。",
+        subtitle = "选择当前源并在下方配置，支持媒体库批量刮与详情页单条刮",
+        detail = "TMDB：内置，需自备 Key，国内通常要反代或代理；HTTP 服务源：适合番号检索，由自建服务处理；" +
+            "JS 源：用脚本扩展，写法见内置示例。",
     )
     choice(
         id = "source_current",
         title = "当前源",
-        subtitle = "刮削/批量用哪个源",
+        subtitle = "刮削与批量操作使用的源",
         options = sourceOptions,
         selected = selectedSourceId,
         onSelect = onSetSource,
@@ -2288,15 +2511,15 @@ private fun labSection(
     text(
         id = "scrape_tmdb_key",
         title = "TMDB API Key",
-        subtitle = "TMDB（内置源）的 key，自备：v3 的 32 位 key 与 v4 的 JWT（eyJ 开头）都认",
+        subtitle = "自备 TMDB Key，支持 v3 Key 或 v4 JWT",
         value = tmdbApiKey,
-        placeholder = "填你自己申请的 TMDB API Key",
+        placeholder = "填写 TMDB API Key",
         onChange = onTmdbApiKey,
     )
     text(
         id = "scrape_tmdb_api",
         title = "TMDB 接口地址",
-        subtitle = "国内直连多半不通，填自建反代（要能拼出 {基址}/3/search/movie）；留空用官方地址",
+        subtitle = "自建反代地址，需支持 {基址}/3/search/movie；留空用官方地址",
         value = tmdbApiBase,
         placeholder = com.open115.pad.data.media.MediaPrefs.DEFAULT_TMDB_API_BASE,
         onChange = onTmdbApiBase,
@@ -2304,7 +2527,7 @@ private fun labSection(
     text(
         id = "scrape_tmdb_image",
         title = "TMDB 图片地址",
-        subtitle = "海报与缩略图的基址；通常和接口地址填同一台反代上的不同前缀",
+        subtitle = "海报与缩略图基址，通常与接口地址同域",
         value = tmdbImageBase,
         placeholder = com.open115.pad.data.media.MediaPrefs.DEFAULT_TMDB_IMAGE_BASE,
         onChange = onTmdbImageBase,
@@ -2312,8 +2535,8 @@ private fun labSection(
     text(
         id = "metatube_url",
         title = "HTTP 服务源地址",
-        subtitle = "自建服务的基址，如 http://192.168.x.x:8090；留空不启用",
-        detail = "刮削逻辑与出口代理都在服务器侧，平板不用翻墙；配完在「当前源」里选它。",
+        subtitle = "自建服务地址，如 http://192.168.x.x:8090；留空不启用",
+        detail = "刮削与代理由服务端处理；配置后在「当前源」中选择它。",
         value = metatubeUrl,
         placeholder = "http://host:8090（留空 = 不启用）",
         onChange = onMetatubeUrl,
@@ -2321,7 +2544,7 @@ private fun labSection(
     text(
         id = "metatube_token",
         title = "服务源 Token（可选）",
-        subtitle = "服务端启动时设了 -token 就填同一个；没设鉴权就留空",
+        subtitle = "与服务端 -token 一致；未启用鉴权则留空",
         value = metatubeToken,
         placeholder = "留空 = 不带鉴权",
         onChange = onMetatubeToken,
@@ -2329,22 +2552,30 @@ private fun labSection(
     action(
         id = "source_manage",
         title = "管理 JS 源",
-        subtitle = "新建/编辑/启用/删除自定义 JS 源",
+        subtitle = "新建、编辑或删除 JS 源",
         onClick = onManageSources,
     )
     action(
         id = "source_dir",
         title = "扫描目录（.js）",
         subtitle = jsDirLabel,
-        detail = "选一个本地文件夹，里面每个 .js 文件自动作为一个源加载（改文件后重进本页刷新）。",
+        detail = "目录内每个 .js 文件视为一个源；修改后重进本页刷新。",
         onClick = onPickJsDir,
     )
+}
+
+private fun SettingsSectionBuilder.labScrapeBehaviorItems(
+    scrapeStillsMax: Int,
+    onScrapeStillsMax: (Int) -> Unit,
+    scrapeAutoFirst: Boolean,
+    onScrapeAutoFirst: (Boolean) -> Unit,
+) {
     group("刮削行为")
     info(
         id = "scrape_tmdb_how",
-        title = "写回是什么行为",
-        subtitle = "结果写回云端：nfo（标题/简介/评分/演员等）+ 海报传到影片目录，写完自动重扫该目录",
-        detail = "只补空：已有 nfo 的影片跳过（详情页手动刮才覆盖）；批量搜索先在面板核对候选再写入。",
+        title = "写回行为",
+        subtitle = "写入 nfo 与海报到影片目录，完成后自动重扫",
+        detail = "默认只补空，已有 nfo 会跳过；详情页手动刮可覆盖。",
     )
     // 右端点是「不限制」挡（内部存 0）：源给多少存多少
     slider(
@@ -2355,9 +2586,8 @@ private fun labSection(
         range = 2f..32f,
         // 只走偶数档（2~30），最右端 32 = 不限制；steps 是两端点之间的刻度数
         steps = 14,
-        subtitle = "刮削写回时每部片存进 extrafanart 目录的剧照张数（按赞数取），下次刮削生效",
-        detail = "取源的背景图按赞数排前 N 张；拉到最右「不限制」= 源给多少存多少，几十张时写回变慢。" +
-            "只管刮削写回，扫描已有的剧照不受限。",
+        subtitle = "写回 extrafanart 的剧照张数，按热度取图",
+        detail = "「不限制」会保存源提供的全部剧照；仅影响刮削写回，不影响已有剧照。",
         onChange = { v ->
             val n = (v / 2f).toInt() * 2
             onScrapeStillsMax(if (n >= 32) 0 else n)
@@ -2366,34 +2596,55 @@ private fun labSection(
     switch(
         id = "scrape_auto_first",
         title = "搜完自动刮第一条",
-        subtitle = "单片刮削搜出结果后 5 秒没手动选，就自动选第一条写回（默认关）",
-        detail = "只在对话框开着时计时，期间你点过候选或「写入云端」就不再自动落笔；关掉对话框挂后台搜索也不会自动写。",
+        subtitle = "搜索 5 秒无操作后自动写入第一条（默认关）",
+        detail = "仅在对话框打开时计时；手动选择候选或关闭对话框后不会自动写入。",
         checked = scrapeAutoFirst,
         onChange = onScrapeAutoFirst,
     )
+}
+
+private fun SettingsSectionBuilder.labProxyItems(
+    tmdbProxy: String,
+    onTmdbProxy: (String) -> Unit,
+) {
+    group("网络代理")
     text(
         id = "scrape_proxy",
-        title = "代理地址（可选）",
-        subtitle = "给整条刮削链出国用：TMDB、图床、JS 源抓站；留空直连",
-        detail = "海外图床在国内直连不稳（域名污染 + SNI 阻断），搜索失败/缩略图空白多半因此。填 HTTP/SOCKS5 代理" +
-            "（如 192.168.x.x:20171 或 socks5://host:1080）；只有刮削走它，115 请求不受影响，局域网服务源自动直连。" +
-            "TMDB 也可改用自建反代。改完立刻生效。",
+        title = "代理地址",
+        subtitle = "刮削、JS 源与网页外链播放共用",
+        detail = "支持 HTTP / SOCKS5 代理，如 192.168.x.x:20171 或 socks5://host:1080。" +
+            "115 请求不受影响，局域网服务源自动直连。",
         value = tmdbProxy,
         placeholder = "host:port / socks5://host:port（留空 = 直连）",
         onChange = onTmdbProxy,
     )
+}
+
+private fun SettingsSectionBuilder.labAiItems(
+    aiEndpoint: String,
+    aiApiKey: String,
+    aiModel: String,
+    aiTemplateOptions: List<Pair<String, String>>,
+    aiScrapeTpl: String,
+    aiRenameTpl: String,
+    onAiEndpoint: (String) -> Unit,
+    onAiApiKey: (String) -> Unit,
+    onAiModel: (String) -> Unit,
+    onAiScrapeTpl: (String) -> Unit,
+    onAiRenameTpl: (String) -> Unit,
+    onManageTemplates: () -> Unit,
+) {
     group("AI 检索词 / 重命名（可选）")
     info(
         id = "scrape_ai_how",
         title = "怎么用",
-        subtitle = "把乱文件名交给大模型洗成干净名字，用在刮削检索词和批量重命名",
-        detail = "填好下面三项（地址/Key/模型）后：单片刮削出现「AI 优化」、批量重命名出现「AI 重命名」。" +
-            "两处都用「提示词模板」，可各设默认、用时也能换。只处理文本，改文件名要你在面板确认；AI 独立直连。",
+        subtitle = "用大模型优化刮削检索词与批量重命名",
+        detail = "填好地址、Key 与模型后，单片刮削显示「AI 优化」，批量重命名显示「AI 重命名」。只处理文本，改名前需确认。",
     )
     text(
         id = "ai_endpoint",
         title = "服务地址",
-        subtitle = "OpenAI 兼容基址，能拼出 {基址}/chat/completions，如 https://api.openai.com/v1",
+        subtitle = "OpenAI 兼容地址，如 https://api.openai.com/v1",
         value = aiEndpoint,
         placeholder = "https://api.openai.com/v1（留空 = 不启用）",
         onChange = onAiEndpoint,
@@ -2401,7 +2652,7 @@ private fun labSection(
     text(
         id = "ai_key",
         title = "API Key",
-        subtitle = "上面服务的密钥（Bearer）",
+        subtitle = "API 密钥",
         value = aiApiKey,
         placeholder = "sk-…",
         onChange = onAiApiKey,
@@ -2409,7 +2660,7 @@ private fun labSection(
     text(
         id = "ai_model",
         title = "模型",
-        subtitle = "模型名，如 gpt-4o-mini / deepseek-chat（三项都填了 AI 才启用）",
+        subtitle = "如 gpt-4o-mini / deepseek-chat（三项齐全才启用）",
         value = aiModel,
         placeholder = "gpt-4o-mini",
         onChange = onAiModel,
@@ -2417,7 +2668,7 @@ private fun labSection(
     choice(
         id = "ai_scrape_tpl",
         title = "刮削 · 默认模板",
-        subtitle = "单片刮削「AI 优化」默认用哪套提示词",
+        subtitle = "「AI 优化」默认提示词",
         options = aiTemplateOptions,
         selected = aiScrapeTpl,
         onSelect = onAiScrapeTpl,
@@ -2425,7 +2676,7 @@ private fun labSection(
     choice(
         id = "ai_rename_tpl",
         title = "重命名 · 默认模板",
-        subtitle = "批量重命名「AI 重命名」默认用哪套提示词",
+        subtitle = "「AI 重命名」默认提示词",
         options = aiTemplateOptions,
         selected = aiRenameTpl,
         onSelect = onAiRenameTpl,
@@ -2433,21 +2684,101 @@ private fun labSection(
     action(
         id = "ai_templates",
         title = "提示词模板",
-        subtitle = "查看内置模板、新建/编辑/删除自定义模板",
+        subtitle = "查看内置模板，管理自定义模板",
         onClick = onManageTemplates,
     )
+}
+
+private fun SettingsSectionBuilder.labAvatarItems(
+    avatarSourceEnabled: Boolean,
+    avatarSourceUrl: String,
+    avatarIndexNote: String,
+    avatarCoverageNote: String,
+    onAvatarSourceEnabled: (Boolean) -> Unit,
+    onAvatarSourceUrl: (String) -> Unit,
+    onRefreshAvatarIndex: () -> Unit,
+) {
+    group("演员头像")
+    switch(
+        id = "avatar_source",
+        title = "演员头像补全",
+        subtitle = "为没有本地头像的演员按名字补全头像",
+        detail = "更新索引时联网一次，之后按名字本地查询；头像加载后落盘缓存。" +
+            "名字匹配不上时保留首字母头像；仓库以日文原名为主，中文译名可能无法匹配。",
+        checked = avatarSourceEnabled,
+        onChange = onAvatarSourceEnabled,
+    )
+    text(
+        id = "avatar_source_url",
+        title = "头像源地址",
+        subtitle = "留空用默认镜像；更换后需重新更新索引",
+        value = avatarSourceUrl,
+        placeholder = ActorAvatarSource.DEFAULT_BASE,
+        onChange = onAvatarSourceUrl,
+    )
+    action(
+        id = "avatar_source_refresh",
+        title = "更新头像索引",
+        subtitle = avatarIndexNote,
+        detail = "仅在点击时下载索引；扫描与详情页不会自动联网。",
+        onClick = onRefreshAvatarIndex,
+    )
+    if (avatarCoverageNote.isNotBlank()) {
+        info(id = "avatar_source_coverage", title = "本库覆盖情况", subtitle = avatarCoverageNote)
+    }
+}
+
+private fun SettingsSectionBuilder.labVideoReplaceItems(
+    labVideoReplaceEnabled: Boolean,
+    onLabVideoReplaceEnabled: (Boolean) -> Unit,
+    videoReplaceTags: String,
+    onVideoReplaceTags: (String) -> Unit,
+) {
+    group("文件页")
+    switch(
+        id = "video_replace",
+        title = "视频替换",
+        subtitle = "文件页多选栏增加「替换」，将选中视频换入媒体库影片",
+        detail = "按文件名匹配目标影片；原片移入回收站，新源移动到原片目录并沿用原片名（保留新源后缀）。替换后自动重扫该目录。",
+        checked = labVideoReplaceEnabled,
+        onChange = onLabVideoReplaceEnabled,
+    )
+    text(
+        id = "video_replace_tags",
+        title = "替换时写入 nfo 的标签",
+        subtitle = "逗号、顿号或换行分隔；与自动画质标签一起写入 nfo",
+        value = videoReplaceTags,
+        placeholder = "如：高码率、自藏精选",
+        onChange = onVideoReplaceTags,
+    )
+}
+
+private fun SettingsSectionBuilder.labMagnetItems(
+    labMagnetEnabled: Boolean,
+    labMagnetEndpoint: String,
+    labMagnetToken: String,
+    magnetTestNote: String,
+    labMagnetPreviewEnabled: Boolean,
+    labMagnetPreviewEndpoint: String,
+    onLabMagnetEnabled: (Boolean) -> Unit,
+    onLabMagnetEndpoint: (String) -> Unit,
+    onLabMagnetToken: (String) -> Unit,
+    onLabMagnetPreviewEnabled: (Boolean) -> Unit,
+    onLabMagnetPreviewEndpoint: (String) -> Unit,
+    onTestMagnet: () -> Unit,
+) {
     group("磁力搜索（云下载配套）")
     switch(
         id = "magnet_enabled",
         title = "启用磁力搜索",
-        subtitle = "云下载页出现「磁力搜索」入口：搜到资源 → 看文件结构 → 一键推进 115 离线下载",
+        subtitle = "云下载页增加磁力搜索，可查看文件并推送离线下载",
         checked = labMagnetEnabled,
         onChange = onLabMagnetEnabled,
     )
     text(
         id = "magnet_endpoint",
         title = "MCP 端点",
-        subtitle = "MCP Streamable HTTP 入口。默认是「纸鸢磁力」的公开端点，自建/换源自己改",
+        subtitle = "MCP Streamable HTTP 地址，默认使用公开端点",
         value = labMagnetEndpoint,
         placeholder = com.open115.pad.data.PlayerPrefs.MAGNET_ENDPOINT_DEFAULT,
         onChange = onLabMagnetEndpoint,
@@ -2455,8 +2786,8 @@ private fun labSection(
     text(
         id = "magnet_token",
         title = "MCP Token",
-        subtitle = "在该网站注册后于 /mcp 页生成；明文只显示一次，忘了就重置一份",
-        detail = "所有工具都要带它（未鉴权一律 401）。与网页登录态独立；换 Token 立即生效。",
+        subtitle = "在服务网站 /mcp 页生成，明文仅显示一次",
+        detail = "未鉴权会返回 401；更换后立即生效。",
         value = labMagnetToken,
         placeholder = "网站 /mcp 页生成的专用 Token",
         onChange = onLabMagnetToken,
@@ -2470,17 +2801,15 @@ private fun labSection(
     switch(
         id = "magnet_preview_enabled",
         title = "磁力预览（视频截图）",
-        subtitle = "看磁力详情时多一条视频截图和一行摘要，用来确认是不是要的那部",
-        detail = "截图由第三方服务生成（默认 whatslink.info）：看详情时会把这条磁力链发给它，" +
-            "不需要 MCP Token，与上面的搜索源相互独立。只有含视频内容的种子才有图，一般 5 张 640px " +
-            "抽样帧；关掉之后不向该服务发任何请求。",
+        subtitle = "磁力详情页显示视频截图与摘要",
+        detail = "截图由第三方服务生成（默认 whatslink.info），详情查看时会把磁力链发给该服务；不含视频的种子可能无图。关闭后不发请求。",
         checked = labMagnetPreviewEnabled,
         onChange = onLabMagnetPreviewEnabled,
     )
     text(
         id = "magnet_preview_endpoint",
         title = "预览服务地址",
-        subtitle = "默认 whatslink.info；自建或换源自己改（只填到域名，路径固定）",
+        subtitle = "默认 whatslink.info，仅填域名，路径固定",
         value = labMagnetPreviewEndpoint,
         placeholder = com.open115.pad.data.PlayerPrefs.MAGNET_PREVIEW_ENDPOINT_DEFAULT,
         onChange = onLabMagnetPreviewEndpoint,
@@ -2488,34 +2817,46 @@ private fun labSection(
     info(
         id = "magnet_how",
         title = "说明",
-        subtitle = "搜索范围是该站的聚合索引库（非全网实时）；第三方服务，可用性不承诺",
-        detail = "流程：云下载页 → 磁力搜索 → 选结果看文件结构 → 推进 115 离线下载（走的就是「添加任务」" +
-            "那套保存位置与错误提示）。资源内容请自行确认合规；推上去之后由 115 审核。",
+        subtitle = "搜索该站聚合索引，非全网实时；第三方服务不保证可用性",
+        detail = "流程：云下载页 → 磁力搜索 → 查看文件结构 → 推送 115 离线下载。资源内容请自行确认合规。",
     )
-    group()
 }
 
 private fun accountSection(
     clientId: String,
     onEditAppId: () -> Unit,
+    webConnected: Boolean,
+    webUid: String,
+    webApp: String,
+    onManageWeb: () -> Unit,
     onLogout: () -> Unit,
 ): SettingsSection = section(SettingsCategory.ACCOUNT) {
     action(
         id = "app_id",
         title = "AppID (client_id)",
         subtitle = clientId.ifBlank { "未设置" },
-        detail = "115 开放平台申请到的应用 ID，授权登录时用它换取令牌。",
+        detail = "115 开放平台应用 ID，用于授权登录。",
         onClick = onEditAppId,
+    )
+    action(
+        id = "web_session",
+        title = "网页会话（云解压 / 目录树）",
+        subtitle = if (webConnected) {
+            "已连接 · $webUid · ${com.open115.pad.data.WebLoginApp.labelOf(webApp)}"
+        } else {
+            "未连接"
+        },
+        detail = "云解压和目录树依赖网页 cookie，与开放平台授权相互独立。扫码连接；不连接不影响其他功能。",
+        onClick = onManageWeb,
     )
     // 退出登录是整页最不可逆的操作，所以：放在账号分类最底、红色标题、点了先确认
     action(
         id = "logout",
         title = "退出登录",
         subtitle = "清除本机保存的授权令牌",
-        detail = "会清掉 access_token 与 refresh_token，需要重新扫码授权。" +
-            "同时会清空目录/海报/图片等本机缓存，避免换账号后看到上一个账号的内容。",
+        detail = "清除授权令牌、网页会话及本机缓存，需要重新扫码授权。",
         danger = true,
-        confirm = "将清除本机保存的 access_token 与 refresh_token，需要重新扫码授权。",
+        confirm = "清除授权令牌、网页会话与本机缓存？需要重新扫码授权。",
         confirmText = "退出",
         onClick = onLogout,
     )
@@ -2538,10 +2879,8 @@ private fun diagSection(
     switch(
         id = "log_to_file",
         title = "写入日志文件",
-        subtitle = "崩溃堆栈与运行日志；只在本机，最多 8MB / 7 天",
-        detail = "关闭后不再写任何日志（包括崩溃记录），adb logcat 调试不受影响。" +
-            "写入前会把 access_token / refresh_token / Authorization / Cookie 等字段打码；" +
-            "日志不会自动上传，只有你点「导出日志」并通过系统分享发送时才会离开本机。",
+        subtitle = "保存崩溃与运行日志，最多 8MB / 7 天",
+        detail = "仅保存在本机，写入前自动脱敏令牌；不会自动上传。关闭后不再记录崩溃日志。",
         checked = logEnabled,
         onChange = onLogEnabled,
     )
@@ -2558,16 +2897,16 @@ private fun diagSection(
         id = "log_export",
         title = "导出日志",
         subtitle = "打包成 zip，通过系统分享发送",
-        detail = "包含运行日志与崩溃记录（如果有）。适合反馈“闪退 / 卡住 / 某功能不对”时附上。",
+        detail = "包含运行日志与崩溃记录，反馈问题时附加。",
         onClick = onExport,
     )
     action(
         id = "log_clear",
         title = "清空日志",
         subtitle = "删除本机全部运行日志与崩溃记录",
-        detail = "只删 files/logs 下的诊断日志，不影响缓存、媒体库和账号信息。",
+        detail = "仅删除诊断日志，不影响缓存、媒体库与账号信息。",
         danger = true,
-        confirm = "将删除本机所有运行日志与崩溃记录，不影响其他数据。",
+        confirm = "删除全部运行日志与崩溃记录？不影响其他数据。",
         confirmText = "清空",
         onClick = onClear,
     )
@@ -2578,7 +2917,7 @@ private fun aboutSection(version: String, onOpenDocs: () -> Unit): SettingsSecti
         info(
             id = "version",
             title = "115 OpenPad v$version",
-            subtitle = "基于 115 开放平台 API 的第三方客户端，为大屏 / 平板优化",
+            subtitle = "基于 115 开放平台 API，为大屏与平板优化",
         )
         action(
             id = "docs",
@@ -2590,8 +2929,7 @@ private fun aboutSection(version: String, onOpenDocs: () -> Unit): SettingsSecti
             id = "disclaimer",
             title = "说明",
             subtitle = "仅供个人学习交流使用，请遵守《115生活开放平台开发者协议》",
-            detail = "BT 原生任务暂未实现；部分清晰度（4K / 原画）需要 115 会员；" +
-                "接口存在频控，操作过快可能被暂时限制。",
+            detail = "BT 原生任务暂未实现；4K / 原画需 115 会员；接口有限流，操作过快可能被暂时限制。",
         )
     }
 
@@ -2834,4 +3172,106 @@ private fun ScrapeSourceManagerDialog(
             }
         }
     }
+}
+
+/**
+ * 恢复备份的版本选择弹层：列出云端的该 kind 备份（新→旧），选一份恢复。
+ * 列表现拉（[BackupManager.listBackups]），打开时先显示加载态。
+ */
+@Composable
+private fun BackupRestorePickerDialog(
+    backup: BackupManager,
+    kind: BackupKind,
+    onDismiss: () -> Unit,
+    onPick: (FileItem) -> Unit,
+) {
+    var loading by remember(kind) { mutableStateOf(true) }
+    var list by remember(kind) { mutableStateOf<List<FileItem>>(emptyList()) }
+    var error by remember(kind) { mutableStateOf<String?>(null) }
+    var selected by remember(kind) { mutableStateOf<FileItem?>(null) }
+
+    LaunchedEffect(kind) {
+        loading = true
+        error = null
+        runCatching { backup.listBackups(kind) }
+            .onSuccess {
+                list = it
+                selected = it.firstOrNull()
+            }
+            .onFailure { error = it.message ?: it.toString() }
+        loading = false
+    }
+
+    FadeAlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("恢复${kind.label}") },
+        text = {
+            Column {
+                Text(
+                    when (kind) {
+                        BackupKind.MEDIA ->
+                            "覆盖本机库数据与记录，图片合并（不清现有图片），恢复后立即生效。"
+                        else -> "覆盖本机数据，恢复后需重启 App 生效。"
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Spacer(Modifier.height(8.dp))
+                Box(Modifier.fillMaxWidth().height(300.dp)) {
+                    when {
+                        loading -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                            CircularProgressIndicator()
+                        }
+                        error != null -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                            Text(error!!, color = MaterialTheme.colorScheme.error)
+                        }
+                        list.isEmpty() -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                            Text("云端还没有这类的备份")
+                        }
+                        else -> LazyColumn {
+                            items(list, key = { it.fid ?: it.fn }) { f ->
+                                val isSel = selected?.fid == f.fid
+                                Row(
+                                    Modifier
+                                        .fillMaxWidth()
+                                        .clickable { selected = f }
+                                        .padding(vertical = 4.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    RadioButton(selected = isSel, onClick = { selected = f })
+                                    Column(Modifier.padding(start = 8.dp)) {
+                                        Text(
+                                            backupStampLabel(f.fn) +
+                                                if (f.fid == list.firstOrNull()?.fid) " · 最新" else "",
+                                            style = MaterialTheme.typography.bodyMedium,
+                                        )
+                                        Text(
+                                            Format.size(f.fs),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(onClick = { selected?.let(onPick) }, enabled = selected != null && !loading) {
+                Text("恢复所选")
+            }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
+    )
+}
+
+/** `pad_config_20261024-013005.zip` → `2026-10-24 01:30:05`；解析失败原样返回文件名 */
+private fun backupStampLabel(fn: String): String {
+    val m = Regex("_(\\d{8})-(\\d{6})\\.zip$").find(fn) ?: return fn
+    val d = m.groupValues[1]
+    val t = m.groupValues[2]
+    return "${d.substring(0, 4)}-${d.substring(4, 6)}-${d.substring(6, 8)} " +
+        "${t.substring(0, 2)}:${t.substring(2, 4)}:${t.substring(4, 6)}"
 }

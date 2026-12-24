@@ -1,35 +1,63 @@
 package com.open115.pad.data.media
 
 import com.open115.pad.util.AppLog as Log
+import com.open115.pad.data.ExportTree
 import com.open115.pad.data.FileItem
 import com.open115.pad.data.FilesPage
 import com.open115.pad.data.ImageUrlResolver
 import com.open115.pad.data.LIST_PAGE_SIZE
 import com.open115.pad.data.OpenApi
+import com.open115.pad.data.VideoPreviewStore
+import com.open115.pad.data.candidatesNamed
 import com.open115.pad.data.envData
+import com.open115.pad.data.extract
+import com.open115.pad.data.parseExportTreeText
 import com.open115.pad.data.parseFilesResponse
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.Serializable
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
+import java.util.concurrent.ConcurrentHashMap
+
+/**
+ * 侧挂素材目录（`extrafanart/` / `.actors/` / `<前缀>-extrafanart/`）列表缓存的格式版本。
+ * 改 [SideArt] 所需缓存字段或解析规则时加 1，旧缓存自动失效。
+ */
+internal const val SIDE_ART_CACHE_VERSION = 1
+
+/**
+ * 侧挂素材目录缓存的 key：目录 cid + 父目录列表里该目录项自己的 `upt`/`uet`。
+ *
+ * 两者都是 0（老服务端/测试数据没有版本信息）时返回 null —— 无法判断内容变没变，
+ * 宁可照旧列一次，也不能拿旧清单冒充满新内容。改名只顶 `uet`、内容增删顶 `upt`，
+ * 所以两个都要进 key。
+ */
+internal fun sideArtCacheKey(kind: String, dirCid: String, upt: Long, uet: Long): String? {
+    if (dirCid.isBlank() || (upt == 0L && uet == 0L)) return null
+    return "sideart|v$SIDE_ART_CACHE_VERSION|$kind|$dirCid|$upt|$uet"
+}
 
 /**
  * 扫描方式。
@@ -42,10 +70,19 @@ import java.io.File
  *   → 它的内容不可能变（115 的目录 `upt` 对成员的增删移入敏感，实测）。省的是列目录请求
  *   （媒体库里绝大多数目录是叶子）。盲区只有"目录内改名"（实测：改名不顶任何时间字段），
  *   靠每轮抽查一部分 + 全量兜底。
+ * - [Tree]：目录树（**网页 cookie 能力**，开放平台没有 export_dir）：先让 115 服务端把库根的
+ *   整棵目录树导出来（一次任务，不带逐目录请求），解析出"路径 → 子项名字集合"与本地比 ——
+ *   两段式剪枝（见 [MediaScanner.runScan] 爬取段）：哈希已养出来的目录走**强判据**（文件级
+ *   全等）；还没养出来的走**弱判据**（目录结构 + 视频名单都在）—— 所以**首轮就不全列**，
+ *   只有新目录/结构变了的子树真列。盲区：已有目录里新增文件、原地重写 nfo（名字不变的
+ *   都看不见）—— 抽查逐步把弱判据升级成强判据；要立刻全覆盖跑一轮快速/增量即可。
+ *   没有 cookie / 导出失败 / 树里找不到库根时**本轮直接失败**（`Progress.error` = 没获取到目录树），
+ *   **不退回增量**：用户点的是目录树扫描，静默换成"每个目录都列一遍"既慢又费频控额度，
+ *   而且界面上看起来就像成功了（见 [MediaScanner.runScan] 开头）。
  *
  * 新加一种方式而不是改掉增量：这条路的判据多、容易出偏差，增量与全量随时可以退回去。
  */
-enum class ScanMode { Full, Incremental, Fast }
+enum class ScanMode { Full, Incremental, Fast, Tree }
 
 /**
  * 定向任务（[QueuedScan.noRecurse]）里的一个目录：扫它自己、还是连子树一起。
@@ -73,6 +110,11 @@ data class QueuedScan(
     val incremental: Boolean,
     /** 快速模式（见 [ScanMode.Fast]）。落盘的老快照没有这个字段 → false = 原增量，正好 */
     val fast: Boolean = false,
+    /**
+     * 目录树模式（[ScanMode.Tree]，网页 cookie 能力）。
+     * 落盘的老快照没有这个字段 → false = 原行为，正好兼容。
+     */
+    val treeScan: Boolean = false,
     val rateLimitMs: Long = 0,
     /** 阶梯限速（[MediaLibraryEntity.rateTiered]）。老快照没有这个字段 → false = 老行为 */
     val rateTiered: Boolean = false,
@@ -142,6 +184,7 @@ data class QueuedScan(
         get() = when {
             !incremental -> ScanMode.Full
             fast -> ScanMode.Fast
+            treeScan -> ScanMode.Tree
             else -> ScanMode.Incremental
         }
 
@@ -154,6 +197,7 @@ data class QueuedScan(
             rootPaths = library.rootPaths,
             incremental = mode != ScanMode.Full,
             fast = mode == ScanMode.Fast,
+            treeScan = mode == ScanMode.Tree,
             rateLimitMs = library.rateLimitMs,
             rateTiered = library.rateTiered,
             tierRestMinutes = library.tierRestMinutes,
@@ -358,7 +402,35 @@ val ScanMode.label: String
         ScanMode.Full -> "全量"
         ScanMode.Incremental -> "增量"
         ScanMode.Fast -> "快速"
+        ScanMode.Tree -> "目录树"
     }
+
+/**
+ * 「目录树扫描」首轮弱判据的**脏标记**：树里有、索引里还没有的**新目录**，
+ * 连同它们全部祖先 —— 这些子树不能被弱判据剪掉。
+ *
+ * 为什么必须标：弱判据只核对"结构没变 + 视频名单都在"，**不负责发现新目录**
+ * （新目录的发现靠 BFS 列目录）。要是让含新目录的子树被剪掉，BFS 就永远走不进去 ——
+ * 而弱判据又没有"这次没列"的记忆，下一轮它还是新目录，永远悬着。
+ * 强判据没有这个问题（哈希对得上 = 直接子项名单全等，新目录会让哈希失配）。
+ *
+ * 纯函数，单测钉住。
+ */
+internal fun treeDirtyAncestors(newDirPaths: Collection<String>, rootPath: String): Set<String> {
+    val dirty = HashSet<String>()
+    for (start in newDirPaths) {
+        var cur = start
+        // 根不标：它永远无条件被列，不需要弱判据
+        while (cur != rootPath && cur.startsWith("$rootPath/")) {
+            // 已标过的路径，它的祖先必然也标过了（之前的循环就是往上走的）
+            if (!dirty.add(cur)) break
+            val parent = cur.substringBeforeLast('/', missingDelimiterValue = rootPath)
+            if (parent == cur) break
+            cur = parent
+        }
+    }
+    return dirty
+}
 
 /**
  * 扫描逻辑版本 —— 快速扫描只剪"用当前这套判据扫过的目录"。
@@ -554,8 +626,10 @@ class ScanLogAccumulator(private val modeLabel: String = SCAN_MODE_PIPELINE) {
  * - .nfo：内容没变（pickCode + upt 相同）**零请求**，见 fetchNfoMeta。
  * - 海报：**首次扫描每条 1 次 downurl + 1 次下载**（[prefetchPoster]），
  *   之后命中落盘字节就零请求 —— 扫完进海报墙/详情页不必再等图。
- * - 剧照（`extrafanart/`）与演员头像（`.actors/`）：**只在"这个目录需要重扫"时各列一次**
- *   （见 [sideArtOf]），增量扫描跳过的目录**一次都不列**。字节一张都不下，留给详情页按需缓存。
+ * - 剧照（`extrafanart/`）与演员头像（`.actors/`）：**只在"这个目录需要重扫"时各列一次**，
+ *   增量/快速扫描跳过的目录**一次都不列**（见 [sideArtOf]）；全量/变化扫描时如果父目录列表里
+ *   这些子目录项自己的 `upt`/`uet` 没变，也会复用落盘的文件清单，不再发列表请求。
+ *   字节一张都不下，留给详情页按需缓存。
  *   这两个目录是刮削一次就不动的素材，不值得每轮扫描都问一遍 —— 实测某库 248 个目录里
  *   164 个（66%）是它们，每轮都列等于把列目录阶段拖成三倍。
  */
@@ -570,6 +644,14 @@ class MediaScanner(
     private val imageCacheDir: File? = null,
     /** 队列落盘（重启接着扫）。为 null = 不落盘（一次性实例 / 测试） */
     private val prefs: MediaPrefs? = null,
+    /**
+     * 「目录树扫描」的原料：把 [rootCid] 这棵子树的目录树导成字节（网页 cookie 能力），
+     * 由 [com.open115.pad.data.parseExportTreeText] 解析。null = 本实例没有这个能力
+     * （开源 master / 没接容器）—— 目录树扫描会直接失败并报"没获取到目录树"，**不退回增量**。
+     */
+    private val exportTreeBytes: (suspend (rootCid: String) -> ByteArray)? = null,
+    /** 树扫描清掉"云盘上已消失的目录"时顺带清预览图缓存。null = 不清（留给上限淘汰） */
+    private val videoPreviews: VideoPreviewStore? = null,
 ) {
     /** 扫描阶段：进度条据此决定是"不确定"还是按目录数走 */
     enum class Phase { Idle, Listing, Indexing }
@@ -620,6 +702,15 @@ class MediaScanner(
          * 「跳过当前」不清队列，所以不置这个数（后面还会有下一个库接着跑）。
          */
         val cancelledQueued: Int = 0,
+        /**
+         * 这一轮**没跑起来**的原因（短标题，界面直接显示）；null = 正常跑/被停止。
+         *
+         * 目前只有目录树扫描会置它（拿不到树 → 本轮不扫、也不退回增量）。
+         * `stopped` 不能借用：那是"用户自己停的"，界面的文案与后续引导完全不同。
+         */
+        val error: String? = null,
+        /** [error] 的细节（导出失败的原因 / 树里缺了什么），日志与界面第二行用；可为 null */
+        val errorDetail: String? = null,
     )
 
     private val _progress = MutableStateFlow(Progress())
@@ -732,6 +823,24 @@ class MediaScanner(
      * 没扫完的那个目录**不写 scan_state**，所以续扫会把它重扫一遍。
      */
     private val stopRequested = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    /**
+     * **整条任务**的停止位：[stopAll] / [skipCurrent] / [stopLibrary] 置位，[drain] 取到新任务时清掉。
+     *
+     * 为什么要和 [stopRequested] 分开：一条任务可能带**多个目录**（流水线同步一次排 N 个，
+     * 多根库每个根跑一轮 runScan）。[stopRequested] 是"这一轮 runScan 收尾"的意图，会被 runScan
+     * 自己消费掉；早先只有它，于是多目录任务里点一次「停止」只停掉当前那个目录
+     * （下一轮 runScan 消费掉停止位、再往后一轮又照跑）—— 流水线排了 6 部就得点 6 次
+     * （用户报的"停止只能停止一部"）。
+     *
+     * 这个位置位后**不随 runScan 收尾清零**：runScan 的各检查点通过 [stopNow] 一起看，
+     * [runTask] 的目录循环也据此跳出，一条任务的所有剩余目录都放弃；
+     * 下一条排队任务在 [drain] 取任务时重新清成 false（"跳过当前、继续下一个"靠它成立）。
+     */
+    private val stopTask = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    /** runScan 内部凡是"要不要继续"的检查都看它：单轮跳过与整条任务放弃都算 */
+    private fun stopNow(): Boolean = stopRequested.get() || stopTask.get()
 
     // ---------------- 扫描队列（可排队、顺序执行） ----------------
 
@@ -1090,6 +1199,7 @@ class MediaScanner(
      *
      * 取出任务时顺手**消费掉停止位**：那是上一条任务的停止意图（见 [skipCurrent] / [stopAll]），
      * 不该让下一个库替它挨这一下 —— 「跳过当前，继续下一个」正是靠这里成立的。
+     * [stopTask]（整条任务放弃）同样在这里清掉：它只约束"被点停止时正在跑的那一条"。
      */
     private suspend fun drain() {
         try {
@@ -1100,6 +1210,7 @@ class MediaScanner(
                         _pending.value = _pending.value.drop(1)
                         _current.value = head
                         stopRequested.set(false)
+                        stopTask.set(false)
                     }
                     head
                 } ?: return
@@ -1171,8 +1282,9 @@ class MediaScanner(
             // 汇总器照旧挂着（它同时挡掉 runScan 那种"一个目录一条记录"的写法），
             // 只是 [QueuedScan.silent] 的任务最后**不落盘**（见下面的说明）
             val sink = ScanLogAccumulator()
-            task.rootCids.zip(task.rootPaths).forEachIndexed { i, entry ->
-                val (cid, path) = entry
+            val dirs = task.rootCids.zip(task.rootPaths)
+            for (i in dirs.indices) {
+                val (cid, path) = dirs[i]
                 runScan(
                     cid, path,
                     // 每目录的递归标记（[QueuedScan.dirDeep]）；老快照没有 → 回退整任务的 deep。
@@ -1186,6 +1298,12 @@ class MediaScanner(
                     libraryName = task.libraryName,
                     logSink = sink,
                 )
+                // 「停止」是整条任务的意图：流水线同步一条任务可能带 N 个目录，
+                // 早先只停当前那个、下一个照跑（用户报的"停止只能停止一部"）。
+                if (stopTask.get()) {
+                    Log.i(TAG, "「${task.libraryName}」流水线任务被停止，剩余 ${dirs.size - i - 1} 个目录不再扫")
+                    break
+                }
             }
             // ★ [QueuedScan.silent]（影片迁移搬完的重扫）**不写扫描记录**：
             //   那是"搬片子顺手扫的"，一部一个任务，记下来就是一片「迁移重扫 · 无新增」
@@ -1197,7 +1315,9 @@ class MediaScanner(
             }
             return
         }
-        task.rootCids.zip(task.rootPaths).forEach { (cid, path) ->
+        val dirs = task.rootCids.zip(task.rootPaths)
+        for (i in dirs.indices) {
+            val (cid, path) = dirs[i]
             runScan(
                 cid, path,
                 includeSubDirs = true,
@@ -1207,6 +1327,11 @@ class MediaScanner(
                 libraryId = task.libraryId,
                 libraryName = task.libraryName,
             )
+            // 多根库同理：停止/跳过是"这一条任务不干了"，不再挨个根扫下去
+            if (stopTask.get()) {
+                Log.i(TAG, "「${task.libraryName}」扫描被停止，剩余 ${dirs.size - i - 1} 个根目录不再扫")
+                break
+            }
         }
     }
 
@@ -1220,6 +1345,11 @@ class MediaScanner(
      */
     fun skipCurrent() {
         stopRequested.set(true)
+        // 这一条任务里**还没轮到的目录也一起放弃**：一条任务 = 一个库 / 流水线同步的一批目录，
+        // "跳过当前"跳过的是这一轮任务，不是其中某一个目录（多目录任务里只停一个的观感
+        // 就是"点了没反应 / 一部一部点"，见 stopTask 的注释）。
+        // 队列不受影响：drain 取到下一个任务时会把两个停止位都清掉。
+        stopTask.set(true)
         // 用户要停这一轮 → 在途现场也不保留：他要停，就别（在这次进程被杀之后）再被问
         // "要不要接着扫" —— 界面那句"用增量扫描可从断点继续"已经把续扫的门留着了。
         // 顺手落盘：不写的话盘上那份还在，进程在收尾的空档里死掉下次启动又会问
@@ -1239,6 +1369,8 @@ class MediaScanner(
      */
     fun stopAll(): Int {
         stopRequested.set(true)
+        // 整条任务（含多根 / 流水线同步的剩余目录）都停，见 stopTask
+        stopTask.set(true)
         val dropped = clearQueue()
         // 「全部停止」/ 登出是**明确的用户意图**：连带把续扫询问与现场清掉 ——
         // 留着的话下次启动会问"要不要接着扫上次那轮"，而用户刚刚才说不要扫。
@@ -1267,6 +1399,7 @@ class MediaScanner(
         cancelQueued(libraryId)
         if (!_progress.value.running || _progress.value.libraryId != libraryId) return false
         stopRequested.set(true)
+        stopTask.set(true) // 多根 / 多目录的那条任务整个停掉，不是只停当前根
         inflight = null
         persistQueue()
         _progress.value = _progress.value.copy(stopping = true)
@@ -1347,7 +1480,7 @@ class MediaScanner(
             run { throttle(rateLimitMs); openApi.files(cid = cid, limit = PAGE_SIZE) },
         )
         // 阶梯限速 / "每 N 次休息"按**真实列目录请求**计（不是按处理了几个目录）：
-        // 快速扫描里被剪掉的目录零请求，按目录计会把几分钟的扫描拖成几十分钟。
+        // 目录树扫描里被剪掉的目录零请求，按目录计会把几分钟的扫描拖成几十分钟。
         scanDirsDone++
         if (first.count <= first.items.size) return first
 
@@ -1378,34 +1511,70 @@ class MediaScanner(
      */
     private suspend fun prefetchDirPosters(dirKey: String, rateLimitMs: Long) {
         if (imageUrlResolver == null || imageCacheDir == null) return
-        for (pc in dao.posterPickCodesInDir(dirKey)) {
-            // 停止检查：这个循环是"跳过目录"里的，不受簇边界那次检查保护 ——
-            // 一个上千条的目录会按限速一张张下完（几十分钟），把「停止」的响应承诺废掉
-            if (stopRequested.get()) return
-            if (prefetchPoster(pc, rateLimitMs)) postersFetched++
-        }
+        postersFetched += prefetchPosters(dao.posterPickCodesInDir(dirKey), rateLimitMs)
     }
 
     /**
-     * 预取一条海报的字节（扫描期顺手做掉，扫完进海报墙就不必再等图）。
+     * 批量预取一批海报的字节（扫描期顺手做掉，扫完进海报墙就不必再等图）。
      *
-     * - 已在本地：纯文件判断，**不占限速等待**（分集继承系列海报时，一季几十集查的是同一张图）
-     * - 没在本地：1 次 downurl + 1 次下载，走同一条限速
-     * - 缓存关掉 / 没有图 / 解析失败：什么都不做（海报是锦上添花，不该让一条索引失败）
+     * 与逐张 [ImageUrlResolver.posterFor] 的差别只在 downurl 次数：每 [POSTER_BATCH_SIZE] 个
+     * pick_code 合成一次批量解析（文档支持逗号分隔），再限量并发落盘；同一目录一季 36 集继承
+     * 同一张系列海报时，去重后只解析、只下载一次。
      *
-     * 返回 true = **这次真的把它落盘了**（进度里"已缓存海报"只数这个）。
-     * 判定方式是落盘后再查一次本地文件，而不是看 [ImageUrlResolver.posterFor] 的返回值 ——
-     * 缓存关掉时它返回的是直链、并没落盘，按返回值算就会虚报。
+     * - 已在本地：纯文件判断，不占限速等待（缓存关掉时也直接跳过，不再白发 downurl）
+     * - 没在本地：每批 1 次 downurl（走扫描器的阶梯限速），字节下载走 CDN
+     * - 失败/无图：静默跳过，海报是锦上添花，不该让扫描失败
+     *
+     * [onFetched] 每批回调一次新增落盘张数，便于长目录实时刷进度。
+     * 返回本次真正新落盘的总张数。
      */
-    private suspend fun prefetchPoster(pickCode: String?, rateLimitMs: Long): Boolean {
-        val resolver = imageUrlResolver ?: return false
-        val dir = imageCacheDir ?: return false
-        if (pickCode.isNullOrBlank()) return false
-        if (resolver.hasCachedPoster(pickCode, dir)) return false
-        throttle(rateLimitMs)
-        runCatching { resolver.posterFor(pickCode, dir) }
-            .onFailure { Log.w(TAG, "海报预取异常 pickCode=$pickCode: ${it.message}") }
-        return resolver.hasCachedPoster(pickCode, dir)
+    private suspend fun prefetchPosters(
+        pickCodes: Collection<String?>,
+        rateLimitMs: Long,
+        onFetched: (Int) -> Unit = {},
+    ): Int {
+        val resolver = imageUrlResolver ?: return 0
+        val dir = imageCacheDir ?: return 0
+        if (pickCodes.isEmpty() || !resolver.isPosterCacheEnabled()) return 0
+        // hasCachedPoster 是 suspend（内部切 IO 做 stat），所以用普通循环而不是 Sequence.filter
+        val missing = ArrayList<String>(pickCodes.size)
+        val seen = HashSet<String>(pickCodes.size)
+        for (raw in pickCodes) {
+            val pc = raw?.takeIf { it.isNotBlank() } ?: continue
+            if (!seen.add(pc)) continue
+            if (!resolver.hasCachedPoster(pc, dir)) missing.add(pc)
+        }
+        if (missing.isEmpty()) return 0
+        var fetched = 0
+        for (chunk in missing.chunked(POSTER_BATCH_SIZE)) {
+            if (stopNow()) break
+            throttle(rateLimitMs)
+            // prefetch 只解析直链写进 LRU；下面 posterFor 命中 LRU，不会为每张再打一次 downurl
+            resolver.prefetch(chunk)
+            if (stopNow()) break
+            coroutineScope {
+                for (pc in chunk) launch {
+                    if (stopNow()) return@launch
+                    try {
+                        resolver.posterFor(pc, dir)
+                    } catch (e: CancellationException) {
+                        // 整轮扫描被停止/取消：别把取消吞掉变成"逐张解析失败"
+                        throw e
+                    } catch (e: Throwable) {
+                        Log.w(TAG, "海报预取异常 pickCode=$pc: ${e.message}")
+                    }
+                }
+            }
+            var newly = 0
+            for (pc in chunk) {
+                if (resolver.hasCachedPoster(pc, dir)) newly++
+            }
+            if (newly > 0) {
+                fetched += newly
+                onFetched(newly)
+            }
+        }
+        return fetched
     }
 
     /**
@@ -1446,6 +1615,7 @@ class MediaScanner(
     ) {
         val incremental = mode != ScanMode.Full
         val fast = mode == ScanMode.Fast
+        val treeWanted = mode == ScanMode.Tree
         /**
          * 日志里标识"这一轮扫的是哪个库的哪个根"。
          *
@@ -1459,7 +1629,9 @@ class MediaScanner(
             // 队列间隙里点的停止（上一条刚跑完、这一条已经出队还没开跑）：这一条不跑了。
             // 与 running = true 在**同一个临界区**里，那个空隙才关得掉。
             // 顺带把停止位消费掉，不让它留给下一个库（放进队循环也做同样的事，见 [drain]）。
-            if (stopRequested.getAndSet(false)) {
+            // ★ 整条任务的停止位（stopTask）不清：它是由 runTask 的目录循环消费的 ——
+            //   多目录任务里第二个目录进来时这里要直接放弃，而不是照跑。
+            if (stopRequested.getAndSet(false) || stopTask.get()) {
                 Log.i(TAG, "「$roundLabel」在开始前被停止，这一轮跳过")
                 return
             }
@@ -1475,6 +1647,8 @@ class MediaScanner(
             )
         }
         var stoppedEarly = false
+        /** 目录树没拿到 → 本轮没跑（不写扫描记录；错误在 [Progress.error] 里） */
+        var treeAborted = false
         // 这几个计数器声明在 try 之外，是为了收尾时能拼出"这次扫描干了什么"（扫描记录 + lastScanAt）。
         // 进度条用的 done 还要判断"这轮到底跑了吗"。
         var done = 0
@@ -1513,6 +1687,177 @@ class MediaScanner(
             // 判据是纯本地的，一次查完全库（见 dao.dirsNeedingOrphanMerge）。
             // 提前到列目录之前：**快速模式的剪枝也要拿它当判据**（在集合里的目录不能剪）。
             val orphanMergeDirs = if (incremental) dao.dirsNeedingOrphanMerge().toHashSet() else emptySet()
+
+            // ---- 目录树模式（网页 cookie 能力）：先让服务端把整棵树导出来 ----
+            // ★ **拿不到树就停**：以前是"保持 null、本轮按增量走"，可用户点的是目录树扫描 ——
+            //   静默换成每个目录都列一遍，又慢又费频控，界面上却像成功了（用户报的问题）。
+            //   现在把原因放进 Progress.error，本轮一个目录都不扫（[finally] 也不写扫描记录）。
+            // 导出在服务端生成、轮询拿结果，期间进度条显示"导出目录树…"；用户点停止
+            // 管不到轮询里头（那是 WebTools 自己的循环），最坏多等一会儿，无害。
+            var tree: ExportTree? = null
+            var treeErrorDetail: String? = null
+            var knownRows: List<ScanStateEntity> = emptyList()
+            if (treeWanted) {
+                _progress.value = _progress.value.copy(currentDir = "导出目录树…（服务端生成，大库要等一会）")
+                val exporter = exportTreeBytes
+                val bytes = if (exporter == null) {
+                    treeErrorDetail = "这个版本没有网页会话导出能力"
+                    null
+                } else {
+                    runCatching { exporter(rootCid) }
+                        .onFailure {
+                            treeErrorDetail = it.message ?: it::class.java.simpleName
+                            Log.w(TAG, "「$roundLabel」导出目录树失败: $treeErrorDetail")
+                        }
+                        .getOrNull()
+                }
+                val parsed = bytes?.let { b ->
+                    parseExportTreeText(b).also {
+                        if (it == null) treeErrorDetail = "导出内容的格式不识别"
+                    }
+                }
+                if (parsed != null) {
+                    val rootBase = rootPath.trimEnd('/').substringAfterLast('/')
+                    knownRows = dao.scanStatesInPath(rootPath)
+                    val rowsUnder = knownRows.filter { it.dirPath != rootPath }
+                    // ★ 在整棵树里**搜**库名节点：实测树根深度不稳定（同一库两次扫描，
+                    // 树根一次是父目录、一次连父级都不是），不能假定树根是谁。
+                    // 候选按"覆盖多少已索引目录"打分取最优——真身必然盖住索引里的子目录。
+                    val candidates = parsed.candidatesNamed(rootBase)
+                    var best: ExportTree? = null
+                    var bestScore = -1
+                    for (rel in candidates) {
+                        val sub = parsed.extract(rel)
+                        if (sub == null) {
+                            Log.i(TAG, "目录树候选「$rel」没有子项，跳过")
+                            continue
+                        }
+                        val score = rowsUnder.count { d -> d.dirPath.removePrefix("$rootPath/") in sub.allPaths }
+                        Log.i(TAG, "目录树候选「$rel」：覆盖 $score/${rowsUnder.size} 个已索引目录")
+                        if (score > bestScore) {
+                            bestScore = score
+                            best = sub
+                        }
+                    }
+                    if (best != null && (bestScore > 0 || rowsUnder.isEmpty())) {
+                        tree = best
+                        Log.i(
+                            TAG,
+                            "目录树解析：根=「${best.rootName}」，目录 ${best.childNames.size} 个、" +
+                                "条目 ${best.allPaths.size} 个（候选 ${candidates.size} 个、覆盖 $bestScore）",
+                        )
+                    } else {
+                        treeErrorDetail = "导出内容里找不到可用的库根「$rootBase」"
+                        Log.w(
+                            TAG,
+                            "「$roundLabel」树里找不到可用的「$rootBase」子树" +
+                                "（树根=「${parsed.rootName}」，顶层子项=${parsed.childNames[""].orEmpty().take(8)}）",
+                        )
+                    }
+                }
+            }
+
+            /**
+             * 树里每个目录的**子项名字集合哈希**与**子项名字集合**，按库内绝对路径放好。
+             * 哈希拿去对 `scan_state.treeFingerprint`（强判据）；名字集合给首轮的弱判据
+             * （对 `movies.videoName`，见下面剪枝那段）。
+             */
+            val treeHashByPath: Map<String, String> = tree?.childNames?.entries?.associate { (rel, names) ->
+                (if (rel.isEmpty()) rootPath else "$rootPath/$rel") to namesTreeHashOf(names)
+            } ?: emptyMap()
+            val treeNamesByPath: Map<String, Set<String>> = tree?.childNames?.entries?.associate { (rel, names) ->
+                (if (rel.isEmpty()) rootPath else "$rootPath/$rel") to names
+            } ?: emptyMap()
+            /** 首轮弱判据的脏标记：新目录（树里有、索引里没有）自己与全部祖先都不可剪 */
+            var dirtyAncestorPaths: Set<String> = emptySet()
+            /**
+             * 索引里每个目录的**直接子目录名**（清理过已消失目录之后现算）。
+             *
+             * 树里"只有空目录 / 只有被屏蔽子项"的目录**没有 childNames 项**（解析器不为它建键），
+             * 以前这类路径 `want == null` 一律照列 —— 库里有一批空的演员目录时，每轮都要逐个
+             * 列一次，看起来就是"全部遍历"。现在拿"索引里还有没有东西"判断能不能剪。
+             */
+            var indexedChildDirs: Map<String, Set<String>> = emptyMap()
+
+            // ---- 删除检测（树扫描独有的能力）----
+            // 索引里记过、树里已经没有的目录 = 云盘上被删/被挪走了 → 按路径清整棵索引。
+            // 普通扫描根本走不进已删除的目录（父目录列表里它没了，BFS 到不了它），
+            // 除了同步信号与文件页上报，这里是唯一能兜住"别的客户端删的/挪走的"的地方。
+            if (tree != null) {
+                val treePaths = tree.allPaths.mapTo(HashSet()) { rel ->
+                    if (rel.isEmpty()) rootPath else "$rootPath/$rel"
+                } + rootPath
+                // ★ 零匹配保险阀：索引里的目录一个都对不上树 = 树不可信（候选打分侥幸通过但内容
+                // 漂移/格式变了）。这时删除清理会把整库清光 —— 不清理，本轮直接失败（不退回增量）。
+                val overlap = knownRows.count { it.dirPath in treePaths }
+                if (knownRows.size >= 10 && overlap == 0) {
+                    Log.w(
+                        TAG,
+                        "「$roundLabel」目录树与索引零匹配（${knownRows.size} 个目录全对不上），树不可信",
+                    )
+                    tree = null
+                    treeErrorDetail = "目录树与已索引目录完全对不上（导出内容异常）"
+                } else {
+                    val gone = knownRows
+                        .filter { it.dirPath != rootPath && it.dirPath !in treePaths }
+                    for (row in gone) {
+                        if (stopRequested.get()) break
+                        runCatching {
+                            val keys = dao.mediaKeysInPath(row.dirPath)
+                            val pcs = dao.pickCodesInPath(row.dirPath).mapNotNull { it.videoPickCode }
+                            dao.purgeMovieTraces(keys)
+                            dao.deleteMovies(keys)
+                            dao.deleteScanStateInPath(row.dirPath)
+                            if (pcs.isNotEmpty()) videoPreviews?.deleteFor(pcs)
+                            Log.i(TAG, "目录树对比：「${row.dirPath}」已不在云盘，清掉 ${keys.size} 条索引")
+                        }.onFailure { Log.w(TAG, "清理已消失目录「${row.dirPath}」失败: ${it.message}") }
+                    }
+                    if (gone.isNotEmpty()) {
+                        Log.i(TAG, "「$roundLabel」目录树对比：${gone.size} 个目录已消失，索引已清")
+                    }
+                    // 首轮弱判据的脏标记：树里有、索引里还没有的**新目录**，连同全部祖先。
+                    // 这些子树不能被弱判据剪 —— 剪了的话新目录永远没人列（弱判据不哈希、
+                    // 没有"这次没列"的记录，下一轮它还是"新目录"）。
+                    val indexedDirs = knownRows.mapTo(HashSet()) { it.dirPath }
+                    dirtyAncestorPaths = treeDirtyAncestors(
+                        tree.childNames.keys
+                            .map { rel -> if (rel.isEmpty()) rootPath else "$rootPath/$rel" }
+                            .filter { it != rootPath && it !in indexedDirs },
+                        rootPath,
+                    )
+                    // 清理过已消失目录之后再查一次：拿"索引里现在还剩什么"判断空目录能不能剪
+                    indexedChildDirs = dao.scanStatesInPath(rootPath).mapNotNull { row ->
+                        val p = row.dirPath ?: return@mapNotNull null
+                        if (p == rootPath) return@mapNotNull null
+                        val parent = p.substringBeforeLast('/', "")
+                        if (parent.isEmpty() || parent == p) null else parent to p.substringAfterLast('/')
+                    }.groupBy({ it.first }, { it.second }).mapValues { it.value.toHashSet() }
+                }
+            }
+
+            // ★ 目录树扫描拿不到树 → **本轮到此为止**：不列任何目录、不写 scan_state、
+            //   不写扫描记录，界面上直接显示 `error`（见 Progress.error）。以前这里会
+            //   "保持 tree=null 按增量走"，用户点的是目录树扫描却悄悄跑成增量 —— 又慢又费频控。
+            if (treeWanted && tree == null) {
+                // 导出那十几秒里用户点了停止：按"停止"收尾，别报成"没获取到目录树"
+                if (stopRequested.getAndSet(false)) {
+                    stoppedEarly = true
+                    Log.i(TAG, "「$roundLabel」目录树导出期间被停止")
+                    return
+                }
+                treeAborted = true
+                _progress.value = _progress.value.copy(
+                    error = "没获取到目录树",
+                    errorDetail = treeErrorDetail?.take(160),
+                    currentDir = rootPath,
+                )
+                Log.w(
+                    TAG,
+                    "「$roundLabel」没获取到目录树（${treeErrorDetail ?: "未知原因"}），" +
+                        "本轮不扫描（不退回增量）",
+                )
+                return
+            }
 
             /** 进度刷新：done / 已发现 / 已入库 / 已缓存图一次写全，顺带把续扫现场按步长落盘 */
             fun noteProgress() {
@@ -1554,7 +1899,7 @@ class MediaScanner(
                     restingUntil = System.currentTimeMillis() + total,
                 )
                 var left = total
-                while (left > 0 && !stopRequested.get()) {
+                while (left > 0 && !stopNow()) {
                     val slice = minOf(left, 1000L)
                     kotlinx.coroutines.delay(slice)
                     left -= slice
@@ -1563,11 +1908,12 @@ class MediaScanner(
             }
 
             /**
-             * 一个目录处理完了：计数 → 刷进度 → 该休息就休息（每 [TIER_REST_EVERY] 个目录一次）。
+             * 一个目录处理完了：计数 → 刷进度 → 该休息就休息。
              *
-             * 收在一处是为了**阶梯限速的计数不漏**：`done` 有四个 ++ 的出口（被屏蔽的、剪掉的、
-             * 指纹没变跳过的、真索引的）。漏一个的后果不是报错，而是阶梯比设置走得慢 ——
-             * 防 ban 的那道闸悄悄失效，真机上只会以"莫名其妙被限流"的形式暴露。
+             * ★ 这里**不再**给阶梯限速/休息的计数（[scanDirsDone]）加一：它现在在 [listFiles]
+             *   里按**真实列目录请求**计。目录树扫描里绝大多数目录是"剪掉、一次都不列"，
+             *   按目录计的话几百个零请求的目录照样触发"每 100 个休息几分钟"，扫描能被拖成
+             *   几十分钟（真机实测：600 个目录的库一轮要歇 6 次）。
              */
             /**
              * 一个目录处理完了：计数 → 刷进度 → 该休息就休息。
@@ -1591,7 +1937,7 @@ class MediaScanner(
              * 处理逻辑与"先爬完再统一索引"那版一字不差，所以入库结果也没有区别。
              */
             suspend fun process(listing: DirListing): Boolean {
-                if (stopRequested.get()) return false
+                if (stopNow()) return false
                 _progress.value = _progress.value.copy(currentDir = listing.path)
                 // 被屏蔽的目录（侧挂素材 / 花絮）不该出现在这里（爬取那边已经剪掉），
                 // 这道判断是兜底：万一以后有人改了剪枝、或者换了入口，混进来的后果不是报错
@@ -1650,6 +1996,11 @@ class MediaScanner(
                                 hasSubDirs = hasTraversableSubDirs(page),
                                 logicVersion = SCAN_LOGIC_VERSION,
                                 scannedAt = System.currentTimeMillis(),
+                                // 名字集合哈希顺手刷新（页在手上零成本）：快速/增量扫过的目录
+                                // 也把这一列养起来，之后切目录树扫描不用先整库补一轮
+                                treeFingerprint = namesTreeHashOf(
+                                    page.items.filter { !isIgnoredDirName(it.fn) }.map { it.fn },
+                                ),
                             ),
                         )
                         // 跳过不等于不管：把库里已有条目的海报补到本地。
@@ -1737,11 +2088,27 @@ class MediaScanner(
                 // 也用它判"哪些是本次新增的片"（原本只在清陈旧时查，提前到这里复用，不多花查询）
                 val keysBefore = dao.mediaKeysInDir(listing.cid).toSet()
                 val produced = mutableSetOf<String>()
+                // 本目录成功入库的海报 pick_code：簇循环结束后统一批量解析/落盘——
+                // 逐簇 prefetchPoster 会把"一季 36 集共用 1 张系列海报"变成 36 次 downurl
+                val posterPickCodes = LinkedHashSet<String>()
+                // nfo 同理：先把本目录所有簇要用的 nfo 批量解析直链、有限并发下载，
+                // 不再每集各打一次 downurl + 各等一次限速。缓存命中的不会进网络请求。
+                val nfoPrefetch = prefetchNfoMeta(
+                    requests = scan.clusters.mapNotNull { cluster ->
+                        cluster.nfo?.takeIf { it.pickCode.isNotBlank() }?.let { it.pickCode to it.upt }
+                    },
+                    rateLimitMs = rateLimitMs,
+                    stopNow = { stopNow() },
+                )
+                if (stopNow()) return false
                 var failed = false
                 var aborted = false
                 if (cdBase != null && cdLead != null && cdArt != null) {
                     try {
-                        produced += indexCdGroup(listing, cdBase, cdLead, cdArt, rateLimitMs, sideArt)
+                        produced += indexCdGroup(
+                            listing, cdBase, cdLead, cdArt, rateLimitMs, sideArt, posterPickCodes,
+                            nfoPrefetch = nfoPrefetch,
+                        )
                         movies++
                     } catch (e: Exception) {
                         failed = true
@@ -1777,7 +2144,8 @@ class MediaScanner(
                             listing.cid, listing.path, showCluster,
                             isEpisodeLike = false, rateLimitMs = rateLimitMs,
                             ancestor = null, sideArt = sideArt, keyOverride = null,
-                            keyScope = keyScope,
+                            keyScope = keyScope, posterPickCodes = posterPickCodes,
+                            nfoPrefetch = nfoPrefetch,
                         )
                         produced += showKey
                         movies++
@@ -1794,7 +2162,7 @@ class MediaScanner(
                 }
                 for (cluster in scan.clusters) {
                     // 簇边界也查一次：一个大目录可能有很多簇，每个簇都要一次 downurl + 一次 nfo 下载
-                    if (stopRequested.get()) {
+                    if (stopNow()) {
                         aborted = true
                         break
                     }
@@ -1808,6 +2176,8 @@ class MediaScanner(
                             sideArt = sideArt,
                             keyOverride = cdKeys[cluster.prefix],
                             keyScope = keyScope,
+                            posterPickCodes = posterPickCodes,
+                            nfoPrefetch = nfoPrefetch,
                         )
                         movies++
                         // 大目录（一季几十集）里让"已入库/已缓存图"跟着动，不然进度条整段不动
@@ -1850,6 +2220,14 @@ class MediaScanner(
                         if (row.seriesKey == null) newKeys += key
                     }
                 }
+                if (posterPickCodes.isNotEmpty()) {
+                    // 批量补海报字节：每 40 个 pick_code 只占一次 downurl（走扫描器限速），
+                    // 同一系列/多集共用的那张图在这里已去重。逐批回调让长目录的进度继续动。
+                    prefetchPosters(posterPickCodes, rateLimitMs) { newly ->
+                        postersFetched += newly
+                        _progress.value = _progress.value.copy(postersFetched = postersFetched)
+                    }
+                }
                 dao.upsertScanState(
                     ScanStateEntity(
                         dirKey = listing.cid,
@@ -1869,6 +2247,11 @@ class MediaScanner(
                         // 代价：往 extrafanart 里加图只影响详情页剧照，要等抽查/全量才补上。
                         hasSubDirs = hasTraversableSubDirs(page),
                         logicVersion = SCAN_LOGIC_VERSION,
+                        // 名字集合哈希（屏蔽目录除外，与树解析同一口径）：目录树扫描拿它与
+                        // 树里算出的哈希对 —— 相等 = 结构没变，整棵子树零请求跳过
+                        treeFingerprint = namesTreeHashOf(
+                            page.items.filter { !isIgnoredDirName(it.fn) }.map { it.fn },
+                        ),
                     ),
                 )
                 finishDir()
@@ -1922,7 +2305,7 @@ class MediaScanner(
                     var whyChanged = 0
                     var whyOther = 0
                     while (queue.isNotEmpty()) {
-                        if (stopRequested.get()) {
+                        if (stopNow()) {
                             stoppedEarly = true
                             break
                         }
@@ -1967,6 +2350,106 @@ class MediaScanner(
                             // 想验"改名顶不顶 uet / upt"，就看同一个目录两轮日志里的这两个值 ——
                             // 剪掉的那条也会打（上面那行），所以"该剪 / 不该剪"都能对上号。
                             Log.i(TAG, "快速·列 ${next.path}（upt=${next.entry.upt} uet=${next.entry.uet}）")
+                        } else if (treeHashByPath.isNotEmpty()) {
+                            // 目录树剪枝，两段式：
+                            //
+                            // 强判据：树里这个目录的**子项名字集合哈希**与上次扫描存的一致
+                            // → 文件级全等（增/删/改名都看得见）→ 整棵子树连列都不列。
+                            // 与快速剪枝的两个本质差别：① 中间层目录也能剪（变化直接写在树里，
+                            // 不靠 upt 向上传播）；② 改名/删除/移入都看得见。
+                            //
+                            // 弱判据（首轮兜底，`treeFingerprint` 还没被任何一轮扫描养出来）：
+                            // 子树里没有"树里有、索引里没有"的新目录（脏标记），且索引里每条的
+                            // 视频文件名（videoName）都还在树里 —— 目录结构没变、没有视频被删/改名。
+                            // ★ 抓不住：已有目录里**新增**文件、nfo/海报被删（这些名字索引没存）。
+                            // 抽查会逐步把弱判据剪过的目录真列一遍把哈希养出来，之后自动升级成强判据；
+                            // 想立刻全覆盖就跑一轮快速/增量（任何模式列到的目录都会顺手补哈希）。
+                            // 树里查不到这个路径（树生成后目录又被并发动了 / 树较旧）→ 不剪，照列。
+                            val st = dao.scanState(next.cid)
+                            val want = treeHashByPath[next.path]
+                            val inTree = treeNamesByPath[next.path]
+                            val rel = next.path.removePrefix("$rootPath/")
+                            // 树里有没有这个路径（allPaths 含文件与空目录；不含被屏蔽的子树）
+                            val treeKnowsPath = next.path == rootPath || rel in tree?.allPaths.orEmpty()
+                            val base = st != null &&
+                                st.status == 2 &&
+                                st.logicVersion == SCAN_LOGIC_VERSION &&
+                                st.dirPath == next.path &&
+                                next.cid !in orphanMergeDirs
+                            var prunable = false
+                            var reason = ""
+                            if (base && treeKnowsPath) {
+                                if (inTree == null) {
+                                    // ★ 树里这一层没有**非屏蔽子项**（空目录 / 只有花絮素材）：解析器
+                                    //   不为它建 childNames 项，所以以前 want==null → 每轮都照列。
+                                    //   库里有一批空演员目录时就是"全部遍历"的观感。
+                                    //   只有索引里也确实没东西了（没有直接视频、没有子目录）才剪 ——
+                                    //   否则要列一次把云端已删的旧行清掉，下一轮自然就剪了。
+                                    val hasIndexed = dao.videoNamesInDir(next.cid).isNotEmpty() ||
+                                        indexedChildDirs[next.path].orEmpty().isNotEmpty()
+                                    if (!hasIndexed && next.path !in dirtyAncestorPaths) {
+                                        prunable = true
+                                        reason = "树里是空目录（索引已无内容）"
+                                    }
+                                } else {
+                                    prunable = st.treeFingerprint == want
+                                    reason = "结构与上次一致"
+                                    if (!prunable && st.treeFingerprint.isEmpty() &&
+                                        next.path !in dirtyAncestorPaths
+                                    ) {
+                                        val names = dao.videoNamesInDir(next.cid)
+                                        // 有直接视频的目录：索引里的视频名单必须全都还在树里（判据从宽）
+                                        // 没有直接视频的目录（演员/分类这种中间层）：原判据直接放弃，
+                                        // 于是这类目录**每轮都要列一次** —— 演员多的库看起来就是"全部遍历"。
+                                        // 树里这一层也没有**直接视频文件**时剪掉它是安全的：
+                                        //  · 子树里有新目录 → 脏标记（dirtyAncestorPaths）已经拦住了，不会走到这里；
+                                        //  · 子目录各自还有自己的判据（但剪掉本层就进不去子层了，见下面说明）。
+                                        // ★ 与强判据同一套"剪一层 = 跳过整棵子树"的取舍：已有目录里新增
+                                        //   nfo/海报这种盲区本来就有（靠抽查/增量兜底），这里不额外放宽。
+                                        val videosOk = if (names.isNotEmpty()) {
+                                            names.all { it in inTree }
+                                        } else {
+                                            inTree.none { isVideoFileName(it) }
+                                        }
+                                        if (videosOk) {
+                                            prunable = true
+                                            reason = if (names.isEmpty()) {
+                                                "首轮·中间层无直接视频（哈希待抽查补上）"
+                                            } else {
+                                                "首轮·目录结构与视频名单一致（哈希待抽查补上）"
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if (prunable && st != null) {
+                                Log.i(TAG, "目录树·剪掉 ${next.path}（$reason）")
+                                prunedCount++
+                                discovered++
+                                prunedListings += DirListing(
+                                    cid = next.cid,
+                                    path = next.path,
+                                    page = null,
+                                    pruned = true,
+                                    lastVerifiedAt = st.scannedAt,
+                                    parentUpt = next.entry.upt,
+                                    parentUet = next.entry.uet,
+                                )
+                                continue
+                            }
+                            // 没剪的原因说清楚：排查"为什么还在全量列目录"只有这一行能回答
+                            val why = when {
+                                st == null -> "无扫描状态"
+                                st.status != 2 -> "上次没扫完"
+                                st.logicVersion != SCAN_LOGIC_VERSION -> "判据版本待补"
+                                st.dirPath != next.path -> "路径变了（记的是 ${st.dirPath}）"
+                                next.cid in orphanMergeDirs -> "待合并老数据"
+                                !treeKnowsPath -> "树里没有这个路径"
+                                inTree == null -> "树里是空目录，索引里还有内容要清"
+                                st.treeFingerprint.isEmpty() -> "树哈希待补（弱判据未通过）"
+                                else -> "结构与树不一致"
+                            }
+                            Log.i(TAG, "目录树·列 ${next.path}（$why）")
                         }
                         val page = listFiles(next.cid, next.path, rateLimitMs)
                         discovered++
@@ -2017,7 +2500,7 @@ class MediaScanner(
                     Log.i(TAG, "快速·抽查 $sample 个最久没复核的目录（候选 ${prunedListings.size} 个）")
                 }
                 for (listing in prunedListings) {
-                    if (stopRequested.get()) {
+                    if (stopNow()) {
                         stoppedEarly = true
                         break
                     }
@@ -2084,7 +2567,10 @@ class MediaScanner(
             // 媒体库自己的记录里留一条：**何时扫的、扫的哪个库、结果、新增了哪些片**
             // （表 scan_log → 媒体库页的「扫描记录」，那里用海报图展示新增影片）。
             // **跑没跑完都记** —— 用户就是靠它回答"上次扫到哪儿了"。翻车了也只当没记，不影响扫描本身。
+            // 例外：目录树没拿到（一个目录都没扫）**不记** —— 那不是一次扫描结果，
+            // 记下来只会显示成"未完成（列目录中断）"，误导用户去查网络。
             runCatching {
+                if (treeAborted) return@runCatching
                 val report = ScanReport(
                     libraryName = libraryLabel(libraryId, rootPath),
                     startedAt = startedAt,
@@ -2129,6 +2615,9 @@ class MediaScanner(
             _batchNew.value += newKeys.size
             // 收尾统一放 finally：正常结束、抛异常、被停止三条路都要把 running 落回去，
             // 否则 UI 会永远停在"扫描中"、且 awaitStopped 的等待永远等不到
+            // 「这一轮」的停止位到此为止（下一轮目录 / 下一个任务别替它挨）；
+            // 「整条任务」的停止意图在 stopTask 里，由 runTask 的目录循环消费，这里不动。
+            stopRequested.set(false)
             _progress.value = _progress.value.copy(
                 running = false,
                 stopping = false,
@@ -2246,7 +2735,8 @@ class MediaScanner(
      *
      * ★ **调用点必须在"增量跳过"判断之后**：跳过 = 不打扰云端，这两个目录也就一次都不列。
      *   它们的内容是刮削一次就不动的素材（剧照十几张、头像几张），每轮扫描都重新列一遍
-     *   纯属浪费频控额度 —— 而"目录的 cid"是从**父目录的列表项**里免费拿到的，不需要额外请求。
+     *   纯属浪费频控额度 —— 而"目录的 cid"是从**父目录的列表项**里免费拿到的，不需要额外请求；
+     *   连父目录自己都要重扫时，再用子目录项的 `upt`/`uet` 复用已缓存的清单（见 [sideDirFiles]）。
      *
      * 没有这两个目录就返回空 SideArt（调用方据此清掉旧值）—— 与"这次拿不到清单"
      * （includeSubDirs=false，调用方直接传 null）必须分开。
@@ -2268,20 +2758,51 @@ class MediaScanner(
             if (!d.isDir) return@mapNotNull null
             val fid = d.fid?.takeIf { it.isNotEmpty() } ?: return@mapNotNull null
             val prefix = perMovieFanartPrefix(d.fn)?.lowercase() ?: return@mapNotNull null
-            val files = extraFanartFilesOf(fileRefsOf(listFiles(fid, "$parentPath/${d.fn}", rateLimitMs)))
+            val files = extraFanartFilesOf(
+                sideDirFiles(d, "fanart", "$parentPath/${d.fn}", rateLimitMs),
+            )
             prefix to (fid to files)
         }.toMap()
         return SideArt(
             fanart = fanartDir?.let {
-                extraFanartFilesOf(fileRefsOf(listFiles(it.fid!!, "$parentPath/${it.fn}", rateLimitMs)))
+                extraFanartFilesOf(sideDirFiles(it, "fanart", "$parentPath/${it.fn}", rateLimitMs))
             } ?: emptyList(),
             fanartDirCid = fanartDir?.fid,
             fanartByPrefix = perMovie,
             actorsDirCid = actorsDir?.fid,
             actorAvatars = actorsDir?.let {
-                actorAvatarFilesOf(fileRefsOf(listFiles(it.fid!!, "$parentPath/${it.fn}", rateLimitMs)))
+                actorAvatarFilesOf(sideDirFiles(it, "actors", "$parentPath/${it.fn}", rateLimitMs))
             } ?: emptyMap(),
         )
+    }
+
+    /**
+     * 列一个侧挂素材目录，命中版本缓存时**零请求**。
+     *
+     * 父目录列表已经免费给出子目录项自己的 `upt`/`uet`（见 [FileItem]）：只要这两个值没变，
+     * 目录里的文件清单就没变（与快速/增量扫描剪枝用的是同一条 115 语义）。缓存拿 [cache] 的
+     * 文本池落盘，key 见 [sideArtCacheKey]；没缓存（测试/关闭缓存/初次扫描）才真列一次。
+     * 列表请求失败时异常继续向上抛（不会把失败当空目录写缓存）。
+     */
+    private suspend fun sideDirFiles(
+        item: FileItem,
+        kind: String,
+        dirPath: String,
+        rateLimitMs: Long,
+    ): List<FileRef> {
+        val fid = item.fid?.takeIf { it.isNotEmpty() } ?: return emptyList()
+        val key = sideArtCacheKey(kind, fid, item.upt, item.uet)
+        if (key != null) {
+            cache?.getText(key)?.let { entry ->
+                val cached = runCatching {
+                    sideArtJson.decodeFromString<List<FileRef>>(entry.body)
+                }.getOrNull()
+                if (cached != null) return cached
+            }
+        }
+        val files = fileRefsOf(listFiles(fid, dirPath, rateLimitMs))
+        if (key != null) cache?.putText(key, sideArtJson.encodeToString(files))
+        return files
     }
 
     /** 父目录列表里那个侧挂素材目录项（名字不区分大小写；没有 fid 的用不了，跳过） */
@@ -2444,12 +2965,16 @@ class MediaScanner(
         keyOverride: String? = null,
         /** 跨库同名影片的键归属；null = 不是在为某个库扫（键直接用 [mediaKeyOf] 的结果） */
         keyScope: KeyScope? = null,
+        /** 成功入库的 posterPickCode 收集到这里，由目录级调用方统一批量预取（见 [prefetchPosters]） */
+        posterPickCodes: MutableSet<String> = LinkedHashSet(),
+        /** 本目录已批量拉好的 nfo（pickCode → 解析结果）；键不存在时才回退单条拉取 */
+        nfoPrefetch: Map<String, NfoMeta>? = null,
     ): String {
         var meta = NfoMeta()
         cluster.nfo?.let { nfo ->
             if (nfo.pickCode.isNotEmpty()) {
                 try {
-                    meta = fetchNfoMeta(nfo.pickCode, nfo.upt, rateLimitMs)
+                    meta = nfoPrefetch?.get(nfo.pickCode) ?: fetchNfoMeta(nfo.pickCode, nfo.upt, rateLimitMs)
                     if (!meta.hasContent) {
                         Log.w(TAG, "nfo 解析为空 ${cluster.prefix}（直链/内容异常），详情页会按需重拉")
                     }
@@ -2483,8 +3008,9 @@ class MediaScanner(
                 .orEmpty(),
             dirPath = dirPath,
         )
-        // sideArt == null 表示"这次看不到子目录"→ 保留旧值；非 null 时以它为准（空列表就是没有）
-        val prev = if (sideArt == null) dao.movie(key) else null
+        // prev：库里已有的这一行。sideArt != null 时原来不查（子目录素材以本次为准），
+        // 但 dateAdded/scannedAt 的"保留旧值"两种情况都要它，就不再分叉了（一次主键查询，可忽略）。
+        val prev = dao.movie(key)
         val movie = MovieEntity(
             mediaKey = key,
             title = title,
@@ -2524,11 +3050,12 @@ class MediaScanner(
             nfoUpt = cluster.nfo?.upt ?: 0,
             // nfo 的**完整解析结果**整份存 JSON（长尾字段不进表，见 MovieEntity.nfoJson）
             nfoJson = meta.takeIf { it.hasContent }?.let { nfoJson.encodeToString(it) },
-            // 排序用的两个键提成独立列（首映日期 / 入库时间）
+            // 排序用的两个键提成独立列（首映日期 / 入库时间）。
+            // 入库时间只认**首次**索引：更新重扫保留旧值，别把这条片顶到入库排序最前
             premiered = meta.premiered?.takeIf { it.isNotBlank() },
-            dateAdded = parseNfoDateMillis(meta.dateAdded),
+            dateAdded = parseNfoDateMillis(meta.dateAdded) ?: prev?.dateAdded,
             sourceDirKey = dirCid,
-            scannedAt = System.currentTimeMillis(),
+            scannedAt = prev?.scannedAt?.takeIf { it > 0 } ?: System.currentTimeMillis(),
             titlePinyin = titlePinyin,
             titleInitials = titleInitials,
         )
@@ -2552,9 +3079,10 @@ class MediaScanner(
             actorAvatars = sideArt?.actorAvatars?.mapValues { it.value.pickCode }.orEmpty(),
             actorsDirCid = sideArt?.actorsDirCid,
         )
-        // 顺手把海报字节取到本地：扫完进海报墙/详情页就不必再等图。
-        // 放在入库**之后** —— 预取失败或被打断都不影响这条已经进库。
-        if (prefetchPoster(movie.posterPickCode, rateLimitMs)) postersFetched++
+        // 海报不在这里逐条取：收集 pick_code 交给目录级 [prefetchPosters] 批量解析，
+        // 避免一季几十集共用同一张系列海报时反复打 downurl。
+        // 放在入库**之后**收集 —— 即使预取失败或被打断，也不影响这条已经进库。
+        movie.posterPickCode?.takeIf { it.isNotBlank() }?.let(posterPickCodes::add)
         return key
     }
 
@@ -2576,11 +3104,15 @@ class MediaScanner(
         art: CdArt,
         rateLimitMs: Long,
         sideArt: SideArt?,
+        posterPickCodes: MutableSet<String>,
+        nfoPrefetch: Map<String, NfoMeta>? = null,
     ): String {
         val first = lead
         var meta = NfoMeta()
         first.nfo?.takeIf { it.pickCode.isNotEmpty() }?.let { nfo ->
-            meta = runCatching { fetchNfoMeta(nfo.pickCode, nfo.upt, rateLimitMs) }.getOrDefault(NfoMeta())
+            meta = runCatching {
+                nfoPrefetch?.get(nfo.pickCode) ?: fetchNfoMeta(nfo.pickCode, nfo.upt, rateLimitMs)
+            }.getOrDefault(NfoMeta())
         }
         val actors = actorsOf(
             nfoActors = meta.actors,
@@ -2590,7 +3122,7 @@ class MediaScanner(
                 .orEmpty(),
             dirPath = listing.path,
         )
-        val prev = if (sideArt == null) dao.movie(baseKey) else null
+        val prev = dao.movie(baseKey)
         val mergedTitle = stripCdMarker(meta.title ?: first.prefix).ifEmpty { baseKey }
         val (titlePinyin, titleInitials) = PinyinText.of(mergedTitle)
         val movie = MovieEntity(
@@ -2617,7 +3149,8 @@ class MediaScanner(
             // 合成行也存整份解析结果（长尾字段详情页要用，见 MovieEntity.nfoJson）
             nfoJson = meta.takeIf { it.hasContent }?.let { nfoJson.encodeToString(it) },
             premiered = meta.premiered?.takeIf { it.isNotBlank() },
-            dateAdded = parseNfoDateMillis(meta.dateAdded),
+            // 入库时间只认首次索引（同上方单簇路径）：更新重扫保留旧值
+            dateAdded = parseNfoDateMillis(meta.dateAdded) ?: prev?.dateAdded,
             extraFanartPickCodes = if (sideArt != null) {
                 encodePickCodes(sideArt.fanartFor(baseKey).first.map { it.pickCode })
             } else {
@@ -2626,7 +3159,7 @@ class MediaScanner(
             extraFanartDirCid = if (sideArt != null) sideArt.fanartFor(baseKey).second else prev?.extraFanartDirCid,
             actorsDirCid = if (sideArt != null) sideArt.actorsDirCid else prev?.actorsDirCid,
             sourceDirKey = listing.cid,
-            scannedAt = System.currentTimeMillis(),
+            scannedAt = prev?.scannedAt?.takeIf { it > 0 } ?: System.currentTimeMillis(),
             titlePinyin = titlePinyin,
             titleInitials = titleInitials,
         )
@@ -2638,8 +3171,8 @@ class MediaScanner(
             actorAvatars = sideArt?.actorAvatars?.mapValues { it.value.pickCode }.orEmpty(),
             actorsDirCid = sideArt?.actorsDirCid,
         )
-        // 海报字节顺手取到本地（第一个 CD 稍后也要这张，命中就不会重复下）
-        if (prefetchPoster(movie.posterPickCode, rateLimitMs)) postersFetched++
+        // 海报由目录级批量预取（见 [prefetchPosters]）；这里只把 pick_code 交出去
+        movie.posterPickCode?.takeIf { it.isNotBlank() }?.let(posterPickCodes::add)
         return baseKey
     }
 
@@ -2657,19 +3190,76 @@ class MediaScanner(
      * 而"真失败"也长得一样，所以给个短 TTL，过一会儿还会重试。
      */
     private suspend fun fetchNfoMeta(pickCode: String, upt: Long, rateLimitMs: Long = 0): NfoMeta {
-        val cacheKey = nfoCacheKey(pickCode, upt)
-        val store = cache
-        if (store != null) {
-            store.getText(cacheKey)?.let { entry ->
-                val cached = runCatching { nfoJson.decodeFromString<NfoMeta>(entry.body) }.getOrNull()
-                val ttl = if (cached?.hasContent == true) NFO_TTL_MS else NFO_EMPTY_TTL_MS
-                if (cached != null && store.isFresh(entry, ttl)) return cached
-            }
-        }
+        cachedNfoMeta(pickCode, upt)?.let { return it }
         val meta = downloadNfoMeta(pickCode, rateLimitMs) ?: return NfoMeta()
         // 拉到了就存（内容为空也存，靠上面的短 TTL 兜住重试）
-        store?.putText(cacheKey, nfoJson.encodeToString(meta))
+        cache?.putText(nfoCacheKey(pickCode, upt), nfoJson.encodeToString(meta))
         return meta
+    }
+
+    /** 只读缓存：命中且新鲜返回解析结果，否则 null。批量预取与单条拉取共用这一判据 */
+    private suspend fun cachedNfoMeta(pickCode: String, upt: Long): NfoMeta? {
+        val store = cache ?: return null
+        val entry = store.getText(nfoCacheKey(pickCode, upt)) ?: return null
+        val cached = runCatching { nfoJson.decodeFromString<NfoMeta>(entry.body) }.getOrNull() ?: return null
+        val ttl = if (cached.hasContent) NFO_TTL_MS else NFO_EMPTY_TTL_MS
+        return cached.takeIf { store.isFresh(entry, ttl) }
+    }
+
+    /**
+     * 目录级 nfo 预取：缓存命中的直接复用，未命中的按批解析直链（每 [NFO_BATCH_SIZE] 个一次
+     * downurl + 一次限速等待）再有限并发下载。
+     *
+     * 返回 map 含本次尝试过的每个 pickCode；下载失败的记为空 [NfoMeta]（不落缓存，
+     * 本轮不逐集重试，下次扫描再试）。批量请求里缺 URL 的条目不放进 map，调用方单条回退。
+     */
+    private suspend fun prefetchNfoMeta(
+        requests: List<Pair<String, Long>>,
+        rateLimitMs: Long,
+        stopNow: () -> Boolean,
+    ): Map<String, NfoMeta> {
+        if (requests.isEmpty()) return emptyMap()
+        val out = ConcurrentHashMap<String, NfoMeta>()
+        val pending = LinkedHashMap<String, Long>()
+        for ((pickCode, upt) in requests) {
+            if (pickCode.isBlank() || out.containsKey(pickCode) || pending.containsKey(pickCode)) continue
+            val cached = cachedNfoMeta(pickCode, upt)
+            if (cached != null) out[pickCode] = cached else pending[pickCode] = upt
+        }
+        if (pending.isEmpty()) return out
+        for (chunk in pending.entries.chunked(NFO_BATCH_SIZE)) {
+            if (stopNow()) break
+            throttle(rateLimitMs)
+            val urls = resolvePickCodeUrls(chunk.map { it.key })
+            if (urls.isEmpty()) continue
+            coroutineScope {
+                val semaphore = Semaphore(NFO_DOWNLOAD_CONCURRENCY)
+                for ((pickCode, upt) in chunk) {
+                    val url = urls[pickCode] ?: continue
+                    launch {
+                        semaphore.withPermit {
+                            if (stopNow()) return@withPermit
+                            val meta = try {
+                                downloadNfoMetaAt(pickCode, url)
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: Exception) {
+                                Log.w(TAG, "nfo 下载失败 pickCode=$pickCode: ${e.message}")
+                                null
+                            }
+                            if (meta != null) {
+                                cache?.putText(nfoCacheKey(pickCode, upt), nfoJson.encodeToString(meta))
+                                out[pickCode] = meta
+                            } else {
+                                // 失败不落缓存（下次扫描重试），但本目录内不再逐集重试
+                                out[pickCode] = NfoMeta()
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return out
     }
 
     /**
@@ -2686,6 +3276,11 @@ class MediaScanner(
             Log.w(TAG, "nfo 直链解析失败 pickCode=$pickCode（downurl 无数据/无 url 字段）")
             return null
         }
+        return downloadNfoMetaAt(pickCode, url)
+    }
+
+    /** 已经拿到直链的 nfo 下载/解析（批量预取与单条路径共用；失败返回 null） */
+    private fun downloadNfoMetaAt(pickCode: String, url: String): NfoMeta? {
         val req = Request.Builder().url(url).build()
         okHttpClient.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) {
@@ -2706,6 +3301,36 @@ class MediaScanner(
         }
     }
 
+    /** 批量 pickCode → 直链（复用 115 downUrl 的逗号分隔批量能力，解析方式与 ImageUrlResolver 对齐） */
+    private suspend fun resolvePickCodeUrls(pickCodes: List<String>): Map<String, String> {
+        if (pickCodes.isEmpty()) return emptyMap()
+        return try {
+            val data = openApi.downUrl(pickCodes.joinToString(",")).envData() ?: return emptyMap()
+            val out = HashMap<String, String>()
+            for ((key, value) in data) {
+                val entry = value as? JsonObject ?: continue
+                val pickCode = (entry["pick_code"] as? JsonPrimitive)?.content
+                    ?.takeIf { it.isNotBlank() }
+                    ?: key.takeIf { it in pickCodes }
+                    ?: if (pickCodes.size == 1) pickCodes[0] else null
+                    ?: continue
+                val url = when (val el = entry["url"]) {
+                    is JsonObject -> (el["url"] as? JsonPrimitive)?.content
+                        ?: (el.values.firstOrNull() as? JsonPrimitive)?.content
+                    is JsonPrimitive -> el.content
+                    else -> null
+                } ?: continue
+                out[pickCode] = url
+            }
+            out
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "nfo 批量 downurl 请求异常: ${e.message}")
+            emptyMap()
+        }
+    }
+
     /** pickCode → 直链：复用 115 的 downUrl 端点（解析方式与 ImageUrlResolver 对齐） */
     private suspend fun resolvePickCodeUrl(pickCode: String): String? = try {
         val data = openApi.downUrl(pickCode).envData() ?: return null
@@ -2717,6 +3342,8 @@ class MediaScanner(
             is JsonPrimitive -> el.content
             else -> null
         }
+    } catch (e: CancellationException) {
+        throw e
     } catch (e: Exception) {
         Log.w(TAG, "nfo downurl 请求异常 pickCode=$pickCode: ${e.message}")
         null
@@ -2731,8 +3358,18 @@ class MediaScanner(
         /** 一个目录最多翻几页：病态目录（count 虚高 / 服务端不认 offset）不至于把频控额度耗光 */
         private const val MAX_PAGES = 8
 
+        /** 批量 downurl 一次带多少个 pick_code：与视口预取的 40 个/批保持一致 */
+        private const val POSTER_BATCH_SIZE = 40
+
+        /** nfo 的 downUrl 批量大小与并发下载数（一个季目录 36 集只需 1 次 downurl + 少量并发 GET） */
+        private const val NFO_BATCH_SIZE = 40
+        private const val NFO_DOWNLOAD_CONCURRENCY = 4
+
         /** nfo 解析结果的序列化器（缓存里存的是 NfoMeta 的 JSON） */
         private val nfoJson = Json { ignoreUnknownKeys = true; encodeDefaults = true }
+
+        /** 侧挂素材目录缓存（缓存里存的是 List<FileRef> 的 JSON） */
+        private val sideArtJson = Json { ignoreUnknownKeys = true; encodeDefaults = true }
 
         /**
          * 续扫现场隔多少个目录落一次盘（见 [MediaScanner.noteResume]）。

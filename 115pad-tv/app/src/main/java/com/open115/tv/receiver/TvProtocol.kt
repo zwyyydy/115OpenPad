@@ -117,6 +117,13 @@ internal data class PlayRequest(
     val positionMs: Long = 0,
     /** 拉流必须带的 UA（115 直链与它绑定）；空则不带 UA。外挂字幕直链同一份 UA */
     val ua: String? = null,
+    /**
+     * 拉流要补的请求头（网页投屏：Referer / Cookie 等，键值都原样塞给 HTTP 层）。
+     *
+     * 会作为 **默认请求头** 应用到片源的所有请求上 —— HLS 的播放列表与分片都带，
+     * 所以需要防盗链的网页流也能直拉。老版本平板不发此字段（空表）。
+     */
+    val headers: Map<String, String> = emptyMap(),
     /** 这一集在 115 的（可选）：电视用它当连播队列里的身份，/status 回给平板 */
     val pickCode: String? = null,
     /** 二期预留：直链过期后自取新地址用 */

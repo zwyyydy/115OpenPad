@@ -81,6 +81,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
@@ -112,10 +113,13 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Popup
 import androidx.compose.ui.window.PopupProperties
 import coil.compose.AsyncImage
+import coil.request.ImageRequest
 import com.open115.pad.appContainer
 import com.open115.pad.data.FileItem
 import com.open115.pad.data.SearchHistory
 import com.open115.pad.data.media.ActorAvatarRef
+import com.open115.pad.data.media.CardFacets
+import com.open115.pad.data.media.FilterFacets
 import com.open115.pad.data.media.MediaLibraryEntity
 import com.open115.pad.data.media.PinyinText
 import com.open115.pad.data.media.SEARCH_PAGE_SIZE
@@ -126,13 +130,17 @@ import com.open115.pad.data.media.QueuedScan
 import com.open115.pad.data.media.ScanMode
 import com.open115.pad.data.media.MediaPrefs
 import com.open115.pad.data.media.WatchHistoryRow
+import com.open115.pad.data.media.WorksFilter
 import com.open115.pad.data.media.WorksSort
+import com.open115.pad.data.media.cardFacetsOf
+import com.open115.pad.data.media.facetsOf
 import com.open115.pad.data.media.autoScanModeOrDefault
 import com.open115.pad.data.media.decodePickCodes
 import com.open115.pad.data.media.label
 import com.open115.pad.player.PlayerActivity
 import com.open115.pad.player.PlayerCache
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.withContext
 import com.open115.pad.ui.components.EmptyState
 import com.open115.pad.ui.components.GlassCard
@@ -160,6 +168,14 @@ private const val DISSOLVE_IN_MS = 500
 private const val DISSOLVE_OUT_MS = 450
 
 /**
+ * 详情页滚动后，海报的共享元素最多摘掉多久（毫秒）。
+ *
+ * 只是为了躲开"转场进行中滚动 → 覆盖层里的海报不跟内容走"那一下；转场本身 500ms，
+ * 留一点余量。到期必须恢复，否则滚过一次退回就永远只剩淡出（用户报的"没有缩回动效"）。
+ */
+private const val SHARE_OFF_MS = 700L
+
+/**
  * 海报共享元素的位移/缩放曲线：显式三次贝塞尔"快出慢收"，不用默认弹簧 ——
  * 弹簧在长距离上末段会回弹一下，和页面淡变叠在一起像"冲过头再顿住"。
  * 420ms 比默认稍长，给眼睛留出跟上"这张海报从墙上飞过来"的时间；
@@ -179,6 +195,16 @@ private val PosterBounds = BoundsTransform { _, _ ->
  * 海报缩回动画，稍久一点就只剩淡出（用户报的效果不统一）。
  */
 private data class OpenedPoster(val mediaKey: String, val sharedKey: String)
+
+/**
+ * 首页筛选的一次性快照：全库卡片 + 标签/演员映射 + 现算出的选项。
+ * 算好就缓存着（按 sort / wallTick 失效），开→关→再开弹窗不该反复重算。
+ */
+private data class FilterData(
+    val cards: List<MovieCard>,
+    val extras: Map<String, CardFacets>,
+    val facets: FilterFacets,
+)
 
 /**
  * 一层详情页的"页面外状态"：滚动位置 + 推荐批次。页面被下一层详情盖住时会销毁，
@@ -201,12 +227,20 @@ private data class DetailPageState(
  *
  * [covers] 是封面要几张（1×1 卡 1 张、1×2 卡 2 张、1×3 卡 6 张）；部数用 0（与封面区分开）。
  */
-private data class LibraryFaceKey(
+internal data class LibraryFaceKey(
     val id: Long,
     val refreshTick: Int,
     val scanFinishedAt: Long,
     val covers: Int,
 )
+
+/**
+ * 首屏数据齐了之后再等多久才让水波淡出（毫秒）。
+ *
+ * 留这段时间是因为库封面 / 海报 / 继续观看的 Coil 请求要到首帧内容上屏才发出，
+ * 解码完成前水波还压着就看不到占位色。这一小段用户看到的是暗面，不是等待条。
+ */
+private const val HOME_READY_SETTLE_MS = 180L
 
 /**
  * 媒体库页（类 Yamby）：左侧独立入口。
@@ -215,7 +249,14 @@ private data class LibraryFaceKey(
  */
 @OptIn(androidx.compose.animation.ExperimentalSharedTransitionApi::class)
 @Composable
-fun MediaLibraryScreen(api: com.open115.pad.data.OpenApi) {
+fun MediaLibraryScreen(
+    api: com.open115.pad.data.OpenApi,
+    /**
+     * 首屏（库列表 / 最近新增 / 继续观看 / 背景图 + 首帧解码余量）就绪时回调一次。
+     * 外层的进水波等它再开始淡出，否则淡出的 320ms 里会露出半成品页面（"海报黑闪一下"）。
+     */
+    onHomeReady: () -> Unit = {},
+) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val container = context.appContainer
@@ -229,7 +270,12 @@ fun MediaLibraryScreen(api: com.open115.pad.data.OpenApi) {
     // 横排海报的宽度：「最近新增 / 继续观看」在宽屏上用大一号的卡
     val tileWidth = if (wideHome) 168.dp else 108.dp
 
-        val libraries by dao.libraries().collectAsState(initial = emptyList())
+    // ★ 初值用「首屏种子」（见 MediaHomeCache）：进水波扩散时已经备好，首帧就有库列表；
+    //   没有种子时是 null（"还没查到"），不能当空列表用 —— 否则会在水波淡出时闪一帧
+    //   「还没有媒体库」空状态（录屏逐帧实测到的就是这个）。Room 的 Flow 随后原地刷新。
+    val librariesState by dao.libraries().collectAsState(initial = MediaHomeCache.libraries)
+    val librariesLoaded = librariesState != null
+    val libraries = librariesState.orEmpty()
 /**
      * 拖动排序：松手先把新顺序摆在界面上（乐观），再落盘；Room 的 Flow 追上来后清掉临时顺序。
      *
@@ -284,7 +330,7 @@ fun MediaLibraryScreen(api: com.open115.pad.data.OpenApi) {
      */
     val narrowLayout = isNarrowLibraryGrid(screenW, libColumns, compact)
 
-    /** 1 格宽度 / 一张卡宽度（dp）：封面张数要不要折行由后者决定（见 libraryCoverColumns） */
+    /** 1 格宽度（dp）：封面张数要不要折行由卡宽决定（见 libraryCoverColumns） */
     val unitWidth = libraryUnitWidth(screenW, libColumns)
     LaunchedEffect(libraries, pendingOrder) {
         val pending = pendingOrder ?: return@LaunchedEffect
@@ -339,8 +385,48 @@ fun MediaLibraryScreen(api: com.open115.pad.data.OpenApi) {
     val detailPageCache = remember { mutableMapOf<Long, DetailPageState>() }
     /** 作品页网格位置（浮层 id → 首项/偏移）：详情盖上来时页面销毁，退回要停在原处 */
     val worksGridCache = remember { mutableMapOf<Long, Pair<Int, Int>>() }
-    /** 哪些详情浮层已经滚动过：滚动后它的海报不再挂共享元素（覆盖层里的图不跟滚动） */
+    /**
+     * 哪些详情浮层**刚好在转场期间**滚动过：这期间它的海报临时不挂共享元素
+     * （共享元素的覆盖层不跟内容滚，会"海报定在上面、简介/演员滚上来"）。
+     *
+     * ★ 这个闸只该覆盖转场那几百毫秒。早先是**粘滞**的 —— 滚过一次就永久摘掉，于是
+     *   用户在详情页往下看看简介/演员（几乎人人都会），退回作品页就只剩淡出、没有缩回
+     *   （用户报的"只有完全不滑动直接退出才有动效"）。现在由 [posterShareOffJob] 到期自动清掉。
+     */
     var posterShareOff by remember { mutableStateOf<Long?>(null) }
+    /** 上面那个闸的到期计时器（每次滚动重新计时，停手 ~0.7 秒后恢复共享元素） */
+    var posterShareOffJob by remember { mutableStateOf<Job?>(null) }
+    /**
+     * 有页内浮层盖着的详情层 id（null = 没有）。
+     *
+     * 投屏设备选择（CastPickerOverlay）与剧照轮播（FanartViewer）都画在详情层**内部**，
+     * 而详情页海报挂着共享元素时会被画进 SharedTransitionLayout 的顶层覆盖层 —— 覆盖层
+     * 在整层浮层内容之上，海报就浮在弹窗/轮播上面（用户报的"海报图层浮在上面"）。
+     * 这期间摘掉共享元素、海报在详情页原地画（垫在浮层下）；浮层一关立即恢复。
+     * 刮削/迁移/删除弹窗是独立窗口的 FadeAlertDialog，永远在覆盖层之上，不用处理。
+     */
+    var posterCoveredId by remember { mutableStateOf<Long?>(null) }
+    /**
+     * 退回时海报**要不要飞回卡片**：记的是"明确不要飞"的那一层详情 id（null = 都飞）。
+     *
+     * 由详情页在按下返回那一刻给结论（见 MediaDetailScreen.requestBack）：滚远了就只整页淡出 ——
+     * 不会从一张**半截海报**起飞（用户截图里"海报在最上面、显示不完全"）。
+     *
+     * ★ 按**浮层 id** 记而不是一个全局布尔：退回详情→详情时，上一层详情进场会把布尔重置回
+     *   "要飞"，把正在退场那一层的"不飞"决定冲掉（退场那层又重新挂上共享元素，从半截海报起飞）。
+     *   按 id 记之后只有它自己那一层受约束。
+     */
+    var posterNoFlyId by remember { mutableStateOf<Long?>(null) }
+    /**
+     * 刚**从卡片点开**、正在进场的那一层详情 id（null = 不是"从卡片打开"的进场）。
+     *
+     * 只有这种进场才允许海报挂共享元素：从作品页 / 墙上 / 搜索卡 / 推荐卡点开时，来源卡还在
+     * 转场里，海报从那张卡飞进详情。而**从别的页面退回详情**时，它是重新进场的（页面被销毁后
+     * 重建），但没有任何"从卡片飞出"的动作 —— 早先只看 key 匹配，墙上的卡（被盖住但仍在组合里）
+     * 会被当成来源，于是退回来也飞一次（用户报的"从其他页面退回详情也出现海报动效"）。
+     * 出栈那一侧不受影响（见 tagPoster 的 !inStack），缩回墙/卡片的动效照旧。
+     */
+    var posterEnterId by remember { mutableStateOf<Long?>(null) }
     /**
      * 正在编辑兜底海报裁剪的背景图 pickCode（null = 没开）。
      *
@@ -360,6 +446,13 @@ fun MediaLibraryScreen(api: com.open115.pad.data.OpenApi) {
      */
     var wallPosterInFlight by remember { mutableStateOf<String?>(null) }
     /**
+     * 退回墙时要挪进视野的那张卡。
+     *
+     * 和 [wallPosterInFlight] 分开存：后者在出栈那一刻就被清掉（共享元素要让位），
+     * 而"把卡片挪到完整可见"要在这之后还能知道是哪张。
+     */
+    var wallReturnFocus by remember { mutableStateOf<String?>(null) }
+    /**
      * 墙上共享元素的"代次"：退回墙时 +1。
      *
      * 墙是一直活着的（浮层盖在它上面，页面没销毁），它的共享元素节点也是老的 ——
@@ -375,20 +468,33 @@ fun MediaLibraryScreen(api: com.open115.pad.data.OpenApi) {
     /**
      * 库卡片的封面 / 部数缓存（键见 [LibraryFaceKey]）。
      *
+     * 挂在 [MediaHomeCache] 上（进程级）而不是 `remember`：进媒体库的水波扩散时预取就填好了，
+     * 页面重建首帧直接命中；离开媒体库再进来也不用重新列一遍海报缓存目录。
      * 用普通 HashMap 而不是 SnapshotStateMap：它只在组合时被读一次当**首帧初值**，
      * 结果回来由各自的 produceState 推给 UI —— 不需要让一次写入把整屏卡片全部重组。
      */
-    val libraryCoverCache = remember { HashMap<LibraryFaceKey, List<String>>() }
-    val libraryCountCache = remember { HashMap<LibraryFaceKey, Int>() }
+    val libraryCoverCache = MediaHomeCache.covers
+    val libraryCountCache = MediaHomeCache.counts
     // 入栈/出栈各包一层：转场目前是方向无关的淡入淡出，这两个只是把"改栈"收口到一处，
     // 将来若要换回带方向的滑动，方向标志在这里加回即可。
-    fun pushOverlay(o: MediaOverlay) { overlays.add(o) }
+    /**
+     * 入栈。[posterEntrance] = 这一层是**从卡片点开**的详情（墙 / 搜索卡 / 作品卡 / 推荐卡），
+     * 只有它进场时才让海报挂共享元素；其它入栈（作品页、记录、标签球、没有来源卡的详情）
+     * 一律把 [posterEnterId] 清掉 —— 防止上一层详情"还挂着进场许可"、退回它时又飞一次。
+     */
+    fun pushOverlay(o: MediaOverlay, posterEntrance: Boolean = false) {
+        posterEnterId = if (posterEntrance) o.id else null
+        overlays.add(o)
+    }
     fun popOverlay() {
         overlays.removeLastOrNull()
+        // 退回来的一层是"重新进场"，不是"从卡片飞出来"：撤销进场许可（见 posterEnterId）
+        posterEnterId = null
         // 退回墙：清掉"在飞的那张"并把墙上的共享元素节点换一代。
         // 只翻 visible 不够：墙一直活着，老节点不会被重新放置，边界动画没有启动的机会
         // （实测详情页的大海报原地淡出、墙上的卡直接出现）；换 key 让节点重建才有返回动画。
         if (overlays.isEmpty()) {
+            wallReturnFocus = wallPosterInFlight
             wallPosterInFlight = null
             wallPosterEpoch++
         }
@@ -406,7 +512,7 @@ fun MediaLibraryScreen(api: com.open115.pad.data.OpenApi) {
      * 后台把每个库的**部数 + 封面**先算出来塞进缓存。
      *
      * 快速滑动时卡片是"滑到才组合"的：每张都现查 Room（部数/候选海报）+ 现列一遍海报缓存目录
-     * （`cachedAmong` 里 dir.list + 逐个 stat），卡片多了就来不及。这里按顺序先备好，
+     * （`cachedAmong` 里目录名快照 + 逐个 stat），卡片多了就来不及。这里按顺序先备好，
      * 滑到哪张基本都能直接命中缓存，首帧就有图（Coil 再从内存缓存取位图）。
      *
      * 每 4 个库让出一帧：几百个库时也不能把滑动/启动卡住。查询本身都是 suspend，
@@ -446,7 +552,10 @@ fun MediaLibraryScreen(api: com.open115.pad.data.OpenApi) {
     val sort by container.mediaPrefs.worksSort.collectAsState(initial = WorksSort.DEFAULT)
     // 分页：先要 60 条，滚到底再加一页（不再一次拉全库）
     var searchLimit by remember(query) { mutableIntStateOf(SEARCH_PAGE_SIZE) }
-    val hits by produceState<List<MovieCard>?>(initialValue = null, query, sort, searchLimit) {
+    // ★ wallTick 必须进 key：搜索结果是本地查询的快照，不是 Room 的 Flow —— 在结果里点开详情
+    //   删掉一部后，只有 wallTick 变了（onDeleted），不加它这一格就会一直挂着已经删掉的片
+    //   （用户看到的就是"删完了页面没刷新"）。刮削换了 mediaKey 也靠它把结果刷成新卡。
+    val hits by produceState<List<MovieCard>?>(initialValue = null, query, sort, searchLimit, wallTick) {
         if (query.isBlank()) {
             value = null
             return@produceState
@@ -456,6 +565,7 @@ fun MediaLibraryScreen(api: com.open115.pad.data.OpenApi) {
         value = dao.searchAll(
             keyword = query.trim(),
             pinyin = PinyinText.normalizeQuery(query),
+            isCode = PinyinText.isCodeLike(query),
             limit = searchLimit,
             offset = 0,
             sort = sort.sql,
@@ -482,15 +592,67 @@ fun MediaLibraryScreen(api: com.open115.pad.data.OpenApi) {
             }
         }
     }
-    // 返回键：正在搜索就先清搜索（与海报墙一致）
-    androidx.activity.compose.BackHandler(enabled = query.isNotBlank()) { query = "" }
+    // ---- 筛选：范围固定「全部媒体库」----
+    // 与海报墙 / 作品页同一套 WorksFilter（年份 / 演员 / 类型·标签，多选、维度内"或"，维度间可切 与/或/非）；
+    // 区别只在这一页的**选项与结果都取自全库**，不是某个库、某位演员的作品。
+    var filter by remember { mutableStateOf(WorksFilter()) }
+    var filterDialog by remember { mutableStateOf(false) }
+    val needAllForFilter = filterDialog || !filter.isEmpty
+
+    /**
+     * 全库筛选快照：查全库 → 批量取标签/演员 → 现算选项。
+     *
+     * ★ 卡顿根因在这里：早先是三段 produceState/remember 串着做，其中"拼集合 / 分组排序"
+     *   全在主线程，标签关联一多，点开弹窗那一下就顿住。现在整段丢到 Default，主线程只接结果；
+     *   并且缓存按 (sort, wallTick) 存活，开→关→再开不重算（排序变了 / 删片了才失效）。
+     */
+    val filterCache = remember(sort, wallTick) { mutableStateOf<FilterData?>(null) }
+    suspend fun buildFilterData(): FilterData = withContext(Dispatchers.Default) {
+        val cards = dao.allCards(sort = sort.sql)
+        val extras = cardFacetsOf(dao, cards.map { it.mediaKey })
+        FilterData(cards, extras, facetsOf(cards) { extras[it.mediaKey] ?: CardFacets.Empty })
+    }
+    // 真打开筛选 / 已选条件时才查全库算选项；没开筛选不在后台白拉一遍全库。
+    // 弹窗打开的那一帧开始算，算完结果进缓存；开→关→再开不重算。
+    LaunchedEffect(libraries, sort, wallTick, needAllForFilter) {
+        if (!needAllForFilter || libraries.isEmpty() || filterCache.value != null) return@LaunchedEffect
+        filterCache.value = buildFilterData()
+    }
+    val filterData = filterCache.value
+    val filterLoading = needAllForFilter && filterData == null
+    val allForFilter = filterData?.cards.orEmpty()
+    val filterExtras = filterData?.extras.orEmpty()
+    val filterFacets = filterData?.facets ?: FilterFacets(emptyList(), emptyList(), emptyList())
+    fun extraOf(card: MovieCard): CardFacets = filterExtras[card.mediaKey] ?: CardFacets.Empty
+    // 搜索词与筛选可叠加：有搜索词就筛搜索结果，没搜索词就筛全库
+    val visibleResults = remember(hits, allForFilter, filter, filterExtras) {
+        val base = hits ?: allForFilter.takeIf { !filter.isEmpty }
+        base?.let { cards -> if (filter.isEmpty) cards else cards.filter { filter.matches(it, extraOf(it)) } }
+    }
+
+    // 返回键逐层退：先撤筛选，再清搜索（与海报墙一致）
+    androidx.activity.compose.BackHandler(enabled = query.isNotBlank() || !filter.isEmpty) {
+        if (!filter.isEmpty) filter = WorksFilter() else query = ""
+    }
 
     // ---- 首页化的两个横排（只在非搜索态出现） ----
 
     /** 继续观看：观影历史里"开了头还没看完"的前 12 条（判据与观影历史页同一个 isFinished）。
      *  ★ 只要还在库里的（[WatchHistoryRow.inLibrary]）：片删了（详情页删、扫描陈旧清理）就不再出现——
-     *    观影历史页那边故意连孤儿行也显示（退回用文件名认），横排上它只是一张没头没名的死卡 */
-    val historyRows by dao.watchHistoryRows(60).collectAsState(initial = emptyList())
+     *    观影历史页那边故意连孤儿行也显示（退回用文件名认），横排上它只是一张没头没名的死卡。
+     *  ★ watchHistoryRows 只监听 watch_history；删除/扫描完成后 movies 里的海报/标题可能变了，
+     *    用 wallTick / scanProgress.finishedAt 触发重新订阅，把历史行里的库内元数据也刷新一遍。 */
+    // null = 还没收到第一份（与"历史为空"区分：水波就绪判定要等它落地，不能拿空列表充数）
+    val historyRowsState by produceState<List<WatchHistoryRow>?>(
+        initialValue = MediaHomeCache.historyRows,
+        wallTick, scanProgress.finishedAt,
+    ) {
+        dao.watchHistoryRows(60).collect {
+            value = it
+            MediaHomeCache.historyRows = it
+        }
+    }
+    val historyRows = historyRowsState.orEmpty()
     val continueRows = remember(historyRows) {
         historyRows.filter { it.inLibrary && !isFinished(it) && it.positionMs > 0 }.take(12)
     }
@@ -502,7 +664,8 @@ fun MediaLibraryScreen(api: com.open115.pad.data.OpenApi) {
      * 老资源可能是几年前的时间戳；scan_log 的 newKeys 是"这一轮扫描**真的**发现了它"，
      * 语义就是「最近新增」，和扫描记录浮层看到的完全一致。
      */
-    val scanLogRows by dao.scanLogs(40).collectAsState(initial = emptyList())
+    val scanLogsState by dao.scanLogs(40).collectAsState(initial = MediaHomeCache.scanLogs)
+    val scanLogRows = scanLogsState.orEmpty()
     val recentPairs = remember(scanLogRows) {
         scanLogRows
             .flatMap { log -> log.newKeyList.map { it to log.at } }
@@ -511,10 +674,19 @@ fun MediaLibraryScreen(api: com.open115.pad.data.OpenApi) {
             .sortedByDescending { it.second }
             .take(24)
     }
-    val recentCards by produceState<List<MovieCard>>(emptyList(), recentPairs) {
+    // wallTick 同上：删片/刮削后 scan_log 里的旧键不会变，只能靠它重查一次（查不到的键自然被丢掉）
+    // 初值只在「预取时的 recentPairs 与当前一模一样」时才拿缓存的卡片，否则 null（还没查完）
+    val recentCardsState by produceState<List<MovieCard>?>(
+        initialValue = MediaHomeCache.recentCardsFor(recentPairs),
+        recentPairs, wallTick,
+    ) {
         val byKey = dao.movieCardsByKeys(recentPairs.map { it.first }).associateBy { it.mediaKey }
-        value = recentPairs.mapNotNull { byKey[it.first] }
+        val cards = recentPairs.mapNotNull { byKey[it.first] }
+        MediaHomeCache.recentPairs = recentPairs
+        MediaHomeCache.recentCards = cards
+        value = cards
     }
+    val recentCards = recentCardsState.orEmpty()
 
     /**
      * 每个库**最近一轮**扫描新增了几部：卡片上本来只有"上次扫描 7 小时前"，看不出这轮到底
@@ -594,10 +766,38 @@ fun MediaLibraryScreen(api: com.open115.pad.data.OpenApi) {
      *
      * 键只取 libraries：加/删库才重新挑。同一台机器上挑出来的永远是同一张（不洗牌），
      * 免得每次进页面背景都在变 —— 那一页要的是"有层次"，不是"在动"。
+     *
+     * ★ 算图本身（选已落盘的 + 降采样成 128px 等效磨砂）见 [loadHomeBackdrop]：
+     *   进水波扩散时已经拿同一份算过一次（[MediaHomeCache]），所以首帧就是最终的那张暗底，
+     *   不会先亮着极光底、等几百毫秒再"啪"地压黑（录屏实测整页亮度 40 → 3 的那一下）。
      */
-    val backdrop by produceState<Any?>(initialValue = null, libraries) {
-        val codes = libraries.flatMap { lib -> lib.rootPaths.flatMap { dao.backdropsInPath(it) } }
-        value = container.imageUrlResolver.cachedAmong(codes, container.cacheDir).firstOrNull()
+    val backdropState by produceState<HomeBackdrop?>(
+        initialValue = if (MediaHomeCache.backdropDecidedFor(libraries)) {
+            HomeBackdrop(MediaHomeCache.backdropFor(libraries))
+        } else {
+            null
+        },
+        libraries,
+    ) {
+        val decoded = runCatching { loadHomeBackdrop(container, libraries) }.getOrNull()
+        MediaHomeCache.backdropLibs = libraries
+        MediaHomeCache.backdrop = decoded
+        value = HomeBackdrop(decoded)
+    }
+    val backdrop = backdropState?.value
+
+    // ---- 首屏就绪：外层的进水波等它再开始淡出 ----
+    // 数据（库列表 / 扫描记录 / 观影历史 / 最近新增 / 背景图）都落地 + 首帧真正画上去 + 给 Coil
+    // 留一点解码时间。这些全压在暗面底下：不等的话水波淡出的 320ms 里就会看到
+    // "空状态 → 生成式封面 → 占位色 → 海报"依次冒出来，也就是进媒体库那一下的"黑闪"。
+    val homeDataReady = librariesLoaded && scanLogsState != null && historyRowsState != null &&
+        recentCardsState != null && backdropState != null
+    LaunchedEffect(homeDataReady) {
+        if (!homeDataReady) return@LaunchedEffect
+        withFrameNanos { }
+        withFrameNanos { }
+        delay(HOME_READY_SETTLE_MS)
+        onHomeReady()
     }
 
     // 极光底：几团很淡的径向渐变，给毛玻璃卡片一点"透出来的东西"（纯绘制、零请求）。
@@ -610,19 +810,37 @@ fun MediaLibraryScreen(api: com.open115.pad.data.OpenApi) {
     SharedTransitionLayout {
     Box(Modifier.fillMaxSize().auroraBackdrop()) {
     backdrop?.let { model ->
-        // 只压暗、**不模糊**。★ 试过 `Modifier.blur`：全屏图加 RenderEffect 直接把 MEmu 的
+        // 只压暗、不模糊。★ 试过 `Modifier.blur`：全屏图加 RenderEffect 直接把 MEmu 的
         //   图形栈压死了（宿主机崩溃日志落在 libOpenglRender2.dll + AMD 的 amdlvk64.dll 上，
         //   客人机 7 秒没心跳）。海报墙上那张同尺寸的图不带模糊、一直是好的，所以问题就在
         //   这一层离屏 RenderEffect 上 —— 背景图这点氛围不值这个代价，何况 blur 只对 API 31+
         //   生效，老机器上仍然是"没糊"的形态。所以用压暗一条路走到底：
         //   图在最亮处也只剩两成亮度（255×0.2≈51，和极光底同一量级），细节看得见但抢不走注意力。
-        // 下沿溶进底色（同海报墙）——不溶的话图的下边缘会在屏幕上切出一条硬边
-        AsyncImage(
-            model = model,
-            contentDescription = null,
-            contentScale = ContentScale.Crop,
-            modifier = Modifier.fillMaxSize().dissolve(0.05f, 0.85f),
-        )
+        // ★ 但"不模糊"有个后果：玻璃卡是 8~12% 的半透明，背景海报内部的硬边（黑色色块、
+        //   文字块、字母条）会**原样透出来**，隔着玻璃顶部的亮带看就像一块**直角的阴影**
+        //   糊在卡上（用户在库卡上截图报过，箭头就指着这个）。改用**低分辨率解码 + GPU
+        //   双线性放大**等效磨砂：按 128px 解码成小图，绘制时放大二十倍，海报里的硬边全部
+        //   被插值抹成柔和过渡 —— 玻璃卡后面终于有"磨砂"该有的样子；大尺度的明暗肌理还在
+        //   （压暗注释里要的"照片的明暗肌理"保得住），可读的细节消失，正好不抢戏。
+        //   CPU 软解一张 128px 小图几毫秒、Coil 按尺寸键缓存，比原图加载还便宜。
+        // 下沿溶进底色（同海报墙）——不溶的话图的下边缘会在屏幕上切出一条硬边。
+        // ★ ImageBitmap 走 foundation.Image（Coil 的 AsyncImage 不收这种数据，直接抛
+        //   IllegalArgumentException——已踩过）；降采样失败的兜底路径（String）才走 AsyncImage。
+        when (val b = backdrop) {
+            is androidx.compose.ui.graphics.ImageBitmap ->
+                androidx.compose.foundation.Image(
+                    bitmap = b,
+                    contentDescription = null,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize().dissolve(0.05f, 0.85f),
+                )
+            is String -> AsyncImage(
+                model = b,
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize().dissolve(0.05f, 0.85f),
+            )
+        }
         // 压暗：上面是深色玻璃卡 + 小字（比海报墙的字更小），不压狠一点卡片边界和标题一起糊掉。
         // 浓度是**靠读数调出来的**，不是拍的：0.72 那档背景上还是能看清"何本も"这类大字、
         // 抢标题；压到 0.86~0.94 之后整页比极光底还暗一档，只剩下照片的明暗肌理
@@ -651,7 +869,11 @@ fun MediaLibraryScreen(api: com.open115.pad.data.OpenApi) {
                 // 硬塞标题会把最后两个图标挤出屏幕（旧版在手机上就是这样）
                 if (!compact) {
                     Text(
-                        if (query.isBlank()) "媒体库" else "全局搜索「$query」",
+                        when {
+                            query.isNotBlank() -> "全局搜索「$query」"
+                            !filter.isEmpty -> "筛选结果（全部媒体库）"
+                            else -> "媒体库"
+                        },
                         style = MaterialTheme.typography.titleLarge,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
@@ -669,6 +891,8 @@ fun MediaLibraryScreen(api: com.open115.pad.data.OpenApi) {
                         else Modifier.widthIn(min = 200.dp, max = 340.dp)
                         ).padding(end = 4.dp),
                 )
+                // 筛选：范围固定「全部媒体库」。与搜索框并排，勾了选项图标亮起 + 角标计数
+                FilterButton(filter) { filterDialog = true }
                 // 三个入口收进一个胶囊：裸放在这一行里时它们和搜索框平铺，每个都像一件独立的主操作，
                 // 主次不分。组内用细分隔线断开（新建是这一页的主操作，放最右）
                 Row(
@@ -697,8 +921,8 @@ fun MediaLibraryScreen(api: com.open115.pad.data.OpenApi) {
                 }
             }
 
-            // 搜索框为空时铺最近搜索（输入中让位给结果）
-            if (query.isBlank()) {
+            // 搜索框为空且没在筛选时铺最近搜索（输入中 / 筛选结果让位给结果）
+            if (query.isBlank() && filter.isEmpty) {
                 SearchHistoryRow(
                     history = searchHistory,
                     onPick = { query = it },
@@ -706,14 +930,30 @@ fun MediaLibraryScreen(api: com.open115.pad.data.OpenApi) {
                 )
             }
 
-            // 全局扫描进度 + 跳过。跳过**在目录/簇边界生效**（不会打断正在进行的那个请求），
-            // 所以按钮点下去会先变成"跳过中…"，等当前这一小步跑完才真的跳。
+            // 全局扫描进度 + 跳过/停止。两者都在目录/簇边界生效（不会打断正在进行的那个请求），
+            // 所以按钮点下去会先变成"跳过中…/停止中…"，等当前这一小步跑完才真的停。
             if (scanProgress.running) {
                 ScanProgressCard(
                     progress = scanProgress,
                     // 后面还有排队的：这个键是"跳过这一轮，接着跑下一个"（语义变了，文案也要跟着）
                     hasQueued = pendingScans.isNotEmpty(),
                     onSkip = { container.mediaScanner.skipCurrent() },
+                    // 没有排队的：这个键是"整条任务停止"—— 流水线同步一条任务带 N 个目录，
+                    // 早先误走 skipCurrent 只停当前那个（用户报的"停止只能停止一部"）
+                    onStop = { container.mediaScanner.stopAll() },
+                )
+            } else if (scanProgress.error != null) {
+                // 目录树扫描没拿到树：本轮一个目录都没扫（没有退回增量）。直接说清楚，
+                // 别让用户以为是"扫完了但没新增"（旧行为就是静默跑成增量）。
+                Text(
+                    listOfNotNull(
+                        scanProgress.error,
+                        scanProgress.errorDetail?.trim()?.takeIf { it.isNotEmpty() }?.let { "（$it）" },
+                        "本轮未扫描，请检查网页会话后重试（没有退回增量）",
+                    ).joinToString(""),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
                 )
             } else if (scanProgress.stopped) {
                 // 停止后说清两件事：进度没丢、怎么继续（续扫走增量，它按 scan_state 跳过已扫完的目录）。
@@ -747,11 +987,16 @@ fun MediaLibraryScreen(api: com.open115.pad.data.OpenApi) {
                 )
             }
 
-            // 搜索态：结果网格（跨库）。点结果直接开详情浮层，返回逐层退
-            val results = hits
+            // 搜索 / 筛选态：结果网格（范围都是全部媒体库）。点结果直接开详情浮层，返回逐层退
+            val results = visibleResults
             if (results != null) {
                 Text(
-                    "片名 / 拼音 / 演员 / 标签 · 已加载 ${results.size} 部 · 全部媒体库",
+                    listOfNotNull(
+                        if (query.isNotBlank()) "片名 / 拼音 / 演员 / 标签" else null,
+                        "已加载 ${results.size} 部",
+                        "全部媒体库",
+                        if (filter.isEmpty) null else "已筛选 ${filter.selectedCount} 项",
+                    ).joinToString(" · "),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 2.dp),
@@ -763,50 +1008,63 @@ fun MediaLibraryScreen(api: com.open115.pad.data.OpenApi) {
                         verticalArrangement = Arrangement.Center,
                     ) {
                         Text(
-                            "全部媒体库里都没有匹配「$query」的片名 / 拼音 / 演员 / 标签",
+                            if (query.isNotBlank()) {
+                                "全部媒体库里都没有匹配「$query」的片名 / 拼音 / 演员 / 标签"
+                            } else {
+                                "全部媒体库里没有符合当前筛选条件的影片"
+                            },
                             style = MaterialTheme.typography.bodyLarge,
                         )
                     }
                 } else {
-                    LazyVerticalGrid(
-                        // 窄屏用更小的列宽 → 手机上排 3 列（130dp 在 411dp 宽下只排得下 2 列，卡片偏大）
-                        columns = GridCells.Adaptive(minSize = if (compact) 110.dp else 130.dp),
-                        state = searchGridState,
-                        contentPadding = PaddingValues(16.dp),
-                        horizontalArrangement = Arrangement.spacedBy(16.dp),
-                        verticalArrangement = Arrangement.spacedBy(16.dp),
-                        modifier = Modifier.weight(1f),
-                    ) {
-                        items(results, key = { it.mediaKey }) { card ->
-                            PosterCard(
-                                card = card,
-                                onClick = {
-                                    // 与海报墙同一条路：记下这张，浮层栈非空期间它让位给共享元素。
-                                    // sharedKey 用独立命名空间（墙上是 "poster-…"）：列表↔墙转场的
-                                    // 那几帧两侧可能在同时组合，同 movie 撞 key 会留残影
-                                    wallPosterInFlight = card.mediaKey
-                                    pushOverlay(
-                                        MediaOverlay.Detail(
-                                            card, results, results.indexOf(card),
-                                            sharedKey = "search-${card.mediaKey}",
-                                        ),
-                                    )
-                                },
-                                // 海报从搜索结果卡"飞"进详情页（早先这条路只有淡入淡出，用户报过）。
-                                // 机制与海报墙那侧一字不差：本页在浮层栈打开期间一直活着（只是被盖住），
-                                // 普通 sharedElement 拿不到边界动画驱动，得用 caller-managed 可见性；
-                                // epoch 是返回时换一代让节点重建，返回的收缩动画才有首次放置
-                                posterModifier = key(wallPosterEpoch) {
-                                    Modifier.sharedElementWithCallerManagedVisibility(
-                                        rememberSharedContentState("search-${card.mediaKey}"),
-                                        visible = wallPosterInFlight != card.mediaKey || overlays.isEmpty(),
-                                        boundsTransform = PosterBounds,
-                                    )
-                                },
-                            )
+                    // 视口喂图：与海报墙/作品页同一套（快速滑动不发请求，滑停批量补，见 PosterFeed）
+                    PosterFeedProvider(gridState = searchGridState, cards = results) {
+                        LazyVerticalGrid(
+                            // 窄屏用更小的列宽 → 手机上排 3 列（130dp 在 411dp 宽下只排得下 2 列，卡片偏大）
+                            columns = GridCells.Adaptive(minSize = if (compact) 110.dp else 130.dp),
+                            state = searchGridState,
+                            contentPadding = PaddingValues(16.dp),
+                            horizontalArrangement = Arrangement.spacedBy(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(16.dp),
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            items(results, key = { it.mediaKey }) { card ->
+                                PosterCard(
+                                    card = card,
+                                    onClick = {
+                                        // 与海报墙同一条路：记下这张，浮层栈非空期间它让位给共享元素。
+                                        // sharedKey 用独立命名空间（墙上是 "poster-…"）：列表↔墙转场的
+                                        // 那几帧两侧可能在同时组合，同 movie 撞 key 会留残影
+                                        wallPosterInFlight = card.mediaKey
+                                        pushOverlay(
+                                            MediaOverlay.Detail(
+                                                card, results, results.indexOf(card),
+                                                sharedKey = "search-${card.mediaKey}",
+                                            ),
+                                            // 从搜索结果卡点开：海报从那张卡飞进详情
+                                            posterEntrance = true,
+                                        )
+                                    },
+                                    // 海报从搜索结果卡"飞"进详情页（早先这条路只有淡入淡出，用户报过）。
+                                    // 机制与海报墙那侧一字不差：本页在浮层栈打开期间一直活着（只是被盖住），
+                                    // 普通 sharedElement 拿不到边界动画驱动，得用 caller-managed 可见性；
+                                    // epoch 是返回时换一代让节点重建，返回的收缩动画才有首次放置
+                                    posterModifier = key(wallPosterEpoch) {
+                                        Modifier.sharedElementWithCallerManagedVisibility(
+                                            rememberSharedContentState("search-${card.mediaKey}"),
+                                            visible = wallPosterInFlight != card.mediaKey || overlays.isEmpty(),
+                                            boundsTransform = PosterBounds,
+                                        )
+                                    },
+                                )
+                            }
                         }
                     }
                 }
+            } else if (!librariesLoaded) {
+                // 库列表还没查到（只可能出现在首帧，通常还压在水波下面）：什么都不画。
+                // ☠ 以前这一步直接落到下面的"isEmpty"分支，淡出时会闪一帧「还没有媒体库」+ 新建按钮
+                Spacer(Modifier.weight(1f))
             } else if (libraries.isEmpty()) {
                 EmptyState(
                     icon = Icons.Outlined.Movie,
@@ -982,6 +1240,18 @@ fun MediaLibraryScreen(api: com.open115.pad.data.OpenApi) {
         )
     }
 
+    // 全库筛选弹窗：与海报墙/作品页同款，只是范围写着「全部媒体库」
+    if (filterDialog) {
+        WorksFilterDialog(
+            facets = filterFacets,
+            filter = filter,
+            scopeLabel = "全部媒体库",
+            loading = filterLoading,
+            onChange = { filter = it },
+            onDismiss = { filterDialog = false },
+        )
+    }
+
     // （SharedTransitionLayout 在上面：它现在包着本页内容 + 下面两个 AnimatedContent，
     //   搜索结果网格的共享元素也要在它的 scope 里，见页面开头那段说明。）
     // 库列表 ↔ 海报墙：同款淡入淡出溶解（点库卡片进、返回退都淡变，不再硬切）。
@@ -1010,10 +1280,13 @@ fun MediaLibraryScreen(api: com.open115.pad.data.OpenApi) {
                     refreshKey = wallTick,
                     onChanged = { wallTick++ },
                     onBack = { openedLib = null },
+                    // 退回时把点开的那张卡挪进视野（海报的落点就是它）；epoch 每次退回都会变，用它触发
+                    focusMediaKey = wallReturnFocus,
+                    returnTick = wallPosterEpoch,
                     onOpenMovie = { card, list, index ->
                         // 记下这一张：浮层栈非空期间墙上它让位给共享元素（见 wallPosterInFlight）
                         wallPosterInFlight = card.mediaKey
-                        pushOverlay(MediaOverlay.Detail(card, list, index))
+                        pushOverlay(MediaOverlay.Detail(card, list, index), posterEntrance = true)
                     },
                     posterShared = { card ->
                         // ★ 这里不能用普通 sharedElement：墙所在的 AnimatedContent 此时是静止的，
@@ -1062,14 +1335,21 @@ fun MediaLibraryScreen(api: com.open115.pad.data.OpenApi) {
     ) { top -> Box(Modifier.fillMaxSize()) { when (top) {
         is MediaOverlay.Detail -> {
             // 三种状态要分开看：
-            // ① 当前栈顶：正常挂（进详情时它是目标，退回下一层时它是目标）；
-            // ② **已经出栈**（退场中的那一页）：也要挂 —— 它是退回动画的**源**，不挂就只有淡出。
-            //    原来只放行"栈空"这一种，于是详情→详情退回时海报从不抬起来（只有秒退偶尔撞上）；
+            // ① **从卡片点开的这一层**（[posterEnterId]）：海报从来源卡飞进详情；
+            // ② **已经出栈**（退场中的那一页）：也要挂 —— 它是退回动画的**源**，不挂就只有淡出；
             // ③ 还在栈里但不是栈顶（详情→详情刚压上去时的旧页）：**不挂** —— 它的 key 会跟
             //    底下海报墙上的同一张撞上，转场结束后留一张残影（用户截图里的"图片重合"）。
+            // ④ **从别的页面退回详情**：不是"从卡片打开"的进场（[posterEnterId] 已清），不挂 ——
+            //    否则墙上的卡（被盖住但仍在组合里）会被当成来源，退回也飞一次（用户报的缺陷）。
             val inStack = overlays.any { it === top }
-            val tagPoster = (!inStack || top === overlays.lastOrNull()) &&
-                posterShareOff != top.id
+            val opening = top === overlays.lastOrNull() && posterEnterId == top.id
+            val tagPoster = (opening || !inStack) &&
+                posterShareOff != top.id && posterNoFlyId != top.id &&
+                posterCoveredId != top.id
+            // 这一层是新的栈顶且有"不要飞"的旧记录（同一个 id 在栈里重新成为栈顶）→ 以新进场为准
+            LaunchedEffect(top.id) {
+                if (posterNoFlyId == top.id) posterNoFlyId = null
+            }
             val pageState = detailPageCache[top.id]
             MediaDetailScreen(
             card = top.card,
@@ -1096,7 +1376,7 @@ fun MediaLibraryScreen(api: com.open115.pad.data.OpenApi) {
                 val key = "rec-${top.card.mediaKey}-${c.mediaKey}"
                 // 记在本页之外：新详情盖上来后这层会被销毁，退回时靠它把这张推荐卡重新挂上
                 openedPoster[top.id] = OpenedPoster(c.mediaKey, key)
-                pushOverlay(MediaOverlay.Detail(c, l, i, sharedKey = key))
+                pushOverlay(MediaOverlay.Detail(c, l, i, sharedKey = key), posterEntrance = true)
             },
             // 刮削写完：mediaKey 可能已经变了（文件前缀 → tmdb-<id>，扫描器删旧行建新行），
             // 详情页捧的还是旧卡 —— 按**不随 nfo 变的视频 pick_code** 把这条片重新认回来，
@@ -1114,7 +1394,29 @@ fun MediaLibraryScreen(api: com.open115.pad.data.OpenApi) {
             },
             onBack = { popOverlay() },
             onEditPoster = { pick -> cropEditPick = pick },
-            onUserScroll = { posterShareOff = top.id },
+            onPosterWillFly = { fly ->
+                // 按浮层 id 记"不要飞"：退回详情→详情时，上一层详情进场不会把这一层的结论冲掉
+                posterNoFlyId = if (fly) null else top.id
+                // 要飞就得把"滚动过就摘共享元素"那道闸也清掉（详情页为了挪回海报刚滚过一下）
+                if (fly) {
+                    posterShareOffJob?.cancel()
+                    posterShareOff = null
+                }
+            },
+            onUserScroll = {
+                // 转场期间滚页面才需要摘掉海报，停手一会儿就恢复（见 posterShareOff 的注释）
+                posterShareOff = top.id
+                posterShareOffJob?.cancel()
+                posterShareOffJob = scope.launch {
+                    delay(SHARE_OFF_MS)
+                    if (posterShareOff == top.id) posterShareOff = null
+                }
+            },
+            // 页内浮层（投屏设备选择/剧照轮播）盖在详情页上时摘掉海报共享元素，
+            // 海报改在原地画、垫在浮层之下；浮层一关立即恢复（见 posterCoveredId 注释）
+            onOverlayChanged = { open ->
+                posterCoveredId = if (open) top.id else null
+            },
             posterModifier = if (tagPoster) {
                 Modifier.sharedElement(
                     rememberSharedContentState(top.sharedKey ?: "poster-${top.card.mediaKey}"),
@@ -1146,7 +1448,8 @@ fun MediaLibraryScreen(api: com.open115.pad.data.OpenApi) {
                 onOpenMovie = { card, list, index ->
                     val key = "works-${top.id}-${card.mediaKey}"
                     openedPoster[top.id] = OpenedPoster(card.mediaKey, key)
-                    pushOverlay(MediaOverlay.Detail(card, list, index, sharedKey = key))
+                    // 从作品卡点开：海报从那张卡飞进详情（进场许可，见 posterEnterId）
+                    pushOverlay(MediaOverlay.Detail(card, list, index, sharedKey = key), posterEntrance = true)
                 },
                 // 只给"从这一页点开的那一张"挂共享元素：整页都挂的话，没有对应目标的那些
                 // 会在转场结束后留下残留图层（推荐卡踩过同一个坑）。
@@ -1165,6 +1468,8 @@ fun MediaLibraryScreen(api: com.open115.pad.data.OpenApi) {
                 initialCards = worksCache[worksKey].orEmpty(),
                 onCardsLoaded = { worksCache[worksKey] = it },
                 // 退回重建时停在原来的网格位置：点开的那张要在视野里，海报才飞得回去
+                // 退回时把点开的那张卡挪进视野（海报的落点就是它）
+                focusMediaKey = openedPoster[top.id]?.mediaKey,
                 initialGridIndex = worksGridCache[top.id]?.first ?: 0,
                 initialGridScrollOffset = worksGridCache[top.id]?.second ?: 0,
                 onGridSave = { i, o -> worksGridCache[top.id] = i to o },
@@ -1362,11 +1667,29 @@ private suspend fun deleteLibraryFully(
             // 剧照也按 pick_code 缓存（详情页看过的），漏了它就成了查不到的孤儿字节
             decodePickCodes(p.extraFanartPickCodes).forEach(imageCodes::add)
         }
+        // 系列父行 / 分 CD 合成行的 movies.videoPickCode 是 null：可播放文件、缩略图、
+        // nfo 都在 episodes 里，必须单独收一遍，否则分集的缓存与观看历史会留下来
+        dao.episodePickCodesInPath(prefix).forEach { e ->
+            e.videoPickCode?.let(videoCodes::add)
+            e.thumbPickCode?.let(imageCodes::add)
+            e.nfoPickCode?.let(nfoCodes::add)
+        }
         avatarsInPath += dao.actorAvatarsInPath(prefix)
         dao.deleteLibraryContent(prefix)
     }
     dao.deleteScanLogsForLibrary(lib.id)
     dao.deleteLibrary(lib.id)
+    // 删掉最后一个库后，海报/简介缓存与观影历史已经没有任何引用方：兜底清一次。
+    // 正常删库已按 pick_code 精确清过；这一步覆盖旧版本删除留下的孤儿、以及分集漏网。
+    if (com.open115.pad.data.media.MediaResidue.clearIfNoLibraries(
+            dao,
+            container.mediaCache,
+            container.imageUrlResolver,
+            container.cacheDir,
+        )
+    ) {
+        com.open115.pad.util.AppLog.i("MediaResidue", "最后一个媒体库已删除：清掉海报/简介缓存、观影历史与扫描残留")
+    }
     // 那条"扫描已停止（已完成 N/M 个目录）"提示指向的库已经没了，清掉它
     container.mediaScanner.clearStoppedNotice()
 
@@ -1847,6 +2170,18 @@ private fun LibraryCard(
                         )
                     }
                     DropdownMenuItem(
+                        text = {
+                            Text(
+                                if (queued) "目录树扫描（已在队列中，点此按新方式重排）"
+                                else "目录树扫描（网页会话导出整棵树比对；取不到树就停下报错，不改跑增量）",
+                            )
+                        },
+                        onClick = {
+                            menuOpen = false
+                            onScan(ScanMode.Tree)
+                        },
+                    )
+                    DropdownMenuItem(
                         text = { Text("补全缺失元数据（刮削）") },
                         onClick = {
                             menuOpen = false
@@ -1993,7 +2328,19 @@ private fun LibraryCover(
         models.chunked(perRow).forEach { row ->
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 row.forEach { model ->
-                    Box(tile.clip(shape).background(MaterialTheme.colorScheme.surfaceVariant)) {
+                    Box(
+                        tile.clip(shape).background(MaterialTheme.colorScheme.surfaceVariant),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        // 兜底图标在下层：AsyncImage 自己不带占位（加载中什么都不画）。
+                        // ☠ 以前这里只有一块 surfaceVariant：进页面那几百毫秒里封面是一个暗方块，
+                        //   在"生成式封面 → 暗块 → 海报"的切换里就是用户报的"黑闪一下"
+                        Icon(
+                            Icons.Outlined.Movie,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(22.dp),
+                        )
                         AsyncImage(
                             model = model,
                             contentDescription = null,
@@ -2167,6 +2514,10 @@ private fun PosterTile(
                 posterPickCode = card.posterPickCode,
                 backgroundPickCode = card.fanartPickCode,
                 modifier = Modifier.fillMaxSize(),
+                // 横排多卡：与海报墙同一个道理，别为占位色给每张图多解一次码
+                tone = false,
+                // 图标已经垫在下面：加载中让图标留着，别被占位色盖成一块暗方块
+                showPlaceholder = false,
             )
             if (!libraryName.isNullOrBlank()) {
                 Text(
@@ -2221,7 +2572,7 @@ private fun ContinueTile(row: WatchHistoryRow, width: Dp = 108.dp, onClick: () -
                 tint = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.align(Alignment.Center).size(26.dp),
             )
-            PickCodeImage(row.posterPickCode, Modifier.fillMaxSize())
+            PickCodeImage(row.posterPickCode, Modifier.fillMaxSize(), showPlaceholder = false)
             if (fraction > 0f) {
                 LinearProgressIndicator(
                     progress = { fraction },
@@ -2463,16 +2814,26 @@ private fun LibraryEditDialog(
                             label = { Text("快速") },
                         )
                         FilterChip(
+                            selected = autoMode == ScanMode.Tree,
+                            onClick = { autoMode = ScanMode.Tree },
+                            label = { Text("目录树") },
+                        )
+                        FilterChip(
                             selected = autoMode == ScanMode.Incremental,
                             onClick = { autoMode = ScanMode.Incremental },
                             label = { Text("增量") },
                         )
                     }
                     Text(
-                        if (autoMode == ScanMode.Fast) {
-                            "没变的影片目录连列都不列，请求最少；目录内改名有盲区（每轮抽查一部分兜底）"
-                        } else {
-                            "逐个目录核对内容，最稳；代价是每个目录一次列目录请求"
+                        when (autoMode) {
+                            ScanMode.Fast ->
+                                "没变的影片目录连列都不列，请求最少；目录内改名有盲区（每轮抽查一部分兜底）"
+                            ScanMode.Tree ->
+                                "网页会话下服务端导出整棵目录树与本地比对，首轮就只列新目录/有变动的子树；" +
+                                    "已有目录里新增文件要等抽查逐步覆盖（跑一轮快速/增量可立即全覆盖）；" +
+                                    "取不到目录树时这一轮直接失败，不会静默改跑增量"
+                            else ->
+                                "逐个目录核对内容，最稳；代价是每个目录一次列目录请求"
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -2554,6 +2915,8 @@ private fun ScanProgressCard(
     /** 队列里还有等着的（决定按钮是"跳过当前"还是"停止"） */
     hasQueued: Boolean,
     onSkip: () -> Unit,
+    /** 「停止」：整条任务停掉（流水线同步的多目录任务不能只停一个目录） */
+    onStop: () -> Unit,
 ) {
     // 边爬边入库之后，"列目录"与"索引"不再是先后两个阶段（列到一个目录就当场入库，见
     // MediaScanner.runScan）；只有单目录任务（流水线同步）还走"确定进度"的那条路
@@ -2606,7 +2969,11 @@ private fun ScanProgressCard(
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
                 )
-                TextButton(onClick = onSkip, enabled = !progress.stopping) {
+                TextButton(
+                    // "停止"走 stopAll（整条任务 + 队列一起停）；只有"跳过当前"才走 skipCurrent
+                    onClick = if (hasQueued) onSkip else onStop,
+                    enabled = !progress.stopping,
+                ) {
                     Text(
                         when {
                             // 后面还有排队的：这个键是"跳过当前、接着跑下一个"，说清楚

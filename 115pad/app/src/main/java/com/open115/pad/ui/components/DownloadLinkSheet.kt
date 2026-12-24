@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.CloudDownload
 import androidx.compose.material.icons.outlined.Link
@@ -25,10 +26,12 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.open115.pad.data.DownloadRequest
 import com.open115.pad.data.LinkSource
+import com.open115.pad.ui.theme.liquidGlass
 
 /**
  * 检测到下载链接后的二次确认抽屉。
@@ -44,9 +47,14 @@ fun DownloadLinkSheet(
     onDismiss: () -> Unit,
 ) {
     val sheetState = rememberModalBottomSheetState()
+    val shape = RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp)
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
+        shape = shape,
+        containerColor = Color.Transparent,
+        tonalElevation = 0.dp,
+        modifier = Modifier.liquidGlass(shape, elevation = 18.dp, dense = true),
     ) {
         Column(
             Modifier
@@ -54,6 +62,7 @@ fun DownloadLinkSheet(
                 .padding(horizontal = 20.dp)
                 .padding(bottom = 28.dp),
         ) {
+            val many = request.urls.size > 1
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Icon(
                     Icons.Outlined.Link,
@@ -62,25 +71,30 @@ fun DownloadLinkSheet(
                 )
                 Spacer(Modifier.width(10.dp))
                 Text(
-                    if (request.source == LinkSource.CLIPBOARD) "检测到下载链接" else "收到外部下载请求",
+                    when {
+                        request.source != LinkSource.CLIPBOARD -> "收到外部下载请求"
+                        many -> "检测到 ${request.urls.size} 条下载链接"
+                        else -> "检测到下载链接"
+                    },
                     style = MaterialTheme.typography.titleMedium,
                 )
             }
             Spacer(Modifier.height(4.dp))
             Text(
-                "来自剪贴板，确认后加入云下载队列",
+                if (many) "来自剪贴板，确认后全部加入云下载队列"
+                else "来自剪贴板，确认后加入云下载队列",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
 
             Spacer(Modifier.height(14.dp))
-            // 链接类型标签
+            // 单条显示类型；多条直接给数量（类型可能混杂）
             Surface(
                 color = MaterialTheme.colorScheme.secondaryContainer,
                 shape = MaterialTheme.shapes.small,
             ) {
                 Text(
-                    request.type.label,
+                    if (many) "${request.urls.size} 条链接" else request.type.label,
                     style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.onSecondaryContainer,
                     modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
@@ -88,22 +102,37 @@ fun DownloadLinkSheet(
             }
 
             Spacer(Modifier.height(10.dp))
-            // 缩略预览：磁力取 dn= 文件名，其它为截断链接
-            Text(
-                request.preview,
-                style = MaterialTheme.typography.bodyMedium,
-                maxLines = 3,
-                overflow = TextOverflow.Ellipsis,
-            )
-            if (request.preview != request.url) {
-                Spacer(Modifier.height(6.dp))
+            if (many) {
+                // 与手动添加框同一口径：3 条以内逐条预览，再多只报数量不列链接
+                if (request.urls.size <= 3) {
+                    request.previews.forEach { preview ->
+                        Text(
+                            preview,
+                            style = MaterialTheme.typography.bodyMedium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Spacer(Modifier.height(2.dp))
+                    }
+                }
+            } else {
+                // 缩略预览：磁力取 dn= 文件名，其它为截断链接
                 Text(
-                    request.url,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 2,
+                    request.preview,
+                    style = MaterialTheme.typography.bodyMedium,
+                    maxLines = 3,
                     overflow = TextOverflow.Ellipsis,
                 )
+                if (request.preview != request.url) {
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        request.url,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
             }
 
             Spacer(Modifier.height(20.dp))

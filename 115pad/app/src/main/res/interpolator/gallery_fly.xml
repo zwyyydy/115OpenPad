@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  画廊飞行曲线：CubicBezierEasing(0.6f, 0f, 0.4f, 1f)（见 Items.kt 的 STRIP_ZOOM_ENTER/EXIT）。
+  起步慢、中段快、收尾稳——与图片画廊/帧浮层进出场同一条节奏。
+-->
+<pathInterpolator xmlns:android="http://schemas.android.com/apk/res/android"
+    android:controlX1="0.6"
+    android:controlY1="0.0"
+    android:controlX2="0.4"
+    android:controlY2="1.0" />

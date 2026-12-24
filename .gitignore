@@ -69,3 +69,24 @@ vr_out/
 # 本地 API 笔记与工具配置（不入库）
 115_api_docs.md
 .zcodeignore
+
+# 本地媒体库数据、导出样本与临时工具产物（含真实片名/番号/目录，不入库）
+*.db
+*.xlsx
+*.xls
+*.miora
+*.pem
+*.jks
+*.p12
+/tmp_*.txt
+/tmp_*/
+/tmp_apk_*/
+/tmp_patch_scripts/
+/media_export/
+/web/
+/p0-aisub/
+/bohrium/
+/.parser/
+/.proxy-bench/
+*.ref/
+/%SystemDrive%/

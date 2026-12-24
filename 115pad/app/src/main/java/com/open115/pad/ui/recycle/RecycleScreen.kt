@@ -1,5 +1,8 @@
 package com.open115.pad.ui.recycle
 
+import com.open115.pad.ui.theme.LiquidTopBar
+import com.open115.pad.ui.theme.liquidGlass
+
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.combinedClickable
@@ -273,7 +276,7 @@ fun RecycleScreen(
     // 外层 Box：让底部浮动操作栏（BottomCenter 对齐）悬浮在列表上方
     Box(Modifier.fillMaxSize()) {
     Column(Modifier.fillMaxSize()) {
-        TopAppBar(
+        LiquidTopBar(
             title = { Text("回收站") },
             actions = {
                 IconButton(onClick = { vm.refresh() }) {
@@ -390,7 +393,7 @@ private fun RecycleContent(
                                     contentDescription = null,
                                     modifier = Modifier
                                         .size(40.dp)
-                                        .clip(RoundedCornerShape(10.dp)),
+                                        .clip(RoundedCornerShape(12.dp)),
                                     loading = {
                                         com.open115.pad.ui.theme.KindBadge(
                                             item.name, item.isDir, Modifier.fillMaxSize(),
@@ -468,19 +471,14 @@ private fun RecycleContent(
         ) {
             val C = com.open115.pad.ui.theme.AppColors
             Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-                Surface(
-                    modifier = Modifier
+                Row(
+                    Modifier
                         .padding(bottom = 16.dp)
-                        .shadow(8.dp, RoundedCornerShape(50)),
-                    shape = RoundedCornerShape(50),
-                    color = Color(0xE6FFFFFF),
-                    border = androidx.compose.foundation.BorderStroke(1.dp, C.CardBorder),
+                        .liquidGlass(RoundedCornerShape(16.dp), elevation = 14.dp)
+                        .padding(horizontal = 14.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    Row(
-                        Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
                         Text(
                             "已选 ${ui.selection.size} 项",
                             style = MaterialTheme.typography.labelLarge,
@@ -499,6 +497,7 @@ private fun RecycleContent(
                         }
                         Button(
                             onClick = { scope.launch { notify(vm.restoreSelected()) } },
+                            shape = RoundedCornerShape(12.dp),
                             colors = androidx.compose.material3.ButtonDefaults.buttonColors(
                                 containerColor = C.Accent,
                                 contentColor = androidx.compose.ui.graphics.Color.White,
@@ -516,6 +515,7 @@ private fun RecycleContent(
                         }
                         Button(
                             onClick = { showDeleteConfirm = true },
+                            shape = RoundedCornerShape(12.dp),
                             colors = androidx.compose.material3.ButtonDefaults.buttonColors(
                                 containerColor = C.RedBg,
                                 contentColor = C.RedFg,
@@ -534,8 +534,6 @@ private fun RecycleContent(
                     }
                 }
             }
-        }
-    }
 
     if (showClearAll) {
         FadeAlertDialog(
@@ -565,4 +563,5 @@ private fun RecycleContent(
             dismissButton = { TextButton(onClick = { showDeleteConfirm = false }) { Text("取消") } },
         )
     }
+}
 }

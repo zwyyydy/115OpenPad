@@ -2,6 +2,7 @@ package com.open115.pad.ui.theme
 
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
@@ -13,6 +14,7 @@ import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -48,7 +50,11 @@ import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalDensity
@@ -58,6 +64,11 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.animation.AnimatedVisibility
+import com.open115.pad.ui.components.pressScale
+import com.open115.pad.ui.components.rememberHaptic
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -130,12 +141,10 @@ data class WallpaperGlassStyle(
     val cardAlpha: Float,
     /** 行间缝隙 dp（露壁纸的宽度；每行上下各占一半） */
     val gapDp: Int,
-    /** 卡片圆角 dp，0 = 直角 */
-    val radiusDp: Int,
 )
 
 /** 壁纸玻璃卡样式，由 Open115Theme 按设置提供；FileListRow 等行组件从这里取 */
-val LocalWallpaperGlass = staticCompositionLocalOf { WallpaperGlassStyle(active = false, cardAlpha = 0.78f, gapDp = 8, radiusDp = 14) }
+val LocalWallpaperGlass = staticCompositionLocalOf { WallpaperGlassStyle(active = false, cardAlpha = 0.78f, gapDp = 8) }
 
 /**
  * 全局设计系统（Design System Tokens）色 Token。
@@ -150,6 +159,15 @@ val LocalWallpaperGlass = staticCompositionLocalOf { WallpaperGlassStyle(active 
 object AppColors {
     /** 全局页面底色：明亮=柔和微冷浅灰 / 黑暗=冷灰 */
     val Bg: Color @Composable get() = LocalAppPalette.current.bg
+
+    /**
+     * 全屏覆盖层的实底页面灰：壁纸激活时 [Bg] 被整体调透明（Theme.kt 随遮罩联动，0.15~0.90），
+     * 覆盖层用它当容器色会把底下的页面和壁纸叠印上来；这个取值永远实底、跟随主题。
+     * 取值与 Theme.kt 的 surfaceContainerLow 同源（明亮=LightAppPalette.bg 的实底浅灰）。
+     */
+    val BgSolid: Color
+        @Composable get() =
+            if (LocalWallpaperGlass.current.active) LightAppPalette.bg else LocalAppPalette.current.bg
 
     /** 卡片底色：明亮=纯白 */
     val Card: Color @Composable get() = LocalAppPalette.current.card
@@ -197,8 +215,8 @@ object AppColors {
 }
 
 /**
- * 圆角标尺：收敛到 4 / 8 / 12 / 16 / 24 / 50 六档。
- * 组件里别再写 6、9、10、14、18、20 这类中间值 —— 同屏出现两种相近圆角，
+ * 圆角标尺：收敛到 4 / 8 / 12 / 16 四档（胶囊只用于开关、圆点等真胶囊语义）。
+ * 组件里别再写 6、9、10、14、18、20、24 这类中间值 —— 同屏出现两种相近圆角，
  * 看上去就是"没对齐"而不是"有层次"。
  */
 object AppRadius {
@@ -236,19 +254,19 @@ object AppType {
     val page = 22.sp
 }
 
-/** 卡片圆角基准：12dp（和列表行同一档，macOS 的分组面板不会比行更圆） */
-val CardShape = RoundedCornerShape(AppRadius.md)
+/** 卡片圆角基准：16dp，配合液态玻璃的柔和边缘 */
+val CardShape = RoundedCornerShape(AppRadius.lg)
 
 /**
  * M3 组件共用的圆角标尺。默认 M3 的对话框/弹层圆角是 28dp、按钮是胶囊，
  * 放在这套偏紧凑的灰白界面里显得"圆过头"；统一收到 6/8/12/16/24。
  */
 val AppShapes = androidx.compose.material3.Shapes(
-    extraSmall = RoundedCornerShape(6.dp),
+    extraSmall = RoundedCornerShape(8.dp),
     small = RoundedCornerShape(8.dp),
     medium = RoundedCornerShape(12.dp),
     large = RoundedCornerShape(16.dp),
-    extraLarge = RoundedCornerShape(24.dp),
+    extraLarge = RoundedCornerShape(16.dp),
 )
 
 /**
@@ -262,36 +280,35 @@ fun AppCard(
     modifier: Modifier = Modifier,
     onClick: (() -> Unit)? = null,
     onLongClick: (() -> Unit)? = null,
+    contentPadding: Dp = 16.dp,
+    verticalSpacing: Dp = 10.dp,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val shape = CardShape
-    // 壁纸激活时卡片同列表行一起玻璃化（不透明度跟随"卡片不透明度"设置）；
-    // 媒体库等恒暗场景由 Open115DarkTheme 把 LocalWallpaperGlass 重置为未激活
-    val glass = LocalWallpaperGlass.current
-    val cardBg = if (glass.active) AppColors.Card.copy(alpha = glass.cardAlpha) else AppColors.Card
+    // 全局基础液态玻璃：半透明渐变 + 镜面高光 + 柔和落影，壁纸模式仍跟随卡片不透明度
+    val interaction = remember { MutableInteractionSource() }
     val base = modifier
-        .shadow(
-            // 柔和的弥散投影：macOS 面板靠"白面 + 极淡的落影 + 发丝边"分层，
-            // 不用重阴影（重了像 Material 的浮起卡片）
-            elevation = 6.dp,
-            shape = shape,
-            clip = false,
-            ambientColor = Color(0x08000000),
-            spotColor = Color(0x1C000000),
+        .liquidGlass(shape = shape, elevation = 6.dp)
+        .then(
+            if (onClick != null || onLongClick != null) Modifier.pressScale(interaction, pressedScale = 0.985f)
+            else Modifier
         )
-        .clip(shape)
-        .background(cardBg)
-        .border(1.dp, AppColors.CardBorder, shape)
     Column(
         modifier = when {
             onLongClick != null -> base.combinedClickable(
                 onClick = onClick ?: {},
                 onLongClick = onLongClick,
+                interactionSource = interaction,
+                indication = null,
             )
-            onClick != null -> base.clickable(onClick = onClick)
+            onClick != null -> base.clickable(
+                onClick = onClick,
+                interactionSource = interaction,
+                indication = null,
+            )
             else -> base
-        }.padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
+        }.padding(contentPadding),
+        verticalArrangement = Arrangement.spacedBy(verticalSpacing),
         content = content,
     )
 }
@@ -309,12 +326,14 @@ fun AppChip(
     modifier: Modifier = Modifier,
     leading: (@Composable RowScope.() -> Unit)? = null,
 ) {
-    val bg = if (selected) AppColors.AccentSoft else Color.Transparent
     val fg = if (selected) AppColors.AccentDeep else AppColors.TextSecondary
     Row(
         modifier = modifier
-            .clip(RoundedCornerShape(50))
-            .background(bg)
+            .liquidGlass(
+                shape = RoundedCornerShape(AppRadius.md),
+                elevation = 2.dp,
+                tint = if (selected) AppColors.Accent.copy(alpha = 0.16f) else null,
+            )
             .clickable(onClick = onClick)
             .heightIn(min = 32.dp)
             .padding(horizontal = 14.dp, vertical = 6.dp),
@@ -330,6 +349,95 @@ fun AppChip(
             color = fg,
             maxLines = 1,
         )
+    }
+}
+
+/**
+ * iOS 分段控件（Segmented Control）：半透明灰轨道 + 提升滑块 + 选中加粗，滑块 spring 滑动。
+ *
+ * 取色对齐 iOS 原版：明亮轨道 = 三级灰 12%、滑块纯白；黑暗轨道 = 三级灰 24%、滑块 #636366
+ * （iOS systemGray）。暗色判断直接比对调色板实例——本组件只出现在工具页，媒体库恒暗
+ * 方案提供的也是 [DarkAppPalette] 实例，同走这一支（壁纸模式提供的是拷贝实例，落明亮支，正确）。
+ *
+ * 调用方必须给有界宽度（内部按 constraints 平分格宽），推荐 `widthIn(max=…).fillMaxWidth()`。
+ */
+@Composable
+fun AppSegmented(
+    options: List<String>,
+    selected: Int,
+    onSelect: (Int) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    if (options.isEmpty()) return
+    val dark = LocalAppPalette.current === DarkAppPalette
+    val haptic = rememberHaptic()
+    BoxWithConstraints(
+        modifier
+            .height(32.dp)
+            .liquidGlass(
+                shape = RoundedCornerShape(AppRadius.md),
+                elevation = 3.dp,
+                tint = if (dark) Color.Black.copy(alpha = 0.18f) else AppColors.TextTertiary.copy(alpha = 0.10f),
+            ),
+    ) {
+        val segW = maxWidth / options.size
+        // 滑块取色要在 Composable 上下文里取好（AppColors.Card 是 @Composable getter，
+        // drawBehind 的绘制作用域里调不了），再由绘制 lambda 捕获
+        val thumbColor = if (dark) Color(0xFF636366) else AppColors.Card
+        val thumbX by animateDpAsState(
+            targetValue = segW * selected,
+            animationSpec = spring(
+                dampingRatio = Spring.DampingRatioNoBouncy,
+                stiffness = Spring.StiffnessMediumLow,
+            ),
+            label = "AppSegmentedThumb",
+        )
+        // 选项层：每格等宽，文字选中加粗。
+        // 滑块画在这一层的 drawBehind 里（垫在文字下面）：与轨道背景同一层合成、绝对被胶囊裁剪，
+        // 不会像独立 Box + offset 那样在部分设备/模拟器上每帧平移拖出**矩形残影框**
+        // （用户在云下载筛选控件上截图报过：胶囊滑块外圈有一圈直角矩形"阴影框"）。
+        // 顺带省掉每帧平移的重复布局。thumbX 在绘制期读取，动画只触发重绘、不触发重组。
+        // indication 置空：默认 ripple 本身就是矩形，会盖在滑块上再叠一圈直角框（同类伪影）。
+        // 按下的反馈由滑块 spring 滑动 + 震动给出，iOS 分段控件也不带按压涟漪。
+        val noIndication = remember { MutableInteractionSource() }
+        Row(
+            Modifier
+                .fillMaxSize()
+                .drawBehind {
+                    drawRoundRect(
+                        color = thumbColor,
+                        topLeft = Offset(thumbX.toPx(), 0f),
+                        size = Size(segW.toPx(), size.height),
+                        cornerRadius = CornerRadius(AppRadius.md.toPx(), AppRadius.md.toPx()),
+                    )
+                },
+        ) {
+            options.forEachIndexed { i, label ->
+                Box(
+                    Modifier
+                        .width(segW)
+                        .fillMaxHeight()
+                        .clickable(
+                            interactionSource = noIndication,
+                            indication = null,
+                            onClick = {
+                                haptic()
+                                onSelect(i)
+                            },
+                        ),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        label,
+                        fontSize = 13.sp,
+                        lineHeight = 16.sp,
+                        fontWeight = if (i == selected) FontWeight.SemiBold else FontWeight.Medium,
+                        color = if (i == selected) AppColors.TextPrimary else AppColors.TextSecondary,
+                        maxLines = 1,
+                    )
+                }
+            }
+        }
     }
 }
 
@@ -422,15 +530,20 @@ fun AppSwitch(
         animationSpec = tween(160),
         label = "switchTrack",
     )
+    val haptic = rememberHaptic()
     Box(
         modifier
             .size(trackW, trackH)
             .clip(RoundedCornerShape(50))
             .background(track)
+            .border(1.dp, Color.White.copy(alpha = 0.24f), RoundedCornerShape(50))
             .clickable(
                 enabled = enabled,
                 role = androidx.compose.ui.semantics.Role.Switch,
-                onClick = { onCheckedChange(!checked) },
+                onClick = {
+                    haptic()
+                    onCheckedChange(!checked)
+                },
             ),
         contentAlignment = Alignment.CenterStart,
     ) {
@@ -526,7 +639,7 @@ fun AppSlider(
                         fontWeight = FontWeight.Medium,
                         modifier = Modifier
                             .offset(x = with(density) { xPx.toDp() })
-                            .background(AppColors.TextPrimary, RoundedCornerShape(8.dp))
+                            .background(AppColors.Accent, RoundedCornerShape(8.dp))
                             .padding(horizontal = 10.dp, vertical = 4.dp),
                     )
                 }
@@ -543,7 +656,7 @@ fun AppSlider(
                 colors = SliderDefaults.colors(
                     thumbColor = AppColors.Accent,
                     activeTrackColor = AppColors.Accent,
-                    inactiveTrackColor = Color(0xFFE2E8F0),
+                    inactiveTrackColor = AppColors.TextTertiary.copy(alpha = 0.22f),
                 ),
                 thumb = {
                     Box(
@@ -570,7 +683,7 @@ fun AppSlider(
                             .fillMaxWidth()
                             .height(4.dp)
                             .clip(RoundedCornerShape(2.dp))
-                            .background(Color(0xFFE2E8F0)),
+                            .background(AppColors.TextTertiary.copy(alpha = 0.22f)),
                     ) {
                         Box(
                             Modifier
@@ -632,6 +745,7 @@ fun <T> AdaptiveCardGrid(
     maxWidth: Dp = 1080.dp,
     contentPadding: androidx.compose.foundation.layout.PaddingValues =
         androidx.compose.foundation.layout.PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+    spacing: Dp = 12.dp,
     onLoadMore: (() -> Unit)? = null,
     itemContent: @Composable (T) -> Unit,
 ) {
@@ -651,8 +765,8 @@ fun <T> AdaptiveCardGrid(
             state = gridState,
             modifier = Modifier.widthIn(max = maxWidth).fillMaxSize(),
             contentPadding = contentPadding,
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalArrangement = Arrangement.spacedBy(spacing),
+            horizontalArrangement = Arrangement.spacedBy(spacing),
         ) {
             gridItems(items, key = key) { item ->
                 itemContent(item)

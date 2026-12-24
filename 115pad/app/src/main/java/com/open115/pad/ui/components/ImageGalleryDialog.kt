@@ -9,6 +9,10 @@ import android.graphics.Rect
 import android.graphics.drawable.BitmapDrawable
 import android.widget.Toast
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.CubicBezierEasing
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.Canvas
@@ -87,6 +91,7 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import coil.compose.AsyncImage
+import coil.compose.AsyncImagePainter
 import coil.imageLoader
 import coil.request.ImageRequest
 import com.open115.pad.appContainer
@@ -96,6 +101,7 @@ import com.open115.pad.ui.theme.WallpaperCropFlow
 import com.open115.pad.ui.theme.wallpaperBasePath
 import com.open115.pad.util.Format
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.android.awaitFrame
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.sample
@@ -127,6 +133,14 @@ import kotlin.math.roundToInt
  * 注意：不要用 Dialog 承载。平板（expanded）布局下 Dialog 窗口会被侧栏宽度内缩，
  * 盖不住左侧导航。这个组件设计成普通全屏 Composable，由调用方在应用根层级渲染。
  */
+/** 打开画廊的一次请求：图片序列 + 起始张 + 目录路径 + 飞行进场的起点（被点瓦片的窗口矩形） */
+data class GalleryRequest(
+    val items: List<ImageMediaItem>,
+    val index: Int,
+    val sourcePath: String?,
+    val originBounds: ComposeRect? = null,
+)
+
 @Composable
 fun ImageGalleryDialog(
     items: List<ImageMediaItem>,
@@ -135,10 +149,14 @@ fun ImageGalleryDialog(
     onDismiss: () -> Unit,
     /** 当前图片所在目录（文件页面包屑写法）——详情面板的"所在目录"直接用，不为翻祖先再发请求 */
     sourcePath: String? = null,
+    /**
+     * 被点的那格瓦片在窗口里的矩形：给了就做**图片飞行**进出场（视频预览浮层同款）——
+     * 进场背景压暗 + 瓦片图飞向页面落点（chrome 快到位才淡入），退场反向飞回。
+     * null（瓦片没登记到 bounds / 非点击唤起）= 退化成整层交叉溶解。
+     */
+    originBounds: ComposeRect? = null,
 ) {
     if (items.isEmpty()) return
-    // 浏览图片时，系统返回键 = 退出浏览（优先级高于文件页的目录返回）
-    androidx.activity.compose.BackHandler { onDismiss() }
     val context = LocalContext.current
     val startIndex = initialIndex.coerceIn(0, items.lastIndex)
     val pagerState = rememberPagerState(initialPage = startIndex) { items.size }
@@ -150,6 +168,60 @@ fun ImageGalleryDialog(
     var showDetails by remember { mutableStateOf(false) }
     var wallpaperCropUri by remember { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
+
+    // —— 飞行进出场（视频预览浮层同款）：进场 0→1、closing 置位接管为 1→0，走完才真关 ——
+    // 所有内部关闭路径（返回键 / 关闭键 / 拖拽到底）都先走 requestClose 播退场飞行，
+    // onDismiss 只在动画走完后由 LaunchedEffect 调 —— 它在 AppRoot 那边是"清状态"。
+    val progress = remember { Animatable(0f) }
+    var closing by remember { mutableStateOf(false) }
+    /**
+     * 退场快照：关闭那一刻正在看的那张（页索引）+ 它的瓦片在窗口里的矩形。
+     * 退场飞行要"飞回当前这张的瓦片"——翻页之后起始张的瓦片已经不对应了；
+     * 列表在浮层后面没有滚动，登记表里的矩形就是屏幕上的真实位置。
+     * 瓦片已滚出屏幕（LazyList 注销了组合）时矩形为 null，退场退化成淡出。
+     */
+    var exitSnapshot by remember { mutableStateOf<Pair<Int, ComposeRect?>?>(null) }
+    val requestClose: () -> Unit = {
+        if (!closing) {
+            val pc = items.getOrNull(pagerState.currentPage)?.pickCode
+            val bounds = pc?.let { GalleryOriginBounds.get(it) }
+            exitSnapshot = pagerState.currentPage to bounds
+            // 瓦片不在屏上（翻出去太多被 LazyList 注销，登记表里没有矩形）：
+            // 请文件列表滚动到这张 —— 列表跟着退场一起动，瓦片重新进入组合登记
+            // bounds 后，退场飞行才有落点；退出后列表也正好停在浏览到的那张上
+            if (bounds == null && pc != null) GalleryScrollRequest.request(pc)
+            closing = true
+        }
+    }
+    LaunchedEffect(closing) {
+        if (closing) {
+            // ★ 远页退场：落点没登记（瓦片在屏外）时把退场拉长到 900ms，给列表的滚动与
+            //   瓦片的登记留足时间——**单条连续曲线一次跑完，中途不停**。早期版本跑到 0.7
+            //   停住等登记，等到了再继续：那个停-走-停就是用户看到的"顿一下"。
+            //   飞行在落点登记的那一帧自动压缩进剩余窗口（arriveT 机制），与列表滚动同步。
+            //   900ms 内滚动还没到位（极远 + 列表找不到条目）就照常收尾，hero 随整体淡出。
+            val far = exitSnapshot?.second == null
+            progress.animateTo(
+                0f,
+                if (far) {
+                    tween(900, easing = CubicBezierEasing(0.6f, 0f, 0.4f, 1f))
+                } else {
+                    STRIP_ZOOM_EXIT
+                },
+            )
+            onDismiss()
+        } else {
+            // 等首帧真正画完再起跑。浮层的首次组合偏重（Pager + 缩放层 + Coil 首次执行），
+            // 不等的话动画先跑、上屏时进度已跳到中途——开局就是"半暗 + 图已飞出半程"，
+            // 用户看到的就是进场闪一下。首帧按兵不动（背景 alpha 0、hero 停在瓦片矩形上
+            // 与列表像素一致），第二帧动画从 0 起跑就顺滑了。
+            awaitFrame()
+            progress.animateTo(1f, STRIP_ZOOM_ENTER)
+        }
+    }
+
+    // 浏览图片时，系统返回键 = 退出浏览（优先级高于文件页的目录返回）
+    androidx.activity.compose.BackHandler { requestClose() }
 
     // 画廊期间确保系统栏收起。**退出时同样 hide 而不是 show**：
     // App 的全局策略是沉浸式（MainActivity 在 onCreate 与每次拿到焦点都 hideSystemBars，
@@ -169,11 +241,56 @@ fun ImageGalleryDialog(
         }
     }
 
+    // 飞行目标：当前活跃页图片 Fit 后的实际矩形（页面量了上报）。退场时人可能已翻到别的张——
+    // 飞行只在"还在起始那张"时玩得转，翻走了就纯淡出。
+    // heroState/rootSize：页面没量到时的兜底落点（飞行图自己解码的宽高比 + 全屏尺寸）
+    var targetRect by remember { mutableStateOf<ComposeRect?>(null) }
+    var heroState by remember { mutableStateOf<AsyncImagePainter.State?>(null) }
+    var rootSize by remember { mutableStateOf(IntSize.Zero) }
+    val t = progress.value
+    // hero 在场条件：
+    // - 进场：飞行中（t<1）必然在场；**落地后若页面图还没真正渲染出来**（targetRect 为空
+    //   = 页面 imgState 尚未 Success），hero 继续以满 alpha 顶在同一位置——等页面图就位
+    //   （targetRect 到位，同一张位图同一个矩形）才像素级替换。
+    // - 退场：快照里拿得到当前张的瓦片矩形就全程在场（图由 hero 扛着飞回去），
+    //   翻到瓦片已注销的远页才退化成纯淡出。
+    val heroActive = when {
+        // 退场：有当前张就在场——落点矩形可能要等列表滚动登记（见下），先按住全屏等
+        closing -> exitSnapshot?.first != null
+        else -> originBounds != null && (progress.value < 1f || targetRect == null)
+    }
+    // 飞行的图源页：进场 = 被点的那格；退场 = 关闭时正在看的那张（快照定格）。
+    // 起点矩形在 hero 渲染处现算（退场时它可能要等列表滚动登记）
+    val heroPageIndex = if (closing) exitSnapshot?.first ?: startIndex else startIndex
+
     Box(
         Modifier
             .fillMaxSize()
-            .background(Color.Black.copy(alpha = 1f - dismissProgress * 0.75f)),
+            .onSizeChanged { rootSize = it },
     ) {
+        // ① 背景压暗：进出都走满全程匀速；拖拽退出的渐隐叠乘在这里
+        Box(
+            Modifier
+                .fillMaxSize()
+                .graphicsLayer {
+                    alpha = progress.value * (1f - dismissProgress * 0.75f)
+                }
+                .background(Color.Black),
+        )
+
+        // ② 内容层（分页 + chrome + 详情面板 + 胶片条）：进场先让图飞（前 55% 不显），快到位再淡入；
+        //    没有锚点格（拿不到瓦片 bounds）就退化成整层交叉溶解
+        Box(
+            Modifier
+                .fillMaxSize()
+                .graphicsLayer {
+                    alpha = if (originBounds == null) {
+                        progress.value
+                    } else {
+                        ((progress.value - 0.55f) / 0.45f).coerceIn(0f, 1f)
+                    }
+                },
+        ) {
         HorizontalPager(
             state = pagerState,
             modifier = Modifier.fillMaxSize(),
@@ -185,8 +302,16 @@ fun ImageGalleryDialog(
                 active = page == pagerState.targetPage,
                 onTap = { chromeVisible = !chromeVisible },
                 onZoomChange = { pageZoomed = it },
-                onDismissRequest = onDismiss,
+                onDismissRequest = requestClose,
                 onDismissProgress = { dismissProgress = it },
+                // 飞行期间当前页自己的图要藏起来（与飞行图叠成双影）。
+                // ★ 进场收尾（p≥0.9）就现身：与 hero 的落地淡出**交叠**——两者是同一张位图，
+                //   交叉溶解读不出来；若等到 t=1 才解 dim，hero 已淡到 0.0x 而页面还藏着，
+                //   中间必有一段"hero≈0 且页面≈0"的黑谷（录屏逐帧实测，亮度掉到 4）。
+                //   退场（closing）期间当前页整段保持 dim：图由 hero 扛着飞回去。
+                dimImage = heroActive && page == pagerState.currentPage &&
+                    (closing || progress.value < 0.9f),
+                onImageBounds = { rect -> if (page == pagerState.targetPage) targetRect = rect },
             )
         }
 
@@ -207,7 +332,7 @@ fun ImageGalleryDialog(
                     .padding(horizontal = 4.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                IconButton(onClick = onDismiss) {
+                IconButton(onClick = requestClose) {
                     Box {
                         Icon(
                             Icons.Outlined.Close,
@@ -284,10 +409,72 @@ fun ImageGalleryDialog(
             modifier = Modifier.align(Alignment.BottomCenter),
         ) {
             GalleryStrip(
-                items = items,
+                thumbs = items.map { it.thumbnailUrl },
                 current = pagerState.currentPage,
                 onSelect = { i -> scope.launch { pagerState.scrollToPage(i) } },
+                labelFor = { formatLabel(items[it]) },
             )
+        }
+        }
+
+        // ③ 飞行图：进场 = 起始那格的图，退场 = 关闭时正在看的那张（同一 model 同一显式
+        //    内存键，Coil 内存命中、进页立即可见）。缩略图是原图的方形裁剪，落点却是整张
+        //    原图的 Fit 矩形——内容对不齐的部分交给落地前的短交叉溶解（页面整层此时正
+        //    淡入），读起来是"裁剪展开成整张"，媒体库海报同款观感。
+        if (heroActive) {
+            // 目标落点：页面量了上报；页面还没量到（首帧）就用飞行图自己解码出的宽高比
+            // 对全屏算——同一张图同一个 Fit 容器，算出来是同一个矩形
+            val target = targetRect ?: run {
+                val intrinsic = (heroState as? AsyncImagePainter.State.Success)?.painter?.intrinsicSize
+                intrinsic?.takeIf { it.width > 0f && it.height > 0f }
+                    ?.let { fittedRect(it.width / it.height, rootSize) }
+            }
+            // 飞行起点：进场 = 被点的那格；退场 = 快照的瓦片矩形，**没登记到时活读登记表**
+            // ——远页退场会等列表滚动把瓦片滚进视野，bounds 是滚动中途才出现的（快照定格
+            // 永远是 null，飞行就没了——第一版栽在这）。首次出现的时刻记为到达点，飞行
+            // 压缩进剩余的退场窗口（t/t_arrive），与列表的滚动保持同步；还没登记到就
+            // **按住全屏等**（背景 0.7 下列表正在滚过来找它）。
+            val tile = when {
+                !closing -> originBounds
+                exitSnapshot?.second != null -> exitSnapshot?.second
+                else -> items.getOrNull(exitSnapshot?.first ?: startIndex)?.pickCode
+                    ?.let { GalleryOriginBounds.get(it) }
+            }
+            val arriveT = remember(exitSnapshot?.second != null, tile != null) {
+                if (closing && progress.value < 1f) progress.value else 1f
+            }
+            val rect: ComposeRect? = when {
+                target == null -> null
+                tile != null -> lerpRect(tile, target, (t / arriveT).coerceIn(0f, 1f))
+                closing -> target
+                else -> null
+            }
+            if (rect != null) {
+                AsyncImage(
+                    model = previewRequest(context, items[heroPageIndex]),
+                    contentDescription = null,
+                    contentScale = ContentScale.Crop,
+                    onState = { heroState = it },
+                    modifier = Modifier
+                        .graphicsLayer {
+                            // 淡出相位按方向反装：进场是"落地前 10% 才淡"（与页面交叉溶解），
+                            // 退场必须反过来——起飞时立即可见（页面图已藏、hero 再不显就是
+                            // 闪黑），归位那一刻才淡出到瓦片上。
+                            // 落地后按住（heroActive 的 hold 分支）恒为 1，直到页面图就位。
+                            alpha = if (progress.value < 1f) {
+                                if (closing) (t / 0.1f).coerceIn(0f, 1f)
+                                else ((1f - t) / 0.1f).coerceIn(0f, 1f)
+                            } else 1f
+                        }
+                        .offset {
+                            IntOffset(rect.left.roundToInt(), rect.top.roundToInt())
+                        }
+                        .size(
+                            width = with(LocalDensity.current) { rect.width.toDp() },
+                            height = with(LocalDensity.current) { rect.height.toDp() },
+                        ),
+                )
+            }
         }
     }
 
@@ -370,6 +557,12 @@ private fun previewRequest(context: Context, item: ImageMediaItem): ImageRequest
     val kind = if (!item.thumbnailUrl.isNullOrBlank()) "thumb" else "origin"
     val builder = ImageRequest.Builder(context).data(url)
     diskKeyOf(item, kind)?.let { builder.diskCacheKey(it) }
+    // 显式内存键与列表瓦片共用（Items.kt 的 Thumb 给图片条目挂 "gallery|pick_code"）：
+    // Coil 默认内存键含请求尺寸，瓦片解码过的位图这里复用不了，飞行起飞那几帧 hero
+    // 无图可显 = 闪黑（用户报过）。同键之后瓦片 → 飞行图 → 页面首帧三处同一张位图，
+    // 起飞零等待、落地无缝衔接。代价：页面首帧用的是瓦片尺寸的小图（略糊），
+    // 原图层就位后即被顶掉，与"缩略图打底"的原设计一致。
+    (item.pickCode ?: item.fileId)?.let { builder.memoryCacheKey("gallery|$it") }
     return builder.build()
 }
 
@@ -559,6 +752,10 @@ private fun GalleryPage(
     onZoomChange: (Boolean) -> Unit,
     onDismissRequest: () -> Unit,
     onDismissProgress: (Float) -> Unit,
+    /** 飞行期间藏起本页的图（飞行图与页面图同键同帧，叠一起会成双影）。只有起始张会为 true */
+    dimImage: Boolean,
+    /** 上报本页图片 Fit 后的实际矩形：飞行进出场的目标落点，只在活跃页有效 */
+    onImageBounds: (ComposeRect?) -> Unit,
 ) {
     val context = LocalContext.current
     val zoomState = remember(item) { ZoomState() }
@@ -566,6 +763,9 @@ private fun GalleryPage(
     var originReady by remember(item) { mutableStateOf(false) }
     /** 超大图落盘后的本地文件：鸟瞰图直接复用它，不再走一次网络 */
     var cachedFile by remember(item) { mutableStateOf<File?>(null) }
+    // 飞行落点要用的页面尺寸与本页图的宽高比
+    var pageSize by remember { mutableStateOf(IntSize.Zero) }
+    var imgState by remember(item) { mutableStateOf<AsyncImagePainter.State?>(null) }
 
     // 只有成为当前页才解析，避免 Pager 预组合相邻页时抢跑打满频控
     LaunchedEffect(item, active) {
@@ -587,7 +787,23 @@ private fun GalleryPage(
         originUrl?.takeIf { !item.isHugeBySize }?.let { originRequest(context, item, it) }
     }
 
-    Box(Modifier.fillMaxSize()) {
+    // 飞行落点上报：本页图的 Fit 矩形 = 图的宽高比（解码后取）+ 页面容器尺寸。只在活跃页上报，
+    // 翻走时清掉——退场飞行只在"还在起始那张"时玩得转
+    LaunchedEffect(imgState, pageSize, active) {
+        if (!active) {
+            onImageBounds(null)
+            return@LaunchedEffect
+        }
+        val intrinsic = (imgState as? AsyncImagePainter.State.Success)?.painter?.intrinsicSize
+        val aspect = intrinsic?.takeIf { it.width > 0f && it.height > 0f }?.let { it.width / it.height }
+        onImageBounds(aspect?.let { fittedRect(it, pageSize) })
+    }
+
+    Box(
+        Modifier
+            .fillMaxSize()
+            .onSizeChanged { pageSize = it },
+    ) {
         ZoomableBox(
             state = zoomState,
             modifier = Modifier.fillMaxSize(),
@@ -595,54 +811,69 @@ private fun GalleryPage(
             onDismissRequest = onDismissRequest,
             onDismissProgress = onDismissProgress,
         ) {
-            // 第一层：缩略图。列表页已经加载过它，大图首帧必然有内容
-            AsyncImage(
-                model = previewModel,
-                contentDescription = item.fileName,
-                contentScale = ContentScale.Fit,
-                onSuccess = { s ->
-                    // 巨图路径的真实尺寸由 BitmapRegionDecoder 给出（缩略图是方形裁剪，
-                    // 比例与原图不一致，会污染 fit 计算）；这里只给普通图用
-                    if (!item.isHugeBySize) {
-                        val i = s.painter.intrinsicSize
-                        zoomState.onIntrinsic(i.width.toInt(), i.height.toInt())
-                    }
-                },
-                modifier = Modifier
-                    .matchParentSize()
-                    .graphicsLayer { alpha = if (originReady) 0f else 1f },
-            )
+            // 飞行期间整块藏起（起始张）：飞行图与页面图同键同帧，叠一起会成双影
+            Box(Modifier.matchParentSize().graphicsLayer { alpha = if (dimImage) 0f else 1f }) {
+                // ★ 缩略图 → 原图的交接：**原图从上面淡入盖住缩略图，缩略图永不淡出**。
+                //   早期两版都栽在这：硬切（originReady 一翻 thumb 直接 alpha 0）和互补交叉
+                //   溶解（thumb alpha = 1-originAlpha）都会出现"thumb 没了、origin 还没画出来"
+                //   的黑谷——原图从 onSuccess 到实际首帧绘制有 ~180ms 的滞后（录屏逐帧实测）。
+                //   thumb 恒为 alpha 1 垫底后，无论 origin 何时首绘，画面上永远有图；
+                //   origin 不透明度到 1 时 thumb 被完全盖住，无需移除。
+                val originAlpha by animateFloatAsState(
+                    targetValue = if (originReady) 1f else 0f,
+                    animationSpec = tween(180),
+                    label = "galleryOriginSwap",
+                )
+                // 第一层：缩略图。列表页已经加载过它，大图首帧必然有内容（恒垫底）
+                AsyncImage(
+                    model = previewModel,
+                    contentDescription = item.fileName,
+                    contentScale = ContentScale.Fit,
+                    // onState 与 onSuccess 分属两个重载不能并存：状态整份存给 imgState
+                    // （飞行落点上报用），成功态顺手喂 zoomState 的 fit 计算
+                    onState = { s ->
+                        imgState = s
+                        (s as? AsyncImagePainter.State.Success)?.let {
+                            if (!item.isHugeBySize) {
+                                val i = it.painter.intrinsicSize
+                                zoomState.onIntrinsic(i.width.toInt(), i.height.toInt())
+                            }
+                        }
+                    },
+                    modifier = Modifier.matchParentSize(),
+                )
 
-            val origin = originUrl
-            if (origin != null) {
-                // 超大图（>10MB）→ 分块解码，整张原图不进内存
-                if (item.isHugeBySize) {
-                    HugeImage(
-                        url = origin,
-                        // 落盘用稳定标识命名，避免签名 URL 一变就重下一份
-                        cacheKey = item.pickCode ?: item.fileId ?: origin,
-                        resolver = resolver,
-                        zoomState = zoomState,
-                        onReady = { originReady = true },
-                        onCached = { cachedFile = it },
-                        modifier = Modifier
-                            .matchParentSize()
-                            .graphicsLayer { alpha = if (originReady) 1f else 0f },
-                    )
-                } else {
-                    AsyncImage(
-                        model = originModel,
-                        contentDescription = null,
-                        contentScale = ContentScale.Fit,
-                        onSuccess = { s ->
-                            val i = s.painter.intrinsicSize
-                            zoomState.onIntrinsic(i.width.toInt(), i.height.toInt())
-                            originReady = true
-                        },
-                        modifier = Modifier
-                            .matchParentSize()
-                            .graphicsLayer { alpha = if (originReady) 1f else 0f },
-                    )
+                val origin = originUrl
+                if (origin != null) {
+                    // 超大图（>10MB）→ 分块解码，整张原图不进内存
+                    if (item.isHugeBySize) {
+                        HugeImage(
+                            url = origin,
+                            // 落盘用稳定标识命名，避免签名 URL 一变就重下一份
+                            cacheKey = item.pickCode ?: item.fileId ?: origin,
+                            resolver = resolver,
+                            zoomState = zoomState,
+                            onReady = { originReady = true },
+                            onCached = { cachedFile = it },
+                            modifier = Modifier
+                                .matchParentSize()
+                                .graphicsLayer { alpha = originAlpha },
+                        )
+                    } else {
+                        AsyncImage(
+                            model = originModel,
+                            contentDescription = null,
+                            contentScale = ContentScale.Fit,
+                            onSuccess = { s ->
+                                val i = s.painter.intrinsicSize
+                                zoomState.onIntrinsic(i.width.toInt(), i.height.toInt())
+                                originReady = true
+                            },
+                            modifier = Modifier
+                                .matchParentSize()
+                                .graphicsLayer { alpha = originAlpha },
+                        )
+                    }
                 }
             }
         }
@@ -698,63 +929,96 @@ private val STRIP_ITEM_W = 62.dp
  * 半透明：未选中张 0.6 透明度压在一道自下而上的压暗渐变上，选中张全不透明 + 主色描边。
  */
 @Composable
-private fun GalleryStrip(items: List<ImageMediaItem>, current: Int, onSelect: (Int) -> Unit) {
-    val context = LocalContext.current
+/**
+ * 底部胶片条：横排缩略图速览 + 跳页（与媒体库剧照浏览的 FanartStrip 同款交互）。
+ *
+ * **泛化签名**：缩略图模型由调用方给（Coil 能吃的都行 —— URL / File / 配好键的
+ * [ImageRequest]），画廊喂图片的 thumb、预览条帧放大浮层喂本机帧文件；哪格模型是 null
+ * 就用 [labelFor] 的文字占位。自带的压暗渐变、选中描边、未选中半透明、自动滚到当前
+ * —— 都是画廊原样，不因复用而走样。
+ */
+internal fun GalleryStrip(
+    thumbs: List<Any?>,
+    current: Int,
+    onSelect: (Int) -> Unit,
+    labelFor: (Int) -> String = { "" },
+) {
     val listState = rememberLazyListState()
+    /** 胶片条视口宽度：判断"装得下→居中"用 */
+    var viewportPx by remember { mutableStateOf(-1) }
     LaunchedEffect(current) {
         listState.animateScrollToItem((current - 2).coerceAtLeast(0))
+    }
+    // 单张缩略格：居中分支与滚动分支共用（两个分支渲染同一套内容）
+    val stripItem: @Composable (Int) -> Unit = { i ->
+        val thumb = thumbs.getOrNull(i)
+        val selected = i == current
+        val shape = RoundedCornerShape(8.dp)
+        Box(
+            Modifier
+                .width(STRIP_ITEM_W)
+                .aspectRatio(16f / 9f)
+                .clip(shape)
+                .background(Color.White.copy(alpha = 0.10f))
+                .border(
+                    width = if (selected) 2.dp else 1.dp,
+                    color = if (selected) {
+                        MaterialTheme.colorScheme.primary
+                    } else {
+                        Color.White.copy(alpha = 0.28f)
+                    },
+                    shape = shape,
+                )
+                .graphicsLayer { alpha = if (selected) 1f else 0.6f }
+                .clickable { onSelect(i) },
+        ) {
+            if (thumb != null) {
+                AsyncImage(
+                    model = thumb,
+                    contentDescription = null,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize(),
+                )
+            } else {
+                Text(
+                    labelFor(i),
+                    color = Color.White.copy(alpha = 0.5f),
+                    style = MaterialTheme.typography.labelSmall,
+                    modifier = Modifier.align(Alignment.Center),
+                )
+            }
+        }
     }
     Box(
         Modifier
             .fillMaxWidth()
+            .onSizeChanged { viewportPx = it.width }
             // 很轻的一道自下而上的压暗：未选中张是半透明的，底下画面若很亮，
             // 相邻两张之间的缝会看不清边界
             .background(
                 Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(alpha = 0.6f))),
             ),
     ) {
-        LazyRow(
-            state = listState,
-            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            itemsIndexed(items) { i, item ->
-                val selected = i == current
-                val shape = RoundedCornerShape(6.dp)
-                Box(
-                    Modifier
-                        .width(STRIP_ITEM_W)
-                        .aspectRatio(16f / 9f)
-                        .clip(shape)
-                        .background(Color.White.copy(alpha = 0.10f))
-                        .border(
-                            width = if (selected) 2.dp else 1.dp,
-                            color = if (selected) {
-                                MaterialTheme.colorScheme.primary
-                            } else {
-                                Color.White.copy(alpha = 0.28f)
-                            },
-                            shape = shape,
-                        )
-                        .graphicsLayer { alpha = if (selected) 1f else 0.6f }
-                        .clickable { onSelect(i) },
-                ) {
-                    if (item.thumbnailUrl != null) {
-                        AsyncImage(
-                            model = remember(item) { stripThumbRequest(context, item) },
-                            contentDescription = null,
-                            contentScale = ContentScale.Crop,
-                            modifier = Modifier.fillMaxSize(),
-                        )
-                    } else {
-                        Text(
-                            formatLabel(item),
-                            color = Color.White.copy(alpha = 0.5f),
-                            style = MaterialTheme.typography.labelSmall,
-                            modifier = Modifier.align(Alignment.Center),
-                        )
-                    }
-                }
+        // 数量少装不满时整组**居中**（普通 Row + Center，必然居中）；数量多溢出才用
+        // LazyRow 滚动。★ 不用 LazyRow 的 spacedBy(alignment)：Lazy 布局只取它的间距、
+        // 对齐部分不生效（居中需求实测没效果后才改的双分支）。
+        val contentPx = with(LocalDensity.current) {
+            (STRIP_ITEM_W * thumbs.size + 6.dp * ((thumbs.size - 1).coerceAtLeast(0)) + 24.dp).toPx()
+        }
+        if (contentPx <= viewportPx) {
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
+                horizontalArrangement = Arrangement.Center,
+            ) {
+                repeat(thumbs.size) { i -> stripItem(i) }
+            }
+        } else {
+            LazyRow(
+                state = listState,
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                itemsIndexed(thumbs) { i, _ -> stripItem(i) }
             }
         }
     }
@@ -803,7 +1067,7 @@ private fun MiniMap(zoomState: ZoomState, model: Any?, modifier: Modifier = Modi
     val aspectFit = minOf(maxW / iw, maxH / ih)
     val w = with(density) { (iw * aspectFit).toDp() }
     val h = with(density) { (ih * aspectFit).toDp() }
-    val shape = RoundedCornerShape(6.dp)
+    val shape = RoundedCornerShape(8.dp)
 
     Box(
         modifier

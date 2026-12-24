@@ -17,6 +17,10 @@ import androidx.room.PrimaryKey
         // 索引对 `%kw%` 不生效（子串匹配没法走 B 树），但"哪些行还没回填"的扫描有索引可走。
         Index("titlePinyin"),
         Index("titleInitials"),
+        // 扫描/删除按目录键/路径定位、详情回查按视频 pick_code：没有索引就是整张 movies 全表扫。
+        Index("sourceDirKey"),
+        Index("dirPath"),
+        Index("videoPickCode"),
     ],
 )
 data class MovieEntity(
@@ -115,6 +119,11 @@ data class MovieEntity(
     val fanartFid: String? = null,
     val thumbFid: String? = null,
     val sourceDirKey: String = "",
+    /**
+     * **首次**索引时间（epoch 毫秒）：入库时间没有 `<dateadded>` 时的兜底（与 [dateAdded]
+     * COALESCE 混排），更新重扫（改 nfo/换海报/替换片源）会保留原值 —— 否则每次编辑元数据
+     * 入库排序都会把这条片顶到最前（用户报的"更新 nfo 入库时间也变了"）。
+     */
     val scannedAt: Long = 0,
     /**
      * 片名的拼音串（无声调、小写、去分隔）与首字母。入库时算一次；老库由启动回填补齐。
@@ -220,7 +229,11 @@ data class MovieTagEntity(
 )
 
 /** 每个目录的扫描状态：手动触发、可续跑、upt 增量重扫 */
-@Entity(tableName = "scan_state", primaryKeys = ["dirKey"])
+@Entity(
+    tableName = "scan_state",
+    primaryKeys = ["dirKey"],
+    indices = [Index("dirPath")],
+)
 data class ScanStateEntity(
     val dirKey: String,
     val dirPath: String = "",
@@ -269,6 +282,14 @@ data class ScanStateEntity(
      * 之后再剪。以后加判据（比如哪天验出 `uet` 对改名有反应）就 +1，全库自动重列一轮。
      */
     val logicVersion: Int = 0,
+    /**
+     * 目录**名字集合**的哈希（[namesTreeHashOf]，屏蔽目录除外）——「目录树扫描」专用。
+     *
+     * 目录树（网页 cookie 的 export_dir，只有名字）拿它当"这个目录变没变"的判据：
+     * 树里算出的名字集合哈希与这一列相等 = 结构没变 → 整棵子树连列都不列。
+     * 空串 = 还没按这套存过（v22 之前的老数据 / 没跑过树扫描），下一轮树扫描会列一次补上。
+     */
+    val treeFingerprint: String = "",
 )
 
 /** 用户建的媒体库：一个或多个云盘根路径 = 一个库（如「示例系列」「演员目录」） */
@@ -382,12 +403,16 @@ data class MediaLibraryEntity(
  * 这个库的定时扫描方式。**老库（[MediaLibraryEntity.autoScanMode] 是空串）落到增量** ——
  * 行为与"定时扫描只能选增量"那会儿一模一样，升级不改变任何人的库。
  *
- * 只有 [ScanMode.Fast] 会被认出来，别的值（含未来版本写的全量）一律当增量：
+ * 只有 [ScanMode.Fast] 与 [ScanMode.Tree] 会被认出来，别的值（含未来版本写的全量）一律当增量：
  * 定时扫描**不提供全量** —— 每次启动都重新索引整个库既慢又费频控额度，
  * 真需要全量时用户在库菜单里手动点一次就行。
  */
 val MediaLibraryEntity.autoScanModeOrDefault: ScanMode
-    get() = if (autoScanMode == ScanMode.Fast.name) ScanMode.Fast else ScanMode.Incremental
+    get() = when (autoScanMode) {
+        ScanMode.Fast.name -> ScanMode.Fast
+        ScanMode.Tree.name -> ScanMode.Tree
+        else -> ScanMode.Incremental
+    }
 
 /**
  * 这次启动该不该自动扫这个库。判据纯本地（只比时间戳），零请求。

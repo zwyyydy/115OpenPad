@@ -4,7 +4,7 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 
 /**
- * 与「115 openpad电视端」App（独立工程 `F:\ad\115pad-tv`）之间的局域网协议。
+ * 与「115 openpad电视端」App（同级独立工程 `115pad-tv/`）之间的局域网协议。
  *
  * 端口与 JSON 字段名必须与对方 `receiver/TvProtocol.kt` 保持一致——改这里就要同步改那边。
  *
@@ -93,6 +93,11 @@ internal data class PadTvPlay(
     val mime: String? = null,
     val positionMs: Long = 0,
     val ua: String? = null,
+    /**
+     * 拉流要补的请求头（网页投屏的 Referer/Cookie 等）：电视端把它们设成默认请求头，
+     * HLS 的播放列表与分片都会带上。老版本电视端会忽略（ignoreUnknownKeys）。
+     */
+    val headers: Map<String, String> = emptyMap(),
     /** 这一集的 pick_code：电视存进连播队列，并在 /status 里回传（平板据此判断电视播到哪一集） */
     val pickCode: String? = null,
     /**

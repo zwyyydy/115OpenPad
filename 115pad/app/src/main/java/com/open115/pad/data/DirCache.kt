@@ -74,15 +74,28 @@ class DirCache(
         }
     }
 
-    @Synchronized
+    /**
+     * 冷启动从盘上恢复。
+     *
+     * ★ **读盘与 JSON 解析必须在锁外做完**：`get/put` 都是 `@Synchronized`，早先这个方法
+     * 整段也持同一把锁，于是主线程第一帧调 `get()` 时会被一次 1~2MB 的解析挡住
+     * （24 个目录 × 每目录 200 条，冷 JIT 下 100~300ms）—— 缓存本来是可选项，
+     * 却成了启动路径上的同步阻塞。现在只把"合并进 map"那一小段放锁内。
+     */
     private fun loadFromDisk() {
         val f = store ?: return
         if (!f.isFile) return
-        runCatching {
+        val diskEntries = runCatching {
             val persisted = json.decodeFromString<Persisted>(f.readText())
-            if (persisted.v != PERSIST_VERSION) return
-            var restored = 0
-            for (e in persisted.entries) {
+            if (persisted.v != PERSIST_VERSION) emptyList() else persisted.entries
+        }.onFailure {
+            Log.w(TAG, "目录缓存读取失败（当没有）：${it.message}")
+        }.getOrDefault(emptyList())
+        if (diskEntries.isEmpty()) return
+
+        var restored = 0
+        synchronized(this) {
+            for (e in diskEntries) {
                 // 内存里已有的（本轮进程已经真请求过的）更新，不拿盘上的旧货覆盖
                 if (map.containsKey(e.key)) continue
                 map[e.key] = e.entry
@@ -92,8 +105,8 @@ class DirCache(
             while (map.size > maxEntries) {
                 map.remove(map.keys.first())
             }
-            if (restored > 0) Log.i(TAG, "目录缓存从盘上恢复 $restored 个目录（过期条目进目录时先渲染再刷新）")
-        }.onFailure { Log.w(TAG, "目录缓存读取失败（当没有）：${it.message}") }
+        }
+        if (restored > 0) Log.i(TAG, "目录缓存从盘上恢复 $restored 个目录（过期条目进目录时先渲染再刷新）")
     }
 
     private fun scheduleFlush() {

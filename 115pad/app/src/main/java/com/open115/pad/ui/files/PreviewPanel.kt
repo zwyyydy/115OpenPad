@@ -75,6 +75,13 @@ fun PreviewPanel(
     builder: PreviewBuilder,
     store: VideoPreviewStore,
     onDismiss: () -> Unit,
+    /**
+     * 非空 = 结果卡预览条上的**双击某帧 / 放大浮层「从此处播放」**：从那一帧的进度起播。
+     * 面板本身照旧只读（不改云端），起播只是"借它看片"，与去重面板的试播同一性质。
+     */
+    onPlay: ((item: FileItem, startMs: Long) -> Unit)? = null,
+    /** 单击某帧：放大浮层在根层级渲染（同大图画廊），这里把请求上交 */
+    onStripZoom: (com.open115.pad.ui.components.StripZoomRequest) -> Unit = { _ -> },
 ) {
     val progress by builder.progress.collectAsState()
     val scope = rememberCoroutineScope()
@@ -118,6 +125,8 @@ fun PreviewPanel(
                 progress.summary != null -> ResultBody(
                     progress = progress,
                     store = store,
+                    onPlay = onPlay,
+                    onStripZoom = onStripZoom,
                     cacheBytes = cacheBytes,
                     onClearCache = {
                         scope.launch {
@@ -164,12 +173,13 @@ private fun StartBody(
         )
         Spacer(Modifier.height(10.dp))
         Text(
-            "抓的是 115 最小转码档（HLS）里的关键帧，不下载整片。封面取片长的 30%（避开片头黑场）；" +
-                "预览条按片长均分取样，5 分钟一片、最多 10 张（1 分钟的短片也有 2 张）。" +
-                "两个都用同几条分片的头部，所以条上的帧几乎是白送的。\n" +
-                "代价：每个取样点约 376KB 流量 + 1~2 秒，同一分片上的取样点只拉一次。图存在本机，" +
+            "抓的是 115 最小转码档（HLS）里的关键帧，不下载整片。每部片避开片头片尾，先探约两倍候选" +
+                "（最多 20 个分片头），去掉黑场/纯色/低对比的帧，再按感知哈希挑出彼此不同的 2~10 帧" +
+                "（按片长定，可左右滑动）；封面也从候选里选质量最好的一帧。\n" +
+                "代价：每个候选分片头约 376KB 流量 + 1~2 秒，同一分片上的候选只拉一次；候选多探一倍，" +
+                "单部流量约为旧版选帧的 1.5~2 倍（原画兜底档会自动少探几个）。图存在本机，" +
                 "文件列表的视频行下面就显示这条预览条，以后翻列表零请求。\n\n" +
-                "已经生成过、帧数也对得上的会跳过，所以重复跑只补缺的。云端还没转码的片子抓不到" +
+                "已经生成过选帧 v2 的会跳过（旧版缓存会重抓一次），所以重复跑只补缺的。云端还没转码的片子抓不到" +
                 "（只计入失败），在播放器里长按截图键可以手工给某一条设封面。",
             style = MaterialTheme.typography.bodySmall,
             color = AppColors.TextTertiary,
@@ -240,6 +250,8 @@ private fun RunningBody(progress: PreviewBuilder.Progress, onStop: () -> Unit) {
 private fun ResultBody(
     progress: PreviewBuilder.Progress,
     store: VideoPreviewStore,
+    onPlay: ((item: FileItem, startMs: Long) -> Unit)?,
+    onStripZoom: (com.open115.pad.ui.components.StripZoomRequest) -> Unit,
     cacheBytes: Long,
     onClearCache: () -> Unit,
 ) {
@@ -285,7 +297,7 @@ private fun ResultBody(
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                items(withPreview, key = { it.fid ?: it.fn }) { item -> PreviewCard(item, store) }
+                items(withPreview, key = { it.fid ?: it.fn }) { item -> PreviewCard(item, store, onPlay, onStripZoom) }
             }
         }
     }
@@ -293,7 +305,12 @@ private fun ResultBody(
 
 /** 结果卡片：直接把缓存文件喂给 Coil（零请求），下边压一行文件名 */
 @Composable
-private fun PreviewCard(item: FileItem, store: VideoPreviewStore) {
+private fun PreviewCard(
+    item: FileItem,
+    store: VideoPreviewStore,
+    onPlay: ((item: FileItem, startMs: Long) -> Unit)?,
+    onStripZoom: (com.open115.pad.ui.components.StripZoomRequest) -> Unit,
+) {
     val pc = item.pc ?: return
     val file = remember(pc) { store.fileFor(pc) }
     val context = androidx.compose.ui.platform.LocalContext.current
@@ -305,7 +322,7 @@ private fun PreviewCard(item: FileItem, store: VideoPreviewStore) {
                 .build(),
             contentDescription = null,
             contentScale = ContentScale.Crop,
-            modifier = Modifier.fillMaxWidth().height(110.dp).clip(RoundedCornerShape(10.dp)),
+            modifier = Modifier.fillMaxWidth().height(110.dp).clip(RoundedCornerShape(12.dp)),
         )
         Spacer(Modifier.height(4.dp))
         Text(
@@ -315,7 +332,31 @@ private fun PreviewCard(item: FileItem, store: VideoPreviewStore) {
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
-        // 底下把预览条也铺出来：结果页一眼能看出"帧数对不对"（没有就是这条只有封面）
-        VideoStrip(pc, tileWidth = 96.dp, tileHeight = 54.dp, topPadding = 4.dp)
+        // 底下把预览条也铺出来：结果页一眼能看出"帧数对不对"（没有就是这条只有封面）。
+        // 单击放大/双击试播与文件页列表同款（onPlay 非空才有跳转）
+        VideoStrip(
+            item,
+            tileWidth = 96.dp,
+            tileHeight = 54.dp,
+            topPadding = 4.dp,
+            onPlayAt = onPlay?.let { cb -> ({ startMs -> cb(item, startMs) }) },
+            onZoomOpen = { bounds, index, count, durationSec ->
+                item.pc?.let { pc ->
+                    onStripZoom(
+                        com.open115.pad.ui.components.StripZoomRequest(
+                            pc = pc,
+                            count = count,
+                            index = index,
+                            durationSec = durationSec,
+                            // 「从此处播放」还是这条试播链
+                            onPlay = { startMs -> onPlay?.invoke(item, startMs) },
+                            label = item.fn,
+                            // 浮层"从这一格长出来"的进出场锚点
+                            originBounds = bounds,
+                        )
+                    )
+                }
+            },
+        )
     }
 }

@@ -5,6 +5,7 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.open115.pad.util.AppLog as Log
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
@@ -13,6 +14,34 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
 private val Context.sessionDataStore by preferencesDataStore(name = "session")
+
+/**
+ * 网页（cookie）会话：`webapi.115.com` 只认浏览器那套 cookie，Bearer 会被拒（990001）。
+ *
+ * 与开放平台令牌**相互独立**：开放平台令牌管列表/上传/直链等 `proapi` 接口，
+ * 这四个 cookie 只管云解压、导出目录树这类网页接口。没有它时 App 照常可用，
+ * 只是这两项功能不出现。
+ */
+data class WebCookies(
+    val uid: String,
+    val cid: String,
+    val seid: String,
+    val kid: String,
+    /** 绑定的客户端类型（[WebLoginApp.id]）：网页端 / 安卓端 / 苹果端… */
+    val app: String = WebLoginApp.WEB.id,
+) {
+    /** 请求头里用的 Cookie 串（KID 有时网页登录不会下发，空值不发） */
+    fun header(): String = buildList {
+        if (uid.isNotBlank()) add("UID=$uid")
+        if (cid.isNotBlank()) add("CID=$cid")
+        if (seid.isNotBlank()) add("SEID=$seid")
+        if (kid.isNotBlank()) add("KID=$kid")
+    }.joinToString("; ")
+
+    /** 界面上只露头尾：完整 cookie 等于整个网页会话，别让它出现在截图/日志里 */
+    val masked: String
+        get() = if (uid.length <= 6) "UID ****" else "UID ${uid.take(3)}****${uid.takeLast(2)}"
+}
 
 /** 登录会话：token 的存取、内存缓存与自动刷新。 */
 class Session(private val context: Context) {
@@ -35,6 +64,13 @@ class Session(private val context: Context) {
     private var cachedRefreshToken: String? = null
 
     /**
+     * 网页会话的内存缓存。读它的是 OkHttp 的 cookie 拦截器（工作线程），
+     * 所以用 @Volatile；写只有 saveWebSession / clearWebSession / logout 三处。
+     */
+    @Volatile
+    private var cachedWebCookies: WebCookies? = null
+
+    /**
      * 被强制登出的原因（终态授权码触发时设置），登录页据此展示提示。
      * 重新登录成功（saveTokens）后清空。
      */
@@ -53,6 +89,65 @@ class Session(private val context: Context) {
      */
     val loggedInFlow: Flow<Boolean> =
         store.data.map { !it[KEY_ACCESS_TOKEN].isNullOrBlank() }.distinctUntilChanged()
+
+    /**
+     * 网页会话（cookie）状态。null = 没连。
+     *
+     * **独立于 [loggedInFlow]**：网页会话掉了不该把主登录也判死（主功能全都还能用），
+     * 反之主令牌刷新也不该触发这里重新发一次（下游只拿它决定"增强功能入口显不显示"）。
+     */
+    val webSessionFlow: Flow<WebCookies?> =
+        store.data.map { it.toWebCookies() }.distinctUntilChanged()
+
+    /** 当前网页会话；没有返回 null。 */
+    suspend fun currentWebCookies(): WebCookies? {
+        cachedWebCookies?.let { return it }
+        val cookies = store.data.first().toWebCookies() ?: return null
+        cachedWebCookies = cookies
+        return cookies
+    }
+
+    /** 覆盖式保存网页会话（重新扫码会换一套 CID/SEID，也可能换成另一个客户端类型）。 */
+    suspend fun saveWebSession(
+        uid: String,
+        cid: String,
+        seid: String,
+        kid: String,
+        app: String = WebLoginApp.WEB.id,
+    ) {
+        val cookies = WebCookies(uid.trim(), cid.trim(), seid.trim(), kid.trim(), app.trim())
+        cachedWebCookies = cookies
+        store.edit {
+            it[KEY_WEB_UID] = cookies.uid
+            it[KEY_WEB_CID] = cookies.cid
+            it[KEY_WEB_SEID] = cookies.seid
+            it[KEY_WEB_KID] = cookies.kid
+            it[KEY_WEB_APP] = cookies.app
+            it[KEY_WEB_SAVED_AT] = System.currentTimeMillis()
+        }
+    }
+
+    /** 记住用户选的客户端类型：下次打开扫码框还停在这个选项上（即使这次没扫成功）。 */
+    suspend fun saveWebApp(app: String) {
+        store.edit { it[KEY_WEB_APP] = app.trim() }
+    }
+
+    /** 上次选的客户端类型；没存过就是网页端。 */
+    suspend fun currentWebApp(): String =
+        store.data.first()[KEY_WEB_APP]?.takeIf { it.isNotBlank() } ?: WebLoginApp.WEB.id
+
+    /** 断开网页会话（只清 cookie，不影响开放平台令牌）。 */
+    suspend fun clearWebSession() {
+        cachedWebCookies = null
+        store.edit {
+            it.remove(KEY_WEB_UID)
+            it.remove(KEY_WEB_CID)
+            it.remove(KEY_WEB_SEID)
+            it.remove(KEY_WEB_KID)
+            it.remove(KEY_WEB_SAVED_AT)
+            // 保留 KEY_WEB_APP：断开后再次扫码，用户上次选的平台还在
+        }
+    }
 
     suspend fun currentClientId(): String = clientIdFlow.first()
 
@@ -80,6 +175,8 @@ class Session(private val context: Context) {
         val resp = try {
             refresher?.invoke(refreshToken)
         } catch (e: Exception) {
+            // App115 的 refresher 内部自吞异常，这里几乎不会走到；兜住未来实现抛出的情况
+            Log.w("Session", "token 刷新调用异常", e)
             null
         } ?: return null
         val token = resp.data
@@ -130,11 +227,34 @@ class Session(private val context: Context) {
         cachedAccessToken = null
         cachedExpiresAt = 0L
         cachedRefreshToken = null
+        // 网页会话也一起清：它比 OAuth 令牌权限大得多（等于整个网页登录态），
+        // 用户点了"退出登录"就不该还留着一份能直接操作网盘的 cookie
+        cachedWebCookies = null
         store.edit {
             it.remove(KEY_ACCESS_TOKEN)
             it.remove(KEY_REFRESH_TOKEN)
             it.remove(KEY_EXPIRES_AT)
+            it.remove(KEY_WEB_UID)
+            it.remove(KEY_WEB_CID)
+            it.remove(KEY_WEB_SEID)
+            it.remove(KEY_WEB_KID)
+            it.remove(KEY_WEB_SAVED_AT)
         }
+    }
+
+    private fun androidx.datastore.preferences.core.Preferences.toWebCookies(): WebCookies? {
+        val uid = this[KEY_WEB_UID]
+        val cid = this[KEY_WEB_CID]
+        val seid = this[KEY_WEB_SEID]
+        // KID 不是所有网页登录都会下发；三个必需的齐了就算连着，KID 有就带上
+        if (uid.isNullOrBlank() || cid.isNullOrBlank() || seid.isNullOrBlank()) return null
+        return WebCookies(
+            uid = uid,
+            cid = cid,
+            seid = seid,
+            kid = this[KEY_WEB_KID].orEmpty(),
+            app = this[KEY_WEB_APP]?.takeIf { it.isNotBlank() } ?: WebLoginApp.WEB.id,
+        )
     }
 
     private companion object {
@@ -142,6 +262,14 @@ class Session(private val context: Context) {
         val KEY_ACCESS_TOKEN = stringPreferencesKey("access_token")
         val KEY_REFRESH_TOKEN = stringPreferencesKey("refresh_token")
         val KEY_EXPIRES_AT = longPreferencesKey("expires_at")
+
+        // 网页会话（webapi.115.com）。保存时间只用于界面显示"连接于…"
+        val KEY_WEB_UID = stringPreferencesKey("web_uid")
+        val KEY_WEB_CID = stringPreferencesKey("web_cid")
+        val KEY_WEB_SEID = stringPreferencesKey("web_seid")
+        val KEY_WEB_KID = stringPreferencesKey("web_kid")
+        val KEY_WEB_APP = stringPreferencesKey("web_app")
+        val KEY_WEB_SAVED_AT = longPreferencesKey("web_saved_at")
         const val EXPIRE_MARGIN_MS = 5 * 60 * 1000L
 
         /**
@@ -177,6 +305,27 @@ class AuthInterceptor(private val session: Session) : okhttp3.Interceptor {
         val newReq = if (token.isNullOrBlank()) req
         else req.newBuilder().header("Authorization", "Bearer $token").build()
         return chain.proceed(newReq)
+    }
+}
+
+class WebCookieInterceptor(private val session: Session) : okhttp3.Interceptor {
+    /**
+     * 只给网页接口那个专用 client 挂（见 App115.webApiClient）——
+     * 这里不做 host 判断，但**绝不能**把它加到全局 [AuthInterceptor] 那条链上：
+     * 那会把整个网页会话发给 Coil 加载的第三方头像站。
+     */
+    override fun intercept(chain: okhttp3.Interceptor.Chain): okhttp3.Response {
+        val req = chain.request()
+        // 调用方显式给的 Cookie 优先（手动填写时先拿一段临时 cookie 探活）
+        if (!req.header("Cookie").isNullOrBlank()) return chain.proceed(req)
+        val cookies = kotlinx.coroutines.runBlocking { session.currentWebCookies() }
+            ?: return chain.proceed(req)
+        return chain.proceed(
+            req.newBuilder()
+                .header("Cookie", cookies.header())
+                .header("Referer", "https://115.com/")
+                .build(),
+        )
     }
 }
 

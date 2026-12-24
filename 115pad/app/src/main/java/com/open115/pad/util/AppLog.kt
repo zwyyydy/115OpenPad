@@ -286,7 +286,20 @@ object AppLog {
                     " (SDK ${Build.VERSION.SDK_INT}) · ${Build.MANUFACTURER} ${Build.MODEL}\n",
             )
             w.write("thread: ${thread.name}\n")
-            w.write(android.util.Log.getStackTraceString(tr))
+            // 内存快照放在堆栈**前面**：OOM 崩溃时 ART 抛的是预分配异常（没有堆栈、没有
+            // message），连 getStackTraceString 都可能再抛一次 OOM —— 旧日志因此只剩一行
+            // thread。先落这两个数字，至少还能区分"Java 堆满了"和"native/图形内存炸了"。
+            runCatching {
+                val rt = Runtime.getRuntime()
+                val usedMb = (rt.totalMemory() - rt.freeMemory()) / (1024 * 1024)
+                val maxMb = rt.maxMemory() / (1024 * 1024)
+                val nativeMb = android.os.Debug.getNativeHeapAllocatedSize() / (1024 * 1024)
+                w.write("heap: ${usedMb}/${maxMb}MB native: ${nativeMb}MB\n")
+            }
+            // 异常类名单独写一行：toString() 只拼类名与 message，不遍历栈帧，几乎不会再失败
+            runCatching { w.write("error: ${tr.javaClass.name}: ${tr.message}\n") }
+            val stack = runCatching { android.util.Log.getStackTraceString(tr) }.getOrNull()
+            w.write(stack ?: "(无法读取异常堆栈)\n")
             w.write("\n---- 最近日志 ----\n")
             synchronized(ring) {
                 for (line in ring) {

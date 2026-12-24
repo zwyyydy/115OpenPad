@@ -10,6 +10,7 @@ import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
 import android.view.View
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -31,6 +32,7 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -103,6 +105,7 @@ import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -112,10 +115,13 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
@@ -123,6 +129,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -136,11 +143,13 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.common.Timeline
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.datasource.cache.CacheDataSource
-import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
+import androidx.media3.extractor.DefaultExtractorsFactory
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.upstream.DefaultBandwidthMeter
 import androidx.media3.exoplayer.ExoPlayer
@@ -151,6 +160,7 @@ import androidx.media3.ui.PlayerView
 import com.open115.pad.R
 import com.open115.pad.AppContainer
 import com.open115.pad.appContainer
+import com.open115.pad.data.DoubleTapAction
 import com.open115.pad.data.JsonArray
 import com.open115.pad.data.JsonNull
 import com.open115.pad.data.JsonObject
@@ -165,10 +175,15 @@ import com.open115.pad.data.envMsg
 import com.open115.pad.data.parseFilesResponse
 import com.open115.pad.ui.files.videoPreviewFileName
 import com.open115.pad.ui.components.FadePresence
+import com.open115.pad.ui.components.VideoHeroHandoff
+import com.open115.pad.ui.components.fittedRect
+import com.open115.pad.ui.components.heroImageModel
+import coil.compose.AsyncImage
 import com.open115.pad.data.envOk
 import com.open115.pad.data.parseVideoPlayResponse
 import com.open115.pad.data.parseFileDownloadUrl
 import com.open115.pad.cast.CastDevice
+import com.open115.pad.cast.CastHistory
 import com.open115.pad.cast.CastSubtitle
 import com.open115.pad.cast.CastSession
 import com.open115.pad.cast.CastTarget
@@ -176,6 +191,7 @@ import com.open115.pad.cast.CastUiState
 import com.open115.pad.cast.discoverCastDevices
 import com.open115.pad.cast.discoverPadTvHosts
 import com.open115.pad.ui.theme.Open115Theme
+import com.open115.pad.ui.theme.kindVisualOf
 import com.open115.pad.util.APP_USER_AGENT
 import com.open115.pad.util.Format
 import kotlinx.serialization.builtins.ListSerializer
@@ -210,6 +226,9 @@ internal enum class SubOrigin(val label: String) {
     ONLINE("在线搜索字幕"),
     LOCAL("本地字幕"),
 }
+
+/** 控制栏字幕图标的四态：关闭用斜线；开了再用角标/颜色区分来源 */
+internal enum class SubtitleIconState { OFF, OFFICIAL, EXTERNAL, NONE }
 
 /** 播放模式：顺序（播完下一集，末集停止）/ 单片循环 / 随机（剩余未播条目随机） */
 enum class PlayMode(val label: String) {
@@ -291,6 +310,20 @@ private const val BUFFER_FOR_PLAYBACK_MS = 1_200
 /** 播放中断流后再恢复的门槛（默认 5000）。3 秒：比默认快，又不至于在慢链路上来回抖 */
 private const val BUFFER_FOR_REBUFFER_MS = 3_000
 
+/** 播放中缓冲多久仍没恢复才显示缓冲圈（短抖动不闪） */
+private const val REBUFFER_SHOW_DELAY_MS = 400L
+
+/**
+ * seek 目标已在本机（内存缓冲或进度条淡蓝的磁盘缓存）时，缓冲圈的显示延迟放宽到 1.5 秒：
+ * ExoPlayer 在本地 seek 时也会短暂进 BUFFERING 重新装填/寻关键帧，但不需要等网络，
+ * 这种瞬态不该闪圈（否则看起来就是「进度条明明缓存了还转圈」）。
+ * 真等超过 1.5 秒仍会照常显示，不会把异常卡顿藏起来。
+ */
+private const val CACHED_SEEK_REBUFFER_SHOW_DELAY_MS = 1_500L
+
+/** 缓存 seek 提示的有效期上限：正常恢复播放会清零，这里只是防状态残留 */
+private const val CACHED_SEEK_HINT_TTL_MS = 2_500L
+
 /**
  * 前向缓冲的**时间上限**（media3 默认 50 秒 → 90 秒）。
  *
@@ -300,12 +333,11 @@ private const val BUFFER_FOR_REBUFFER_MS = 3_000
  */
 private const val BUFFER_MAX_MS = 90_000
 
-/**
- * 前向缓冲的**字节上限**（与 [BUFFER_MAX_MS] 取先到者）。
- * 90 秒 × 原盘 100 Mbps ≈ 1.1GB，必须封顶：1080p 转码流（几 Mbps）能吃满 90 秒，
- * 原盘自动收缩到 ~15 秒，内存不会失控。
+/*
+ * 注意：这里**没有**字节上限常量了。原来写死的 192MB 正是 4K 高码率闪退的元凶 ——
+ * 它是实打实的 Java 堆字节数组，4K 原盘十几秒就能吃满，详见 [PlayerMemory]
+ * 与 [AdaptiveLoadControl]（按堆大小与码率算预算，高码率自动少备几秒）。
  */
-private const val BUFFER_BYTES_CAP = 192 * 1024 * 1024
 
 /** 预载等待的轮询间隔（同时是进度提示的刷新间隔） */
 private const val PRELOAD_POLL_MS = 500L
@@ -346,6 +378,17 @@ private fun upstreamDataSourceFactory(context: Context, prefetch: Boolean = fals
             .setConnectTimeoutMs(if (prefetch) 10_000 else 15_000)
             .setReadTimeoutMs(if (prefetch) 15_000 else 30_000),
     )
+
+/**
+ * 进度条可拖的 progressive extractor 集：**原盘档的 TS/M2TS 没有索引，默认 extractor 的
+ * seek map 只认"从 0 开始"** —— 拖进度条会被弹回去，表现就是"原盘拖不动进度"。
+ * 无 cues 的 MKV 同样只认 0。开恒定码率 seek 后媒体3按头尾时间戳估平均码率、按字节偏移
+ * 估算位置，任意位置都能拖（估算落位到附近关键帧，高码率原盘误差一般几秒内）。
+ * 主播放器/切档预载/本机文件三处工厂共用同一份配置。
+ */
+private fun seekableExtractors(): DefaultExtractorsFactory =
+    DefaultExtractorsFactory()
+        .setConstantBitrateSeekingEnabled(true)
 
 /**
  * 预下载只在"不是蜂窝"的网络上跑：一开就是几个 GB 的自动下载，走流量会出人命。
@@ -472,6 +515,21 @@ private fun isDeadOriginalLink(err: PlaybackException): Boolean = when (err.erro
     else -> false
 }
 
+/**
+ * videoPlay 失败是不是"云端转码未就绪"。
+ *
+ * 115 对**还没生成转码档**的视频会让 `open/video/play` 直接失败（`state=false`），
+ * message 形如「本视频正在云端转码中，请耐心等待」。这类片拿不到任何转码档，
+ * 但原始文件的下载直链照样能播（投屏链路只调 ufile/downurl），所以调用方按
+ * "转码档不可用"退到原盘，而不是整页报错。
+ *
+ * 判据用宽松匹配：115 的文案换过几次说法，但"转码"这个词一直在。
+ */
+internal fun isTranscodePendingMessage(msg: String?): Boolean {
+    val m = msg?.lowercase() ?: return false
+    return m.contains("转码") || m.contains("transcod")
+}
+
 /** 失败的那个请求地址（只有 HTTP 类错误带得出 URL），判"是谁挂了"用 */
 internal fun failingUrlOf(err: PlaybackException): String? =
     (err.cause as? androidx.media3.datasource.HttpDataSource.InvalidResponseCodeException)
@@ -530,11 +588,11 @@ private fun nextTierBelow(current: Int, available: List<Int>, deviceSafe: Boolea
 private data class ScreenHint(val text: String, val compact: Boolean)
 
 /**
- * 开播时顺手生成一张本机预览图（文件页视频缩略图用），已经有了就不重复生成。
+ * 开播时顺手生成本机预览图（封面 + 预览条），已经有了就不重复生成。
  *
- * 为什么不"播放中抓当前帧"：那样只能拿到随机位置的画面，预览图要的是**按时长取样**的
- * 稳定一帧（见 data/VideoFrameGrab.kt）；从最小转码档只拉 376KB 分片头就解出来了，
- * 不用把片子播到那个位置。挂在 transferScope 上：退出播放器也让它跑完。
+ * 为什么不"播放中抓当前帧"：那样只能拿到随机位置的画面，预览条要的是按时间槽覆盖、
+ * 又剔除黑场与近似重复的稳定选帧（选帧 v2，见 data/PreviewSelection.kt）；从最小转码档
+ * 只拉候选分片头就解出来了，不用把片子播到那个位置。挂在 transferScope 上：退出播放器也让它跑完。
  *
  * [fromFilePage] = 这次播放是不是**文件页**那条链路（见 PlayerScreen 的 recordHistory）。
  * 宽幅预览条按它 + 库里有没有**剧照**两件事决定：
@@ -561,23 +619,27 @@ private fun ensurePreviewThumb(
         }
         val withStrip = fromFilePage || !libraryHasFanart
         val count = if (withStrip) com.open115.pad.data.stripFrameCount(durationSec) else 0
-        // 封面和预览条**各查各的**：老数据只有封面、或上次预览条没抓全（张数对不上）都要补。
-        // 不要预览条的那条链路里，判定只剩封面（否则"有预览条的老数据"会每播一次都重抓一遍封面）
+        // 封面和预览条**各查各的**：老数据只有封面、或还是 v1 选帧（没有起始毫秒）都要补。
+        // 不要预览条的那条链路里，判定只剩封面（否则"有 v2 预览条的老数据"会每播一次都重抓封面）
         val coverOk = container.videoPreviews.has(pickCode)
-        val stripOk = !withStrip || container.videoPreviews.stripCount(pickCode) == count
+        val stripOk = !withStrip || container.videoPreviews.isStripV2(pickCode)
         if (coverOk && stripOk) return@launch
-        val set = runCatching { container.videoFrames.grabPreviewSet(pickCode, count) }.getOrNull().orEmpty()
-        if (set.isEmpty()) {
+        val set = runCatching { container.videoFrames.grabPreviewSet(pickCode, count) }.getOrNull()
+        if (set == null || set.isEmpty) {
             com.open115.pad.util.AppLog.i("VPreview", "自动生成预览失败（多半是没转码档）pc=$pickCode")
             return@launch
         }
-        set.firstOrNull()?.let { container.videoPreviews.put(pickCode, it) }
-        // 空列表千万别喂给 putStrip：它会把这组之外的尾巴全删掉，等于把别处抓好的预览条清空
-        val written = if (withStrip) container.videoPreviews.putStrip(pickCode, set.drop(1)) else 0
+        set.cover?.let { container.videoPreviews.put(pickCode, it) }
+        // 空列表千万别喂给 putStrip：它会把这一组之外的文件全删掉，等于把别处抓好的预览条清空
+        val written = if (withStrip) {
+            container.videoPreviews.putStrip(pickCode, set.strip, set.stripStartsMs)
+        } else {
+            0
+        }
         // 上限的淘汰由 store 自己管（写在 put/putStrip 里），这里不再显式 prune
         com.open115.pad.util.AppLog.i(
             "VPreview",
-            "自动生成预览 pc=$pickCode 封面=${set.firstOrNull()?.size ?: 0}B" +
+            "自动生成预览 pc=$pickCode 封面=${set.cover?.size ?: 0}B" +
                 if (withStrip) {
                     " 预览条=$written/$count 张（" +
                         (if (fromFilePage) "文件页播放" else "库里没有画面素材") + "）"
@@ -589,6 +651,46 @@ private fun ensurePreviewThumb(
 }
 
 class PlayerActivity : ComponentActivity() {
+
+    /**
+     * 本次播放的进出场由主界面根层级的瓦片飞行幕接管（见 [EXTRA_TILE_TRANSITION]）：
+     * 窗口本身不配进场/退场动画，否则两套缩放动画会叠在一起。
+     */
+    private var tileTransition = false
+
+    /**
+     * API 34+ 用 overrideActivityTransition（overridePendingTransition 已废弃，部分机型上失效）；
+     * 更老的版本继续走 overridePendingTransition。语义一致：enterAnim 给进入的 Activity，
+     * exitAnim 给退出的 Activity；传 0 = 不配动画。
+     */
+    private fun applyTransition(open: Boolean, enterAnim: Int, exitAnim: Int) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            overrideActivityTransition(
+                if (open) OVERRIDE_TRANSITION_OPEN else OVERRIDE_TRANSITION_CLOSE,
+                enterAnim,
+                exitAnim,
+            )
+        } else {
+            @Suppress("DEPRECATION")
+            overridePendingTransition(enterAnim, exitAnim)
+        }
+    }
+
+    /**
+     * 所有退出路径（返回键 / 顶栏返回 / 播完自动退出等）都会落到这里。瓦片飞行这一路
+     * 由主界面飞行幕反向播放退场，播放器窗口直接撤掉：API 34+ 必须在 finish 之前声明，
+     * 老版本在 finish 之后 overridePendingTransition 才生效。
+     */
+    override fun finish() {
+        if (tileTransition && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            applyTransition(open = false, enterAnim = 0, exitAnim = 0)
+        }
+        super.finish()
+        if (tileTransition && Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            applyTransition(open = false, enterAnim = 0, exitAnim = 0)
+        }
+    }
+
     companion object {
         private const val EXTRA_PICK_CODE = "pick_code"
         private const val EXTRA_NAME = "name"
@@ -599,6 +701,21 @@ class PlayerActivity : ComponentActivity() {
         private const val EXTRA_RECORD_HISTORY = "record_history"
         private const val EXTRA_OP_LOG_CID = "op_log_cid"
         private const val EXTRA_OP_LOG_PATH = "op_log_path"
+
+        /**
+         * true = 进出场过渡由启动方（文件页主界面根层级的飞行幕）接管，本窗口不配动画。
+         * 见 [com.open115.pad.ui.components.VideoPlayFlightOverlay]。
+         */
+        private const val EXTRA_TILE_TRANSITION = "tile_transition"
+
+        /**
+         * 起飞瓦片的图源（[com.open115.pad.ui.components.VideoHeroSource]）：
+         * 飞行幕与播放页加载海报共用，播放器窗口的第一帧按它画在同一个 16:9 落点上，
+         * 接住飞行幕的最后一帧。仅 [EXTRA_TILE_TRANSITION] 那条路会带。
+         */
+        private const val EXTRA_HERO_PREVIEW = "hero_preview"
+        private const val EXTRA_HERO_PREVIEW_MTIME = "hero_preview_mtime"
+        private const val EXTRA_HERO_THUMB = "hero_thumb"
 
         /**
          * 视频所在的云端目录 cid —— 长按「截图」设为预览图时，图上传到这里。
@@ -635,6 +752,12 @@ class PlayerActivity : ComponentActivity() {
             opLogPath: String? = null,
             /** 视频所在目录 cid（见 [EXTRA_SOURCE_CID]）——「截图设为预览图」上传到这里 */
             sourceCid: String? = null,
+            /** 进出场过渡交给主界面根层级的瓦片飞行幕（见 [EXTRA_TILE_TRANSITION]） */
+            tileTransition: Boolean = false,
+            /** 起飞瓦片的图源（见 [EXTRA_HERO_PREVIEW]）：仅 tileTransition 那条路带 */
+            heroPreviewPath: String? = null,
+            heroPreviewMtime: Long = 0L,
+            heroThumbUrl: String? = null,
         ): Intent {
             val json = runCatching {
                 Json.encodeToString(ListSerializer(PlaylistEntry.serializer()), playlist)
@@ -649,6 +772,10 @@ class PlayerActivity : ComponentActivity() {
                 .putExtra(EXTRA_OP_LOG_CID, opLogCid)
                 .putExtra(EXTRA_OP_LOG_PATH, opLogPath)
                 .putExtra(EXTRA_SOURCE_CID, sourceCid)
+                .putExtra(EXTRA_TILE_TRANSITION, tileTransition)
+                .putExtra(EXTRA_HERO_PREVIEW, heroPreviewPath)
+                .putExtra(EXTRA_HERO_PREVIEW_MTIME, heroPreviewMtime)
+                .putExtra(EXTRA_HERO_THUMB, heroThumbUrl)
         }
 
         /**
@@ -701,10 +828,15 @@ class PlayerActivity : ComponentActivity() {
             hide(WindowInsetsCompat.Type.statusBars())
         }
         // ⚠️ 见上：MIUI 在 attach 期藏栏会丢主题进场动画，显式 override 才稳（全版本可用，
-        // API 34+ 标记 deprecated 但仍生效；它只管"打开"这一次过渡，返回方向由主题的
-        // activityCloseExitAnimation 兜底 —— 退场没有系统栏变化，不会被丢）。
-        @Suppress("DEPRECATION")
-        overridePendingTransition(R.anim.player_enter, R.anim.player_exit)
+        // API 34+ 走 overrideActivityTransition，见 applyTransition；它只管"打开"这一次过渡，
+        // 返回方向由主题的 activityCloseExitAnimation 兜底 —— 退场没有系统栏变化，不会被丢）。
+        tileTransition = intent.getBooleanExtra(EXTRA_TILE_TRANSITION, false)
+        if (tileTransition) {
+            // 文件页的「瓦片飞行」由主界面根层级接管（VideoPlayFlightOverlay），播放器窗口静默进场
+            applyTransition(open = true, enterAnim = 0, exitAnim = 0)
+        } else {
+            applyTransition(open = true, enterAnim = R.anim.player_enter, exitAnim = R.anim.player_exit)
+        }
         // 两种来源二选一：云盘（pick_code）或本地/外部（Uri）。都没有才退出 ——
         // 以前只看 pick_code，外部应用传 Uri 进来会被直接 finish 掉。
         val sourceUri = intent.sourceUriOrNull()
@@ -714,6 +846,8 @@ class PlayerActivity : ComponentActivity() {
             finish()
             return
         }
+        // 排障线索：外部 Uri 唤起时打一行（哪个 app 分享进来的、要打开什么）
+        com.open115.pad.util.AppLog.i("PlayerLoad", "打开 uri=${sourceUri?.take(120)}")
         val playlist = intent.getStringExtra(EXTRA_PLAYLIST)?.let { raw ->
             runCatching {
                 Json.decodeFromString(ListSerializer(PlaylistEntry.serializer()), raw)
@@ -726,6 +860,9 @@ class PlayerActivity : ComponentActivity() {
         val opLogCid = intent.getStringExtra(EXTRA_OP_LOG_CID)
         val opLogPath = intent.getStringExtra(EXTRA_OP_LOG_PATH)
         val sourceCid = intent.getStringExtra(EXTRA_SOURCE_CID)
+        val heroPreviewPath = intent.getStringExtra(EXTRA_HERO_PREVIEW)
+        val heroPreviewMtime = intent.getLongExtra(EXTRA_HERO_PREVIEW_MTIME, 0L)
+        val heroThumbUrl = intent.getStringExtra(EXTRA_HERO_THUMB)
         setContent {
             Open115Theme {
                 PlayerScreen(
@@ -740,6 +877,11 @@ class PlayerActivity : ComponentActivity() {
                     opLogCid = opLogCid,
                     opLogPath = opLogPath,
                     sourceCid = sourceCid,
+                    // 飞行幕移交的首帧海报：只在文件页瓦片飞行这条路用（窗口不配动画）
+                    heroFromTile = tileTransition && sourceUri == null,
+                    heroPreviewPath = heroPreviewPath,
+                    heroPreviewMtime = heroPreviewMtime,
+                    heroThumbUrl = heroThumbUrl,
                     onBack = { finish() },
                 )
             }
@@ -774,6 +916,10 @@ private data class PlayerPrefValues(
     val prefetchEnabled: Boolean,
     val speedBoost: Float,
     val seekSeconds: Int,
+    /** 双击左 / 中 / 右区域的动作（设置页「播放器 → 手势」，见 [DoubleTapAction]） */
+    val doubleTapLeft: DoubleTapAction,
+    val doubleTapMiddle: DoubleTapAction,
+    val doubleTapRight: DoubleTapAction,
     val miniProgress: Boolean,
     /** 软解优先（设置页可改，重进播放器生效） */
     val softwareDecode: Boolean,
@@ -816,6 +962,93 @@ private data class PlayerPrefValues(
         }
 }
 
+/**
+ * 播放页的「海报幕」：文件页飞行幕落点的延续 —— 同一图源、同一 16:9 矩形、同一 8dp 圆角
+ * （与 [com.open115.pad.ui.components.VideoPlayFlightOverlay] 的落点参数一致）。
+ *
+ * 加载中与首帧未出时画在加载页/播放器上，播放器窗口的第一帧就是飞行幕的最后一帧，不再
+ * 先黑一下再弹一个居中大转圈。图源为 null（瓦片本来就没图）时画与列表瓦片同款的类型角标，
+ * 保证"飞的是它、落下的也是它"。小加载徽标由调用方按延迟后的 [showBadge] 控制显隐。
+ *
+ * [bitmap] 是飞行幕已经解好的位图（[VideoHeroHandoff]）：有就同步画 —— 播放页第一帧不等
+ * Coil（全局 crossfade 会先黑一两帧再淡入）；没有才退回 [model] 的异步加载。
+ */
+@Composable
+private fun PlayerHeroPlaceholder(
+    model: Any?,
+    fileName: String,
+    showBadge: Boolean,
+    modifier: Modifier = Modifier,
+    bitmap: android.graphics.Bitmap? = null,
+) {
+    BoxWithConstraints(modifier.fillMaxSize().background(Color.Black)) {
+        val rect = fittedRect(16f / 9f, IntSize(constraints.maxWidth, constraints.maxHeight))
+        val density = LocalDensity.current
+        val imageBitmap = remember(bitmap) { bitmap?.asImageBitmap() }
+        // 没有交接位图时的兜底：关掉全局 crossfade，解码完直接上屏，别再淡入一次
+        val request = remember(model) {
+            (model as? coil.request.ImageRequest)?.newBuilder()?.crossfade(false)?.build() ?: model
+        }
+        Box(
+            Modifier
+                .align(Alignment.Center)
+                .size(
+                    width = with(density) { rect.width.toDp() },
+                    height = with(density) { rect.height.toDp() },
+                )
+                .clip(RoundedCornerShape(8.dp)),
+            contentAlignment = Alignment.Center,
+        ) {
+            if (imageBitmap != null) {
+                Image(
+                    bitmap = imageBitmap,
+                    contentDescription = null,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize(),
+                )
+            } else if (request != null) {
+                AsyncImage(
+                    model = request,
+                    contentDescription = null,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize(),
+                )
+            } else {
+                val visual = kindVisualOf(fileName, false)
+                Box(Modifier.fillMaxSize().background(visual.bg), contentAlignment = Alignment.Center) {
+                    Icon(
+                        visual.icon,
+                        contentDescription = null,
+                        tint = visual.tint,
+                        modifier = Modifier.fillMaxSize(0.55f),
+                    )
+                }
+            }
+            // 小徽标：海报底沿一枚 40dp 半透明黑圆 + 22dp 转圈，不遮住画面
+            AnimatedVisibility(
+                visible = showBadge,
+                enter = fadeIn(tween(200)),
+                exit = fadeOut(tween(150)),
+                modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 20.dp),
+            ) {
+                Box(
+                    Modifier
+                        .size(40.dp)
+                        .clip(CircleShape)
+                        .background(Color.Black.copy(alpha = 0.42f)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    CircularProgressIndicator(
+                        color = Color.White,
+                        strokeWidth = 2.5.dp,
+                        modifier = Modifier.size(22.dp),
+                    )
+                }
+            }
+        }
+    }
+}
+
 @Composable
 fun PlayerScreen(
     container: AppContainer,
@@ -846,6 +1079,12 @@ fun PlayerScreen(
     opLogPath: String? = null,
     /** 视频所在目录 cid（见 [EXTRA_SOURCE_CID]）：「截图设为预览图」上传到这里；拿不到则该功能提示不可用 */
     sourceCid: String? = null,
+    /** 文件页瓦片飞行进入（见 [PlayerActivity] 的 tile_transition）：首帧海报由飞行幕移交 */
+    heroFromTile: Boolean = false,
+    /** 首帧海报图源：本机预览图路径 + 修改时间（与飞行幕共用内存键），没有时退回 [heroThumbUrl] */
+    heroPreviewPath: String? = null,
+    heroPreviewMtime: Long = 0L,
+    heroThumbUrl: String? = null,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -854,7 +1093,6 @@ fun PlayerScreen(
      * 本地/外部源。**不可变**：本地播放没有「切集」概念，播放队列恒为空。
      */
     val localUri = initialLocalUri
-
     // 当前条目：切集时改这两个状态，下方 LaunchedEffect(itemKey) 会自动整套重载
     var currentPickCode by remember { mutableStateOf(initialPickCode) }
     /**
@@ -875,6 +1113,19 @@ fun PlayerScreen(
      * 删除当前播放项的顺延/防闪退逻辑见 deletePlaylistItem。
      */
     var playQueue by remember { mutableStateOf(playlist) }
+    /**
+     * 播放列表条目的稳定 key：LazyList 按内容身份复用行，删一条不影响其余行的滑动偏移/高亮/动画。
+     * 身份用 fid ?: pc；跨库同片进同一队列时两条 pc 会相同（LazyList 重复 key 直接抛异常）
+     * → 按出现序补 #2/#3 消歧。队列只会整表替换/删除条目、不会原地改内容，随 playQueue 重算即可。
+     */
+    val queueKeys = remember(playQueue) {
+        val seen = HashMap<String, Int>()
+        List(playQueue.size) { i ->
+            val base = playQueue[i].fid ?: playQueue[i].pc
+            val n = seen.merge(base, 1, Int::plus)!!
+            if (n == 1) base else "$base#$n"
+        }
+    }
     /**
      * 起播位置覆盖值（在下一次重新加载媒体时生效）：
      * - null → 沿用该视频自己的观看记录（首次从文件页进入时行为不变）
@@ -898,10 +1149,73 @@ fun PlayerScreen(
     var currentDef by remember { mutableStateOf(0) }
     var subtitles by remember { mutableStateOf<List<SubtitleCfg>>(emptyList()) }
     var loading by remember { mutableStateOf(true) }
+    /**
+     * 飞行幕移交的首帧海报幕（文件页瓦片飞行进来才有）：从 true 起跑，**首帧真正渲染出来**
+     * （onRenderedFirstFrame）才落下 —— 只落一次，切集 / 切清晰度 / 切软硬解重建都不再盖回来
+     * （那些时候用户已经在看画面，再盖一张海报反而突兀）。
+     */
+    var heroCurtain by remember { mutableStateOf(heroFromTile) }
+    /** 当前播的还是入口那条（切集后旧海报不能再盖到新片上）且首帧还没出 */
+    val heroPosterActive = heroCurtain && heroFromTile && currentPickCode == initialPickCode
+    val heroModel = remember(heroFromTile, initialPickCode, heroPreviewPath, heroPreviewMtime, heroThumbUrl) {
+        if (!heroFromTile) null
+        else heroImageModel(context, initialPickCode, heroPreviewPath, heroPreviewMtime, heroThumbUrl)
+    }
+    /**
+     * 飞行幕已经解好的位图（[VideoHeroHandoff]，同进程直接引用）：有它首帧就同步画，
+     * 不等 Coil —— 否则全局 crossfade 会让播放页第一帧先黑再淡入。只认入口这条片子。
+     */
+    val heroHandoffBitmap = if (heroFromTile && VideoHeroHandoff.pickCode == initialPickCode) {
+        VideoHeroHandoff.bitmap
+    } else {
+        null
+    }
+    // 海报幕淡出（280ms）期间还要用这张位图：等它彻底退出再放掉交接引用。
+    // ⚠️ 不能一首帧就清：清空是快照状态，会触发重组把幕里的海报退回 Coil 异步加载，
+    //    淡出中途闪黑（录屏实测 3 帧纯黑 + 半透明海报再淡出）。
+    LaunchedEffect(heroPosterActive, heroFromTile) {
+        if (heroFromTile && !heroPosterActive) {
+            delay(340L)
+            VideoHeroHandoff.clear()
+        }
+    }
+    // 播放页退出时把交接引用清掉（淡出结束已清过），别让大图被静态字段一直持有
+    DisposableEffect(heroFromTile) {
+        onDispose { if (heroFromTile) VideoHeroHandoff.clear() }
+    }
+    /** 小加载徽标：进播放页 400ms 后还没出首帧才露面（起播快时整段看不到转圈） */
+    var heroBadge by remember { mutableStateOf(false) }
+    LaunchedEffect(heroFromTile) {
+        if (!heroFromTile) return@LaunchedEffect
+        delay(400L)
+        heroBadge = true
+    }
     /** 播放中缓冲（不含首次加载：起播全屏加载由 loading 接管）；短暂抖动不打扰，延迟 400ms 才显示 */
     var rebuffering by remember { mutableStateOf(false) }
     var showBuffering by remember { mutableStateOf(false) }
+    /**
+     * 最近一次用户 seek 目标已在本机时的时刻（elapsedRealtime），0 = 无/已恢复。
+     * 只用于放宽缓冲圈的显示延迟，不影响真正等网络时的提示。
+     */
+    var cachedSeekAt by remember { mutableStateOf(0L) }
     var error by remember { mutableStateOf<String?>(null) }
+    /** 「重试」序号：进主加载 effect 的 key，点一次就让整条起播链路重跑 */
+    var reloadToken by remember { mutableStateOf(0) }
+    /**
+     * 这一轮是不是"云端转码未就绪 → 只能按原盘播"的兜底。
+     *
+     * 兜底时 [data] 恒为 null（没有转码档可挂），但观看进度/续播该照记，
+     * 所以进度上报那道 `data != null` 的闸门要放它过（见进度上报的 effect）。
+     */
+    var originalOnlyFallback by remember { mutableStateOf(false) }
+    /**
+     * 本会话是否已经为"不可 seek 的原盘档"自动降过档。
+     *
+     * 不可 seek 的原盘文件（无索引的分片 MP4/TS/MKV）换到 HLS 档就拖得动了；但**原画（100）
+     * 有时指向原始文件字节**，切过去同样不可 seek —— 防止在 999↔100 之间打转，只降一次。
+     * 切集/重载时在装载 effect 里复位（见 LaunchedEffect(itemKey, player, reloadToken)）。
+     */
+    var unseekableFellBack by remember { mutableStateOf(false) }
     var qualityMenuOpen by remember { mutableStateOf(false) }
     var audioMenuOpen by remember { mutableStateOf(false) }
     var speedMenuOpen by remember { mutableStateOf(false) }
@@ -912,10 +1226,19 @@ fun PlayerScreen(
     var useSubs by remember { mutableStateOf(true) }
     var controllerVisible by remember { mutableStateOf(false) }
     var isPlaying by remember { mutableStateOf(false) }
-    // 进度显示三件套（毫秒）：已播 / 总时长 / 已缓冲，两种形态共用
-    var positionMs by remember { mutableStateOf(0L) }
-    var durationMs by remember { mutableStateOf(0L) }
-    var bufferedMs by remember { mutableStateOf(0L) }
+    // 进度显示三件套（毫秒）：已播 / 总时长 / 已缓冲，两种形态共用。
+    //
+    // ★ 用 Long 版 State（`mutableStateOf(0L)` 每写一次就装箱一个 Long：4 次/秒 ×3 个）；
+    // ★ 并且把 State **对象本身**传下去给进度条（见 InteractiveSeekBar / MiniProgressBar），
+    //   而不是传 `positionMs` 的值 —— 值一传，读到它的那个大 Composable（整条控制栏）
+    //   就会每 250ms 重组一次；传 State 之后只有真正读值的 Canvas 重绘和那个时间文本重组。
+    //   这里保留 `by` 委托，让播放器内部其余读写照旧。
+    val positionState = remember { mutableLongStateOf(0L) }
+    var positionMs by positionState
+    val durationState = remember { mutableLongStateOf(0L) }
+    var durationMs by durationState
+    val bufferedState = remember { mutableLongStateOf(0L) }
+    var bufferedMs by bufferedState
     /**
      * 本机缓存状态：已缓存的时间区间（进度条画淡蓝）与字节数（状态栏"缓存 N MB"）。
      * 与 [bufferedMs]（内存缓冲窗口）是两码事：前者决定"拖回去要不要重新下载"。
@@ -923,6 +1246,8 @@ fun PlayerScreen(
     var prefetchState by remember { mutableStateOf(PrefetchState()) }
     // 正在拖拽交互式进度条：期间冻结进度轮询，避免与播放器内部进度互相拉扯
     var isDraggingSeek by remember { mutableStateOf(false) }
+    /** 已经对哪个条目提示过"这个文件拖不了"（每条目只提示一次，别每拖一下弹一遍） */
+    var seekBlockedFor by remember { mutableStateOf("") }
     // 在线字幕（迅雷搜索加载）与搜索框开关
     var onlineSubs by remember { mutableStateOf<List<SubtitleCfg>>(emptyList()) }
     var onlineSubOriginal by remember { mutableStateOf<ByteArray?>(null) }
@@ -930,12 +1255,23 @@ fun PlayerScreen(
     var onlineSubExt by remember { mutableStateOf("srt") }
     /** [onlineSubs] 非空时表示它来自哪儿（在线搜索 / 本地文件 / 官方字幕转的本地副本） */
     var subOrigin by remember { mutableStateOf(SubOrigin.OFFICIAL) }
+    /**
+     * 字幕时间轴微调量：**正值 = 字幕提前（更早出现），负值 = 字幕延后**。
+     * 与按钮上的 +0.5s / -0.5s 同号；落到字幕文件时取负号传给 [shiftSubtitleTimestamps]
+     * （那个函数的参数是"时间戳加多少"，正值 = 延后）。
+     */
     var subOffsetMs by remember { mutableStateOf(0L) }
     var showSubSearch by remember { mutableStateOf(false) }
     /** 投屏遥控界面的在线字幕搜索：结果推给电视端加载，与本地 [showSubSearch] 互不相干 */
     var castSubSearchOpen by remember { mutableStateOf(false) }
     var subsEnabled by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(true) }
     var subsMenuOpen by remember { mutableStateOf(false) }
+    /**
+     * 本次会话是否已显式选过字幕（在线搜索/本地文件/还原官方/微调官方字幕）。
+     * 显式选择后重载媒体不再自动恢复缓存字幕，避免把用户"还原官方"的操作顶掉；
+     * 切集时复位，让新一集按自己的缓存自动恢复。
+     */
+    var subChoiceExplicit by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(false) }
 
     /**
      * 字幕菜单顶部「当前字幕」的文案：交代现在挂的是哪一路字幕。
@@ -953,6 +1289,29 @@ fun PlayerScreen(
             }
         }
         else -> "无（本片没有可用字幕）"
+    }
+
+    /**
+     * 这个视频上次搜过但没上传云盘的字幕如果在本机缓存里，起播时静默挂回去：
+     * 用缓存文件直接当外挂字幕（`file://`），不再搜索/下载；也不修改全局字幕开关，
+     * 用户全局关了字幕时照旧不显示。缓存缺失/文件坏掉返回 false，调用方继续走官方字幕。
+     */
+    suspend fun restoreCachedOnlineSubtitle(pickCode: String): Boolean {
+        if (pickCode.isBlank() || onlineSubs.isNotEmpty() || subChoiceExplicit) return false
+        val hit = withContext(Dispatchers.IO) { container.subtitleCache.get(pickCode) } ?: return false
+        val cfg = SubtitleCfg(
+            url = android.net.Uri.fromFile(hit.file).toString(),
+            mime = hit.mime,
+            language = hit.language,
+            title = hit.title,
+        )
+        onlineSubOriginal = hit.bytes
+        onlineSubCfg = cfg
+        onlineSubExt = hit.ext
+        subOrigin = SubOrigin.ONLINE
+        subOffsetMs = 0L
+        onlineSubs = listOf(cfg)
+        return true
     }
 
     // 右下角控制排：交互后显示 4 秒自动淡出
@@ -981,6 +1340,8 @@ fun PlayerScreen(
     var endedTick by remember { mutableStateOf(0) }
     // 视频帧宽高比来源（onVideoSizeChanged）：旋转后做等比适配用
     var vsVideoSize by remember { mutableStateOf(VideoSize.UNKNOWN) }
+    // 内存快照日志的节流（onRenderedFirstFrame 在每次 seek 后也会重发）
+    var lastMemLogAt by remember { mutableStateOf(0L) }
     var dtFx by remember { mutableStateOf<DoubleTapFx?>(null) }
     // 水波纹轮次用自增序号而不是 currentTimeMillis：同一毫秒内的两次（左右两侧同时双击）
     // 会撞成同一个 id，而 DoubleTapFxOverlay 的 remember(fx.id) 会因此复用上一轮的动画
@@ -1266,6 +1627,22 @@ fun PlayerScreen(
         android.widget.Toast.makeText(context, text, android.widget.Toast.LENGTH_SHORT).show()
     }
 
+    /**
+     * 拖动进度前的统一闸门。
+     *
+     * 为什么需要：无索引的**分段 MP4**（B 站 XCoder / Bento4 封装那类）在 ExoPlayer 里
+     * `isCurrentMediaItemSeekable=false` —— 任何 seekTo 都会被它"纠正"回默认位置 0，
+     * 用户看到的就是"进度条一拖就从头播"。这里直接拦住并解释一次，别让它真的跳回片头。
+     *
+     * 转码档（HLS）是按分片索引的，能正常拖；原盘是这种封装时只能从头看。
+     */
+    fun notifySeekUnsupported() {
+        if (seekBlockedFor == itemKey) return
+        seekBlockedFor = itemKey
+        com.open115.pad.util.AppLog.i("PlayerSeek", "该文件不支持拖动（seekable=false）key=$itemKey")
+        toast("这个文件缺少索引，拖不了进度（分段 MP4）；有转码档的话切一档就能拖")
+    }
+
     // 播放地址签名有时效（实测约 30+ 分钟），且 HLS 分片签名过期同样表现为 403。
     // 自愈策略：允许连续换几次地址（带递退间隔），而不是一次不成就放弃——
     // 上游/CDN 抖动往往几秒内自愈，旧逻辑 30 秒冷却会把可恢复的抖动直接变成硬报错。
@@ -1274,8 +1651,11 @@ fun PlayerScreen(
 
     // 播放器参数先读取完再构建播放器，避免播放中途被重建打断
     var pv by remember { mutableStateOf<PlayerPrefValues?>(null) }
-    /** 播放器使用的带宽计（remember(prefs) 块内赋值），状态栏网速读它的估算值 */
-    var bandwidthMeterRef by remember { mutableStateOf<DefaultBandwidthMeter?>(null) }
+    /**
+     * 状态栏实时网速的采样计。挂到两个播放器（主 + 切档预载）的上游 DataSource 工厂上，
+     * 统计**实际经过网络**的字节；缓存命中不经上游，速率自然归零。
+     */
+    val hudNetSpeed = remember { NetSpeedMeter() }
     LaunchedEffect(Unit) {
         subsEnabled = container.playerPrefs.subtitlesEnabled.first()
         pv = PlayerPrefValues(
@@ -1284,6 +1664,9 @@ fun PlayerScreen(
             prefetchEnabled = container.playerPrefs.prefetchEnabled.first(),
             speedBoost = container.playerPrefs.speedBoost.first(),
             seekSeconds = container.playerPrefs.seekSeconds.first(),
+            doubleTapLeft = container.playerPrefs.doubleTapLeftAction.first(),
+            doubleTapMiddle = container.playerPrefs.doubleTapMiddleAction.first(),
+            doubleTapRight = container.playerPrefs.doubleTapRightAction.first(),
             miniProgress = container.playerPrefs.alwaysShowMiniProgress.first(),
             softwareDecode = container.playerPrefs.softwareDecode.first(),
             showClock = container.playerPrefs.showClock.first(),
@@ -1316,8 +1699,20 @@ fun PlayerScreen(
     }
     val prefs = pv
     if (prefs == null) {
-        Box(Modifier.fillMaxSize().background(Color.Black), contentAlignment = Alignment.Center) {
-            CircularProgressIndicator(color = Color.White)
+        if (heroFromTile) {
+            // 读偏好只要几十毫秒，但这也是播放器窗口的第一帧：直接摆出飞行幕刚落到的那张海报，
+            // 不先黑一帧再弹转圈
+            PlayerHeroPlaceholder(
+                model = heroModel,
+                fileName = currentName,
+                showBadge = heroBadge,
+                modifier = Modifier.fillMaxSize(),
+                bitmap = heroHandoffBitmap,
+            )
+        } else {
+            Box(Modifier.fillMaxSize().background(Color.Black), contentAlignment = Alignment.Center) {
+                CircularProgressIndicator(color = Color.White)
+            }
         }
         return
     }
@@ -1559,14 +1954,25 @@ fun PlayerScreen(
     val player = remember(prefs) {
         // 独立带宽计：状态栏实时网速的数据源（Builder.setBandwidthMeter 注入后全程累计估算）
         val bandwidthMeter = DefaultBandwidthMeter.Builder(context).build()
-        val httpFactory = DefaultHttpDataSource.Factory()
-            // ⚠️ 必须用 APP_USER_AGENT：115 的下载直链与「申请它时的 UA」绑定（见 Util.kt），
-            // 原盘档位拿的是下载直链，这里 UA 不一致会被 CDN 判 403。转码流没这个校验。
-            .setUserAgent(APP_USER_AGENT)
-            .setAllowCrossProtocolRedirects(true)
-            .setConnectTimeoutMs(15000)
-            .setReadTimeoutMs(30000)
+        // 本地/外部源里的 http(s) 链接（别的 App 分享进来的直链）走 OkHttp：
+        // 只有它能按请求设代理（DefaultHttpDataSource 底层是 HttpURLConnection，
+        // 代理只能在 JVM 全局设，会连 115 的接口一起走代理）。file:// / content:// 由
+        // 下面的 DefaultDataSource 自己处理，根本不会用到这个工厂。
+        val httpFactory: androidx.media3.datasource.DataSource.Factory = if (localUri != null) {
+            OkHttpDataSource.Factory(container.playHttpClient)
+                .setUserAgent(APP_USER_AGENT)
+        } else {
+            DefaultHttpDataSource.Factory()
+                // ⚠️ 必须用 APP_USER_AGENT：115 的下载直链与「申请它时的 UA」绑定（见 Util.kt），
+                // 原盘档位拿的是下载直链，这里 UA 不一致会被 CDN 判 403。转码流没这个校验。
+                .setUserAgent(APP_USER_AGENT)
+                .setAllowCrossProtocolRedirects(true)
+                .setConnectTimeoutMs(15000)
+                .setReadTimeoutMs(30000)
+        }
         val upstream = DefaultDataSource.Factory(context, httpFactory)
+            // 状态栏实时网速的采样点：挂在**上游**工厂 —— 缓存命中不会计入（缓存读数不是网速）
+            .setTransferListener(hudNetSpeed)
         // 本机播放连缓存工厂都不建：不挂缓存之外，SimpleCache 也不实例化
         // （get() 会创建 video_cache 目录和 .uid 文件），本机会话零痕迹。
         val mediaFactory = if (prefs.cacheEnabled && localUri == null) {
@@ -1592,12 +1998,12 @@ fun PlayerScreen(
                             com.open115.pad.util.AppLog.w("PlayerCacheIO", "缓存被忽略 reason=$reason")
                         }
                     })
-                    .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
+                    .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR),
+                seekableExtractors(),
             )
         } else {
-            DefaultMediaSourceFactory(upstream)
+            DefaultMediaSourceFactory(upstream, seekableExtractors())
         }
-        bandwidthMeterRef = bandwidthMeter // 状态栏网速读它的估算值
         // 解码器：默认走系统默认顺序（硬解优先）；开了「软件解码」把设备自带的软解排到前面。
         // 两种模式都打开解码器回退：首选解码器报错时自动换下一个（硬解不兼容的片源，
         // 默认模式下也能落到软解，不至于直接播不了）。
@@ -1606,24 +2012,50 @@ fun PlayerScreen(
         val renderersFactory = SdrOutputRenderersFactory(context)
             .setEnableDecoderFallback(true)
             .apply { if (prefs.softwareDecode) setMediaCodecSelector(SOFTWARE_FIRST_DECODER) }
-        // 主播放器：前向缓冲 90 秒 / 192MB 上限（见 BUFFER_MAX_MS / BUFFER_BYTES_CAP）、
-        // 30 秒后退缓冲（BACK_BUFFER_MS）、seek 后恢复门槛 1.2 秒（BUFFER_FOR_PLAYBACK_MS）。
-        val loadControl = DefaultLoadControl.Builder()
-            .setBackBuffer(BACK_BUFFER_MS.toInt(), true)
-            .setBufferDurationsMs(
-                DefaultLoadControl.DEFAULT_MIN_BUFFER_MS,
-                BUFFER_MAX_MS,
-                BUFFER_FOR_PLAYBACK_MS,
-                BUFFER_FOR_REBUFFER_MS,
-            )
-            .setTargetBufferBytes(BUFFER_BYTES_CAP)
-            .build()
+        // 主播放器：前向缓冲 90 秒的**时间**上限不变，但字节上限交给 [AdaptiveLoadControl]
+        // 按"堆大小 + 片源码率"算（见 PlayerMemory）。写死 192MB 时 4K 原盘会吃满整个堆，
+        // ART 抛预分配的 OutOfMemoryError → 进程直接没，表现为"4K 高码率有概率闪退"。
+        // 后退缓冲仍是 30 秒的配置值，高码率下由 LoadControl 自动折成几秒，
+        // 免得它把预算占满、前向缓冲拿不到字节。
+        val loadControl = AdaptiveLoadControl(
+            maxBufferMs = BUFFER_MAX_MS.toInt(),
+            playbackMs = BUFFER_FOR_PLAYBACK_MS,
+            rebufferMs = BUFFER_FOR_REBUFFER_MS,
+            backBufferMs = BACK_BUFFER_MS.toInt(),
+        )
         ExoPlayer.Builder(context)
             .setRenderersFactory(renderersFactory)
             .setMediaSourceFactory(mediaFactory)
             .setBandwidthMeter(bandwidthMeter)
             .setLoadControl(loadControl)
             .build()
+    }
+
+    /**
+     * 用户主动 seek 的统一入口：先判断目标是否已在本机，再交给播放器。
+     * 顺序不能反——seek 之后 player.bufferedPosition 会先被重置到目标附近。
+     */
+    fun seekToWithCacheHint(target: Long) {
+        val local = isSeekCoveredByLocalData(
+            targetMs = target,
+            durationMs = player.duration.coerceAtLeast(0L),
+            bufferedMs = player.bufferedPosition.coerceAtLeast(0L),
+            cachedRanges = prefetchState.rangesMs,
+        )
+        cachedSeekAt = if (local) SystemClock.elapsedRealtime() else 0L
+        player.seekTo(target)
+    }
+
+    // 进播放器先看一眼堆：图片内存缓存在海报墙那边可能已经吃满（App115 配的是堆的 40%），
+    // 播放器这边还要装样本缓冲，余量不足就先让它让位 —— 不清的话，4K 一开播就是
+    // "缓存 200MB + 缓冲 100MB + UI" 贴着上限跑，闪退只是时间问题。
+    LaunchedEffect(Unit) {
+        val rt = Runtime.getRuntime()
+        val used = rt.totalMemory() - rt.freeMemory()
+        val max = rt.maxMemory()
+        if (max > 0 && used * 100 / max >= 55) {
+            PlayerMemory.trimImageCache(context, "进入播放器时堆已用 ${used * 100 / max}%")
+        }
     }
 
     /**
@@ -1642,6 +2074,8 @@ fun PlayerScreen(
             .setConnectTimeoutMs(15000)
             .setReadTimeoutMs(30000)
         val upstream = DefaultDataSource.Factory(context, httpFactory)
+            // 切档预载的流量也算进实时网速（与主播放器共用同一个采样计）
+            .setTransferListener(hudNetSpeed)
         // 与主播放器同条件：本机播放不建缓存（预载只在云端切档时用到，本地会话本就走不到，
         // 但 get() 建目录的副作用要保持一致）。
         val mediaFactory = if (prefs.cacheEnabled && localUri == null) {
@@ -1652,24 +2086,26 @@ fun PlayerScreen(
                     // key 工厂必须和主播放器一致：预载写进缓存的条目也要是内容标识，
                     // 否则同一分片会被两份不同的 key 各存一遍（浪费空间，且签名那份永远不会再命中）
                     .setCacheKeyFactory(PlayerCache.cacheKeyFactory())
-                    .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
+                    .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR),
+                seekableExtractors(),
             )
         } else {
-            DefaultMediaSourceFactory(upstream)
+            DefaultMediaSourceFactory(upstream, seekableExtractors())
         }
         val renderersFactory = SdrOutputRenderersFactory(context)
             .setEnableDecoderFallback(true)
             .apply { if (prefs.softwareDecode) setMediaCodecSelector(SOFTWARE_FIRST_DECODER) }
         // 预载只备"够起播"的量就停手，不做 50 秒预缓冲（原因见 PRELOAD_BUFFER_MS）。
-        // 只改预载器：主播放器仍用默认值，正常播放的缓冲策略不受影响。
-        val loadControl = DefaultLoadControl.Builder()
-            .setBufferDurationsMs(
-                PRELOAD_BUFFER_MS.toInt(),
-                PRELOAD_BUFFER_MS.toInt(),
-                PRELOAD_START_MS,
-                PRELOAD_REBUFFER_MS,
-            )
-            .build()
+        // 时间参数只作用于预载器，主播放器的 90 秒上限不受影响。
+        // 字节预算同样走 AdaptiveLoadControl：默认的 13MB 在 4K 原盘上只够 1 秒多，
+        // 预载器会一直凑不到"可换流"的时长（旧实现切 4K 容易卡在"正在切换"）。
+        val loadControl = AdaptiveLoadControl(
+            minBufferMs = PRELOAD_BUFFER_MS.toInt(),
+            maxBufferMs = PRELOAD_BUFFER_MS.toInt(),
+            playbackMs = PRELOAD_START_MS,
+            rebufferMs = PRELOAD_REBUFFER_MS,
+            backBufferMs = 0,
+        )
         ExoPlayer.Builder(context)
             .setRenderersFactory(renderersFactory)
             .setMediaSourceFactory(mediaFactory)
@@ -1797,13 +2233,16 @@ fun PlayerScreen(
     }
 
     suspend fun buildItem(def: Int): Pair<Int, MediaItem>? {
-        val d = data ?: return null
-        // 原盘：绕开 115 的转码/切片，直接播原始文件
+        // 原盘：绕开 115 的转码/切片，直接播原始文件。
+        // **不依赖 [data]**：videoPlay 失败（云端转码未就绪）时 data 为 null，
+        // 原盘既要在那时起播、也要能在播放中 403 换直链，所以文件名退回 currentName。
         if (def == DEF_ORIGINAL_FILE) {
             val raw = fetchOriginalUrl(currentPickCode) ?: return null
+            val name = data?.fileName ?: currentName
             return DEF_ORIGINAL_FILE to
-                buildMediaItem(raw, mimeOfFileName(d.fileName), PlayerCache.fileKey(currentPickCode))
+                buildMediaItem(raw, mimeOfFileName(name), PlayerCache.fileKey(currentPickCode))
         }
+        val d = data ?: return null
         val trackUrl = tierUrlOf(d, def) ?: return null
         // 原画档有时直接给原始文件地址（不是 m3u8）：同样挂稳定的内容 key，缓存才认得出它
         val cacheKey = if (isDirectFileUrl(trackUrl)) PlayerCache.fileKey(currentPickCode) else null
@@ -1865,7 +2304,10 @@ fun PlayerScreen(
             .setAllowCrossProtocolRedirects(true)
             .setConnectTimeoutMs(15000)
             .setReadTimeoutMs(30000)
-        DefaultMediaSourceFactory(DefaultDataSource.Factory(context, httpFactory))
+        DefaultMediaSourceFactory(
+            DefaultDataSource.Factory(context, httpFactory),
+            seekableExtractors(),
+        )
     }
 
     /**
@@ -1877,6 +2319,8 @@ fun PlayerScreen(
      * 必须排在 DisposableEffect(player) 之前——下面的播放错误回调要用到它，而局部函数不能前向引用。
      */
     suspend fun rebuildCurrentMedia(): Boolean {
+        // 保留原播放态：暂停中加载/微调字幕不该被强制续播（原来的 playWhenReady=true 会这样）
+        val wasPlaying = player.playWhenReady
         val pos = resumePos(player.currentPosition)
         val uri = localUri
         if (uri != null) {
@@ -1889,7 +2333,7 @@ fun PlayerScreen(
             player.setMediaItem(built.second, pos)
         }
         player.prepare()
-        player.playWhenReady = true
+        player.playWhenReady = wasPlaying
         return true
     }
 
@@ -1903,11 +2347,74 @@ fun PlayerScreen(
                 // （局部函数必须先声明后使用，listener 这里拿不到 switchEpisode）
                 if (state == Player.STATE_ENDED) endedTick++
                 // 缓冲态驱动"缓冲中"动效（起播时的 BUFFERING 由 loading 全屏接管）
-                rebuffering = state == Player.STATE_BUFFERING
+                if (state == Player.STATE_BUFFERING) {
+                    rebuffering = true
+                } else {
+                    rebuffering = false
+                    // 恢复播放/空闲后上一轮 seek 的缓存提示作废，后续网络卡顿仍按 400ms 提示
+                    cachedSeekAt = 0L
+                }
+                // ★ 原盘档"拖不动进度条"的真因兜底（2026-11-20）：某些"原盘"文件其实
+                //   是**没有 seek 索引的分片 MP4**（实测 test 目录 1080p测试视频.mp4：
+                //   moov 后全是 moof+mdat，无 sidx/mfra；TS/MKV 无索引时同理）——
+                //   ExoPlayer 的 SeekMap 只认"从 0 开始"，恒定码率 seek 救不了 fMP4。
+                //   检测到不可 seek 就自动换到可 seek 的 HLS 档（原画优先、其次最高转码档）。
+                //   防循环：原画有时指向原始文件字节（同样不可 seek），只降一次。
+                if (state == Player.STATE_READY &&
+                    currentDef == DEF_ORIGINAL_FILE &&
+                    localUri == null &&
+                    !unseekableFellBack &&
+                    player.currentTimeline.windowCount > 0
+                ) {
+                    val w = Timeline.Window()
+                    player.currentTimeline.getWindow(player.currentMediaItemIndex, w)
+                    if (!w.isSeekable) {
+                        unseekableFellBack = true
+                        val defs = data?.videoUrls.orEmpty()
+                        // 目标档：原画（100）**且是 HLS** 才优先；原画那条若指向原始文件字节
+                        // （isDirectFileUrl），切过去还是不可 seek，跳过它取最高转码档
+                        val target = run {
+                            val orig = defs.firstOrNull { it.definition == 100 }
+                            if (orig != null && !isDirectFileUrl(orig.url)) 100
+                            else defs.filter { it.definition in 1..5 }.maxOfOrNull { it.definition }
+                        }
+                        if (target == null) {
+                            toast("该文件没有拖动索引（分片 MP4/无索引容器），原盘档进度条拖不动")
+                        } else {
+                            com.open115.pad.util.AppLog.w(
+                                "PlayerSeek",
+                                "原盘档不可 seek（无索引容器），自动切到 ${defLabel(target)} pc=$currentPickCode",
+                            )
+                            scope.launch {
+                                toast("原盘文件没有拖动索引，已切到${defLabel(target)}（进度条可拖动）")
+                                val pos = resumePos(player.currentPosition)
+                                val built = buildItem(target)
+                                if (built != null) {
+                                    currentDef = target
+                                    player.setMediaItem(built.second, pos)
+                                    player.prepare()
+                                    player.playWhenReady = true
+                                } else {
+                                    toast("${defLabel(target)}取址失败，仍按原盘播放（进度条拖不动）")
+                                }
+                            }
+                        }
+                    }
+                }
             }
 
             override fun onVideoSizeChanged(videoSize: VideoSize) {
                 vsVideoSize = videoSize
+                // 4K / 1440p 起播：先把图片内存缓存整个让出来。
+                // 播放页不展示海报，那份缓存（App115 里配成堆的 40%，8GB 机器上约 200MB）
+                // 在播放期间纯属占坑；4K 解码缓冲再压上来，堆就贴着上限跑了 ——
+                // 这正是"播 4K 高码率有概率闪退"的临界条件。清空是幂等的，缓存本来就空也就不动。
+                if (videoSize.width >= 2560 || videoSize.height >= 1440) {
+                    PlayerMemory.trimImageCache(
+                        context,
+                        "起播 ${videoSize.width}x${videoSize.height}",
+                    )
+                }
             }
 
             override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
@@ -1916,6 +2423,10 @@ fun PlayerScreen(
             }
 
             override fun onRenderedFirstFrame() {
+                // 飞行幕移交的海报到此交棒：视频首帧已经在屏上，海报幕淡出（置 false 后不再回来，
+                // seek 会重发本回调，切集/切档同理，都不会把海报又盖回去）；
+                // 位图引用等淡出结束（上面的 LaunchedEffect）再清，见那里的说明
+                if (heroCurtain) heroCurtain = false
                 // 播放 VR 视频时，"进片"（首帧真正渲染出来的时刻）默认处于复位视角
                 // （正前方 + 默认视场角，陀螺仪基准一并重置），免得用户每次都要先按一次复位键。
                 //
@@ -1937,6 +2448,16 @@ fun PlayerScreen(
                     vrGyro.recenter()
                     pushVrParams()
                 }
+                // 内存快照（节流 10 秒）：4K 高码率下这行是判断"堆满 / native 吃穿"的证据。
+                // adb logcat -s PlayerMem
+                val now = System.currentTimeMillis()
+                if (now - lastMemLogAt > 10_000) {
+                    lastMemLogAt = now
+                    PlayerMemory.log(
+                        "首帧 def=$currentDef",
+                        PlayerMemory.formatDesc(player.videoFormat),
+                    )
+                }
             }
 
             override fun onPlayerError(err: PlaybackException) {
@@ -1957,10 +2478,26 @@ fun PlayerScreen(
                         " official=${subtitles.size} online=${onlineSubs.size}" +
                         " url=${failingUrlOf(err)} cause=${err.cause?.message?.take(120)}",
                 )
+                // 出错时的内存快照：如果 OOM 发生在解码/缓冲路径，这里能看到当时离上限还有多远
+                PlayerMemory.log(
+                    "出错 code=${err.errorCodeName}",
+                    PlayerMemory.formatDesc(player.videoFormat),
+                )
                 val now = System.currentTimeMillis()
                 // 距上次自愈足够久 → 视为新一轮故障，补满重试预算
                 if (now - lastAddressRefreshAt > REFRESH_NEW_ROUND_GAP_MS) refreshAttempts = 0
                 if (subFail) {
+                    // 坏的是本机缓存/在线字幕：把缓存条目一起摘掉，避免下次播放自动恢复后又失败；
+                    // 同时标记"已显式选择"，本轮重建不要再次自动挂回它。
+                    if (subOrigin == SubOrigin.ONLINE && onlineSubs.isNotEmpty()) {
+                        subChoiceExplicit = true
+                        val failedPick = currentPickCode
+                        if (failedPick.isNotBlank()) {
+                            container.transferScope.launch(Dispatchers.IO) {
+                                container.subtitleCache.remove(failedPick)
+                            }
+                        }
+                    }
                     // 字幕把媒体准备带崩了：换地址/降档都救不了（挂上去的还是同一条坏字幕）。
                     // 从这里摘掉坏的那一路重试，别去动视频地址——以前这条排在四轮换地址之后，
                     // 用户要黑屏十几秒、原盘档还一直弹「原盘地址已刷新」才等到它。
@@ -2119,6 +2656,9 @@ fun PlayerScreen(
      * 搜同一 Wi-Fi 下的投屏目标：DLNA 渲染器（通用通道）与「115 openpad电视端」（免中转通道）
      * 并行搜、合并成一个列表，**电视端排前面**（装了电视端的用户多半就想投它）。
      *
+     * 上次投过的那台**优先**：PadTv 直接单播问它、DLNA 直接拉它的设备描述（都是几十~几百毫秒），
+     * 找到了就先摆到面板上（[onFound] 边扫边显示），不用等广播窗口收完（用户要的加速）。
+     *
      * 扫描期间重入直接忽略（面板上有「重新搜索」）。结果回来时续命一次控制排 ——
      * 否则用户盯着转圈，4 秒到点整排连面板一起淡出。
      */
@@ -2126,20 +2666,40 @@ fun PlayerScreen(
         if (castScanning) return
         castScanning = true
         castError = null
+        castDevices = emptyList()
+        val last = CastHistory.last(context)
+        fun addFound(d: CastDevice) {
+            scope.launch {
+                if (castDevices.none { it.udn == d.udn }) castDevices = castDevices + d
+                pulseControlRow()
+            }
+        }
         scope.launch {
             val list = runCatching {
                 coroutineScope {
                     val padTv = async {
-                        runCatching { discoverPadTvHosts() }.getOrDefault(emptyList())
+                        runCatching {
+                            discoverPadTvHosts(
+                                preferredHost = CastHistory.hostOf(last),
+                                onFound = { d -> addFound(d) },
+                            )
+                        }.getOrDefault(emptyList())
                     }
                     val dlna = async {
-                        runCatching { discoverCastDevices(context, container.castHttpClient) }
-                            .getOrDefault(emptyList())
+                        runCatching {
+                            discoverCastDevices(
+                                context = context,
+                                http = container.castHttpClient,
+                                preferred = last,
+                                onFound = { d -> addFound(d) },
+                            )
+                        }.getOrDefault(emptyList())
                     }
                     padTv.await() + dlna.await()
                 }
             }.getOrDefault(emptyList())
-            castDevices = list
+            // 扫描期间回调可能已经摆出几台：最终以完整列表为准（按 udn 去重）
+            castDevices = list.distinctBy { it.udn }
             castScanning = false
             if (list.isEmpty()) castError = "没找到可投屏设备（电视与本机需在同一 Wi-Fi）"
             pulseControlRow()
@@ -2151,8 +2711,12 @@ fun PlayerScreen(
      * - DLNA：取原盘直链 → 起本机中转补 UA → 推给电视（平板要保活，现实约束是老电视没法装我们的 App）；
      * - 115 openpad电视端：原盘直链与 UA 一条指令交给电视、它自己拉流，平板发完就能退。
      *
-     * 两条都只投**原始文件**（不走 115 转码）：画质最好、链路最短；
+     * 云端片只投**原始文件**（不走 115 转码）：画质最好、链路最短；
      * 代价是电视得自己解 MKV/HEVC，放不了时会黑屏/报错。转码档留作以后再说。
+     *
+     * **本机文件**（已下载的文件 / 外部应用分享的视频）也能投：走本机中转，由中转按
+     * ContentResolver 读 uri 并按 Range 喂给电视（见 [CastRelayServer.serveLocal]）。
+     * 这种源没有 pick_code、没有在线字幕、也没有连播队列，所以那几项一律置空。
      */
     fun startCasting(target: CastDevice) {
         if (castState is CastUiState.Casting || castState is CastUiState.Connecting) return
@@ -2160,13 +2724,17 @@ fun PlayerScreen(
             toast("VR 模式下不支持投屏")
             return
         }
-        if (localUri != null) {
-            toast("本机文件暂不支持投屏")
-            return
+        val local = localUri
+        // content:// / file:// 才是"平板上的文件"；外部应用用 http 打开的网络视频照旧当直链投
+        val localFile = local?.takeIf {
+            it.startsWith("content://", true) || it.startsWith("file://", true)
+        }
+        val directUrl = local?.takeIf {
+            it.startsWith("http://", true) || it.startsWith("https://", true)
         }
         val pickCode = currentPickCode
-        if (pickCode.isBlank()) {
-            toast("没有可投屏的云盘视频")
+        if (localFile == null && directUrl == null && pickCode.isBlank()) {
+            toast("没有可投屏的视频")
             return
         }
         castMenuOpen = false
@@ -2176,38 +2744,48 @@ fun PlayerScreen(
         player.pause()
         setIndicator("正在连接 ${target.name}…")
         scope.launch {
-            // 直链与字幕并行取：字幕接口慢一拍也不该拖住出画；字幕失败不挡投屏
-            val (url, castSubs) = coroutineScope {
-                val urlDeferred = async { fetchOriginalUrl(pickCode) }
-                val subsDeferred = async {
-                    // 字幕开关跟随播放器当前设置：用户在平板上关了字幕，投到电视也不强行挂
-                    if (!subsEnabled) emptyList()
-                    else runCatching {
-                        fetchOfficialSubs().map { CastSubtitle(it.url, it.mime, it.title) }
-                    }.getOrDefault(emptyList())
+            // 本地文件与外部直链都没有"要解析的直链"，也没有官方字幕；
+            // 云端那条保持"直链与字幕并行取"：字幕慢一拍不该拖住出画，失败也不挡投屏
+            val (sourceUrl, castSubs) = when {
+                localFile != null -> localFile to emptyList<CastSubtitle>()
+                directUrl != null -> directUrl to emptyList<CastSubtitle>()
+                else -> coroutineScope {
+                    val urlDeferred = async { fetchOriginalUrl(pickCode) }
+                    val subsDeferred = async {
+                        // 字幕开关跟随播放器当前设置：用户在平板上关了字幕，投到电视也不强行挂
+                        if (!subsEnabled) emptyList()
+                        else runCatching {
+                            fetchOfficialSubs().map { CastSubtitle(it.url, it.mime, it.title) }
+                        }.getOrDefault(emptyList())
+                    }
+                    urlDeferred.await() to subsDeferred.await()
                 }
-                urlDeferred.await() to subsDeferred.await()
             }
-            if (url == null) {
+            if (sourceUrl.isNullOrBlank()) {
                 toast("取播放地址失败（115 频控或权限），稍后再试")
                 if (wasPlaying) player.play()
                 return@launch
             }
+            val isLocal = localFile != null
             val err = CastSession.start(
                 context = context.applicationContext,
                 http = container.castHttpClient,
                 device = target,
-                sourceUrl = url,
+                sourceUrl = sourceUrl,
                 fileName = currentName,
                 title = data?.fileName ?: currentName,
                 pickCode = pickCode,
                 startMs = fromMs,
-                // 凭据：电视自己取清晰度档 / 直链过期后自愈。只在局域网传，电视端不落盘
-                token = runCatching { container.session.currentAccessToken() }.getOrNull(),
-                // 连播队列：把当前切到后面的几集一起交给电视（直链由会话在后台逐条解析）
-                upcoming = playQueue.drop(currentIndex + 1),
-                resolveUrl = { pc -> fetchOriginalUrl(pc) },
+                // 凭据：电视自己取清晰度档 / 直链过期后自愈。只在局域网传，电视端不落盘。
+                // 本地文件没有 115 这一层，别把 token 送到电视上。
+                token = if (isLocal) null
+                else runCatching { container.session.currentAccessToken() }.getOrNull(),
+                // 连播队列：把当前切到后面的几集一起交给电视（直链由会话在后台逐条解析）。
+                // 本地文件没有"后面的集"，也没有可解析的接口。
+                upcoming = if (isLocal) emptyList() else playQueue.drop(currentIndex + 1),
+                resolveUrl = if (isLocal) null else { pc -> fetchOriginalUrl(pc) },
                 subtitles = castSubs,
+                localUri = localFile,
             )
             if (err != null) {
                 toast(err)
@@ -2215,7 +2793,10 @@ fun PlayerScreen(
                 if (wasPlaying) player.play()
             } else if (target.target == CastTarget.PadTv) {
                 // 电视端直拉：平板这边的使命到此结束，提示用户可以走了
-                setIndicator("已投屏到 ${target.name} · 平板可以退出")
+                setIndicator(
+                    if (isLocal) "已投屏到 ${target.name} · 平板需保持前台（本机文件要中转）"
+                    else "已投屏到 ${target.name} · 平板可以退出",
+                )
             } else {
                 setIndicator("已投屏到 ${target.name}")
             }
@@ -2406,6 +2987,8 @@ fun PlayerScreen(
         onlineSubCfg = null
         subOrigin = SubOrigin.OFFICIAL
         subOffsetMs = 0L
+        // 新一集重新允许按自己的缓存自动恢复上次搜过的字幕
+        subChoiceExplicit = false
         subsMenuOpen = false
         // 各集音轨数量不同，沿用旧下标可能拼出无效的 audio_track，回到默认音轨
         currentAudio = -1
@@ -2456,18 +3039,31 @@ fun PlayerScreen(
      * 从通知栏停掉后平板会一直停在暂停态，看起来像"投屏没了、片也没了"。
      */
     var castPickForResume by remember { mutableStateOf("") }
+    /** 这一次投的是本机文件时它的 uri（null = 云端片）：本地源没有 pick_code，只能靠它认 */
+    var castLocalForResume by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(castState) {
         when (castState) {
-            is CastUiState.Casting -> castPickForResume = CastSession.sourcePickCode
+            is CastUiState.Casting -> {
+                castPickForResume = CastSession.sourcePickCode
+                castLocalForResume = CastSession.sourceLocalUri
+            }
 
             is CastUiState.Idle -> {
                 val pick = castPickForResume
+                val localSrc = castLocalForResume
                 castPickForResume = ""
+                castLocalForResume = null
                 // 电视可能已经自动连播到下一集：那就不再是本地手上这一集，
-                // 按旧集接进度会把本地拽到错的片上（换成新的那一集留给连播面板/再投屏）
-                val remotePick = CastSession.lastRemotePickCode.ifBlank { pick }
-                // 投的是别的片就别把本地拽过去：用户手上这部没被投过
-                if (pick.isNotEmpty() && remotePick == currentPickCode) {
+                // 按旧集接进度会把本地拽到错的片上（换成新的那一集留给连播面板/再投屏）。
+                // 本地文件没有"连播"这回事，只看 uri 还是不是当前这部。
+                val sameSource = if (localSrc != null) {
+                    localSrc == localUri
+                } else {
+                    val remotePick = CastSession.lastRemotePickCode.ifBlank { pick }
+                    // 投的是别的片就别把本地拽过去：用户手上这部没被投过
+                    pick.isNotEmpty() && remotePick == currentPickCode
+                }
+                if (sameSource) {
                     val target = CastSession.lastPositionMs
                     if (target > 0) {
                         val dur = player.duration
@@ -2486,7 +3082,10 @@ fun PlayerScreen(
     // 首次进入与切集共用同一条加载链路：itemKey 一变就整套重载。
     // key 用 player 而不是 prefs：播放器实例一换（切换软/硬解）新实例上还没有媒体，
     // 必须重挂一遍，等价于原来的 prefs key。
-    LaunchedEffect(itemKey, player) {
+    LaunchedEffect(itemKey, player, reloadToken) {
+        // 每次重载重新判定：上一轮是不是"只能原盘"的兜底不该带到这一轮
+        originalOnlyFallback = false
+        unseekableFellBack = false
         // ---- 本地/外部源：整条绕开 115 接口 ----
         // 播放地址、字幕列表、观看记录全都要 pick_code，本地文件一个都拿不到，
         // 所以这里直接起播。下面那些由 data 驱动的 UI（清晰度、音轨）靠 data 保持
@@ -2499,8 +3098,9 @@ fun PlayerScreen(
             val resumeMs = forcedStart
                 ?: runCatching { container.playerPrefs.localResumeOf(localUri) }.getOrDefault(0L)
             val startAt = resumePos(resumeMs)
-            // 本次打开只在首播提示；内部重建（切软/硬解）时 armed 早已用完
-            val promptOnce = resumePromptArmed
+            // 本次打开只在首播提示；内部重建（切软/硬解）时 armed 早已用完。
+            // 带着强制位置进来的（如历史页/预览条跳转）不是"续播"，不弹这个提示
+            val promptOnce = resumePromptArmed && forcedStart == null
             resumePromptArmed = false
             runCatching {
                 // mime 交给 mimeOfFileName：认得出的给准确值，认不出的给 null 让
@@ -2524,8 +3124,55 @@ fun PlayerScreen(
             pulseControlRow()
             return@LaunchedEffect
         }
+        // 同一个视频上次搜索加载过、但没上传云盘的字幕：本机缓存命中就直接挂回去，
+        // 后面 `onlineSubs.isEmpty()` 不成立，也就不会再取官方字幕/重复搜索下载。
+        // 放在 videoPlay 之前顺序读一个很小的索引文件；首次读盘在 IO，通常只有几毫秒。
+        restoreCachedOnlineSubtitle(currentPickCode)
         try {
-            val parsed = parseVideoPlayResponse(container.openApi.videoPlay(currentPickCode))
+            // videoPlay 的失败要分两类看：网络/鉴权类照旧整页报错；「云端转码未就绪」则是
+            // 115 对**没有转码档**的片直接回 state=false（message 形如「本视频正在云端转码中，
+            // 请耐心等待」）。这类片一个转码档都拿不到，但**原始文件直链照样能播** ——
+            // 投屏链路只调 downUrl、官方 App 也不走这两个转码接口，所以退到原盘，
+            // 别把用户丢在报错页（实测入库一周的片仍这个状态，不是"等一会儿就好"）。
+            val parsed = runCatching {
+                parseVideoPlayResponse(container.openApi.videoPlay(currentPickCode))
+            }.getOrElse { e ->
+                if (!isTranscodePendingMessage(e.message)) throw e
+                com.open115.pad.util.AppLog.w(
+                    "PlayerLoad",
+                    "videoPlay 云端转码未就绪，退原盘 pc=$currentPickCode msg=${e.message}",
+                )
+                null
+            }
+            if (parsed == null) {
+                // 原盘兜底：转码档一个都没有，data 保持 null（清晰度/音轨菜单自然隐藏，
+                // 与本地源同一种形态）。字幕是另一个接口、按目录给，与转码无关，照常挂。
+                data = null
+                originalOnlyFallback = true
+                if (onlineSubs.isEmpty()) subtitles = fetchOfficialSubs()
+                val forcedStart = pendingStartMs
+                pendingStartMs = null
+                pendingKeepDef = null
+                val rawStart = forcedStart ?: runCatching {
+                    parseVideoHistoryTime(container.openApi.videoHistoryGet(currentPickCode)) * 1000
+                }.getOrNull() ?: 0L
+                val startPos = if (forcedStart != null) forcedStart else resumePos(rawStart)
+                val promptOnce = resumePromptArmed
+                resumePromptArmed = false
+                val built = buildItem(DEF_ORIGINAL_FILE)
+                    ?: throw RuntimeException("视频还在云端转码，原始文件地址也取不到，请稍后再试")
+                currentDef = DEF_ORIGINAL_FILE
+                player.setMediaItem(built.second, startPos)
+                player.prepare()
+                player.playWhenReady = !CastSession.isActive()
+                if (promptOnce && startPos > 0 && (forcedStart == null || recordHistory)) {
+                    resumePromptMs = startPos
+                }
+                loading = false
+                pulseControlRow()
+                toast("云端转码未就绪，已按原盘播放")
+                return@LaunchedEffect
+            }
             data = parsed
             // 宽幅预览条：文件页播放照抓；媒体库播放只在**库里没有剧照/背景图**时才抓
             // （有的话详情页那排剧照就是"这部片长什么样"，再抓一条是重复）
@@ -2600,7 +3247,11 @@ fun PlayerScreen(
             player.prepare()
             // 同上一处：投屏中重新进入播放页只Prepare不起播，避免"平板电视双声道"
             player.playWhenReady = !CastSession.isActive()
-            if (promptOnce && startPos > 0) resumePromptMs = startPos
+            // 提示只对"按观看记录自动续播"弹：历史页带着位置跳进来不算（用户自己选的），
+            // 预览条双击跳转更不算 —— 那时说"已从上次位置继续"就是骗人
+            if (promptOnce && startPos > 0 && (forcedStart == null || recordHistory)) {
+                resumePromptMs = startPos
+            }
             loading = false
             pulseControlRow()
         } catch (e: Exception) {
@@ -2667,7 +3318,9 @@ fun PlayerScreen(
     LaunchedEffect(currentPickCode, prefs) {
         while (isActive) {
             delay(10_000)
-            if (data == null) continue
+            // 门槛是"这一轮有可上报的源"：云端转码未就绪的原盘兜底（data 为 null）同样要记，
+            // 否则这类片每次重开都从头开始；本地源没有 pick_code，照旧跳过
+            if (data == null && !originalOnlyFallback) continue
             val pos = player.currentPosition / 1000
             if (pos > 0) {
                 val ended = player.playbackState == Player.STATE_ENDED
@@ -2808,6 +3461,8 @@ fun PlayerScreen(
         startPos: Long,
         tick: Int,
         def: Int,
+        /** 等待提示；字幕无缝重建复用这套等待逻辑时传自己的文案 */
+        hint: String? = null,
     ): PreloadOutcome {
         // 动预载器之前先确认这一轮没被接管：从取地址（网络往返）到这里的这段时间里，
         // 用户可能又点了别的档位——那样一动手就把新一轮的预载换成了这个档位的
@@ -2842,7 +3497,7 @@ fun PlayerScreen(
             }
             // 每次轮询都刷新提示：既让用户知道还在等，也靠"有更新"躲过 900ms 自动淡出
             //（否则长等待期间界面毫无反馈，用户会以为卡死了）。小字、不出进度条。
-            setHint("正在切换 ${labelOf(def)}…")
+            setHint(hint ?: "正在切换 ${labelOf(def)}…")
             if (now - lastProgressAt > PRELOAD_STALL_MS) return PreloadOutcome.STALL
             if (now - startedAt > PRELOAD_MAX_WAIT_MS) return PreloadOutcome.TIMEOUT
         }
@@ -2961,6 +3616,49 @@ fun PlayerScreen(
     }
 
     /**
+     * 字幕专用无缝重建：把带新字幕的**同一档位**媒体交给 preloadPlayer 后台预载，
+     * 攒够起播量后一次 swap —— 主播放器一直播到 swap 前最后一刻，黑帧基本无感。
+     *
+     * 复用切清晰度那套等待逻辑和并发 tick（后来者接管前面那轮）。失败退回
+     * [rebuildCurrentMedia]，保证字幕一定能挂上：预载失败多半是网络抖动，普通重试
+     * 反而可能成功，不该因为"想无感"就把字幕吞了。
+     */
+    suspend fun rebuildSubtitleSeamless(): Boolean {
+        val wasPlaying = player.playWhenReady
+        val pos = resumePos(player.currentPosition)
+        val uri = localUri
+        val item: MediaItem
+        if (uri != null) {
+            item = buildMediaItem(uri, mimeOfFileName(currentName))
+        } else {
+            item = buildItem(currentDef)?.second ?: return rebuildCurrentMedia()
+        }
+        val pre = preloadPlayer
+        val tick = ++qualitySwitchTick
+        val outcome = runPreload(pre, item, pos, tick, currentDef, hint = "正在加载字幕…")
+        if (outcome == PreloadOutcome.CANCELLED) return false
+        if (outcome != PreloadOutcome.READY) {
+            pre.stop()
+            return rebuildCurrentMedia()
+        }
+        if (qualitySwitchTick != tick) return false
+        val newPos = pre.duration.takeIf { it > 0 }
+            ?.let { resumePos(pre.currentPosition, it) }
+            ?: pre.currentPosition
+        player.stop()
+        if (uri != null) {
+            player.setMediaSource(noCacheMediaFactory.createMediaSource(item), newPos)
+        } else {
+            player.setMediaItem(item, newPos)
+        }
+        player.prepare()
+        player.setPlaybackSpeed(currentSpeed)
+        player.playWhenReady = wasPlaying
+        pre.stop()
+        return true
+    }
+
+    /**
      * 软/硬解就地切换。
      *
      * 为什么必须重建播放器：解码器选择器是构造期注入 `RenderersFactory` 的，而 ExoPlayer
@@ -3004,27 +3702,42 @@ fun PlayerScreen(
      * [origin] 只用于字幕菜单里交代来源。
      */
     fun loadExternalSub(cfg: SubtitleCfg, bytes: ByteArray, ext: String, origin: SubOrigin) {
-        // 统一转 UTF-8：播放器按 UTF-8 解外挂字幕，GBK 的国产 srt 不转会整屏乱码
-        val data = normalizeSubtitleEncoding(bytes)
         val subExt = ext.ifBlank { "srt" }
+        // 只缓存在线搜索字幕（用户需求；本地文件本来就是本机文件）；按当前视频 pick_code 存取
+        val cachePickCode = currentPickCode.takeIf { origin == SubOrigin.ONLINE && it.isNotBlank() }
         scope.launch {
             try {
+                // 统一转 UTF-8：播放器按 UTF-8 解外挂字幕，GBK 的国产 srt 不转会整屏乱码。
+                // ★ 必须在 IO 做：32MB 上限的字幕全量做 UTF-8 严格解码 / GB18030 转码
+                //   放在 Main 会直接掉帧，表现就是"加载字幕那一下画面抽"。
+                val data = withContext(Dispatchers.IO) { normalizeSubtitleEncoding(bytes) }
+                // 在线字幕进 5MB 本地缓存，直接拿缓存文件当外挂轨，下次播放自动恢复；
+                // 超过 5MB/写盘失败时退回原来的临时文件，缓存失败不影响加载本身。
+                val file = withContext(Dispatchers.IO) {
+                    cachePickCode?.let {
+                        runCatching { container.subtitleCache.put(it, cfg, data, subExt) }.getOrNull()
+                    } ?: run {
+                            val dir = java.io.File(context.cacheDir, "online_subs").apply { mkdirs() }
+                            java.io.File(dir, "sub_${System.currentTimeMillis()}.$subExt")
+                                .apply { writeBytes(data) }
+                        }
+                }
                 onlineSubOriginal = data
                 onlineSubCfg = cfg
                 onlineSubExt = subExt
                 subOrigin = origin
                 subOffsetMs = 0
-                val dir = java.io.File(context.cacheDir, "online_subs").apply { mkdirs() }
-                val file = java.io.File(dir, "sub_${System.currentTimeMillis()}.$subExt")
-                withContext(Dispatchers.IO) { file.writeBytes(data) }
+                // 在线字幕本身已写进缓存，重载/重建后自动恢复的就是它，不需要屏蔽自动恢复；
+                // 本地字幕（或此前还原过官方）则要屏蔽，避免重载时把缓存里的在线字幕顶回来。
+                subChoiceExplicit = origin != SubOrigin.ONLINE
                 subsEnabled = true
                 scope.launch { container.playerPrefs.setSubtitlesEnabled(true) }
                 onlineSubs = listOf(cfg.copy(url = android.net.Uri.fromFile(file).toString()))
                 // 官方列表同时挂着会渲染两份字幕，这一路接手（菜单里有「还原 115 官方字幕」退回）
                 subtitles = emptyList()
                 useSubs = true
-                rebuildCurrentMedia()
-                // 重建媒体时界面会被播放器抢占一瞬，给个回执说明到底挂上了哪一路
+                rebuildSubtitleSeamless()
+                // 换流时界面会被播放器抢占一瞬，给个回执说明到底挂上了哪一路
                 setIndicator(
                     "已加载" + origin.label +
                         (cfg.title?.takeIf { it.isNotBlank() }?.let { "：" + it.take(20) } ?: ""),
@@ -3038,6 +3751,8 @@ fun PlayerScreen(
 
     /** 卸掉在线/本地外挂字幕，重新挂回 115 官方字幕（菜单里「还原 115 官方字幕」） */
     fun restoreOfficialSubs() {
+        // 用户明确选了官方字幕：本会话后续重建/切软硬解不能再把缓存的外挂字幕自动挂回来
+        subChoiceExplicit = true
         scope.launch {
             onlineSubs = emptyList()
             onlineSubOriginal = null
@@ -3049,7 +3764,7 @@ fun PlayerScreen(
             scope.launch { container.playerPrefs.setSubtitlesEnabled(true) }
             val official = if (localUri == null) fetchOfficialSubs() else emptyList()
             subtitles = official
-            rebuildCurrentMedia()
+            rebuildSubtitleSeamless()
             toast(if (official.isEmpty()) "已卸下外挂字幕，本片没有官方字幕" else "已还原 115 官方字幕")
         }
     }
@@ -3081,8 +3796,9 @@ fun PlayerScreen(
                             ?: "本地字幕"
                         )
                 }
-                // 编码先归一再看内容：UTF-16 的字幕按 UTF-8 解出来是乱码，会认不出时间轴
-                val prepared = normalizeSubtitleEncoding(raw)
+                // 编码先归一再看内容：UTF-16 的字幕按 UTF-8 解出来是乱码，会认不出时间轴。
+                // 与 loadExternalSub 同理放 IO：大字幕全量转码在主线程会直接掉帧。
+                val prepared = withContext(Dispatchers.IO) { normalizeSubtitleEncoding(raw) }
                 if (!looksLikeSubtitle(prepared)) {
                     toast("所选文件里没有字幕时间轴，请确认是 .srt/.ass/.vtt")
                     return@launch
@@ -3205,11 +3921,40 @@ fun PlayerScreen(
         }
     }
 
-    LaunchedEffect(controlRowUntil) {
+    /**
+     * 任一下拉浮层/面板展开时**冻结**控制栏的自动隐藏。
+     *
+     * 🚨 这就是「字幕时间轴微调失效」的真因（11-21 实测）：下拉菜单挂在控制栏里，
+     * 4 秒到点 [controlRowVisible] 变 false，整条控制栏连同菜单一起从组合里移除 ——
+     * 用户盯着菜单找按钮，超过 4 秒再点，落点已经变成底下的进度条（实测点一下就跳到
+     * 96% 的片尾），体感就是"微调没反应、位置还乱跳"。菜单关掉后再重新给 4 秒。
+     */
+    val anyMenuOpen = qualityMenuOpen || audioMenuOpen || speedMenuOpen || subsMenuOpen ||
+        vrMenuOpen || castMenuOpen || filterMenuOpen || danmuMenuOpen
+    var menuWasOpen by remember { mutableStateOf(false) }
+    LaunchedEffect(anyMenuOpen) {
+        if (anyMenuOpen) {
+            menuWasOpen = true
+            // 0 = 不排队隐藏（既有的倒计时 effect 会在 key 变化时取消掉那次 delay）
+            controlRowUntil = 0L
+            controlRowVisible = true
+        } else if (menuWasOpen) {
+            menuWasOpen = false
+            pulseControlRow()
+        }
+    }
+
+    LaunchedEffect(controlRowUntil, anyMenuOpen) {
+        // 菜单开着时彻底不排队隐藏：只把 controlRowUntil 清 0 还不够——
+        // 上面那个 effect 改状态与旧倒计时 effect 的取消不在同一帧，旧 delay 有可能
+        // 恰好在切帧间隙到点，把整排连菜单一起收掉（残留的"点着点着就没了"）。
+        if (anyMenuOpen) return@LaunchedEffect
         if (controlRowUntil > 0L) {
             val remain = controlRowUntil - System.currentTimeMillis()
             if (remain > 0) delay(remain)
-            if (System.currentTimeMillis() >= controlRowUntil) controlRowVisible = false
+            if (!anyMenuOpen && System.currentTimeMillis() >= controlRowUntil) {
+                controlRowVisible = false
+            }
         }
     }
 
@@ -3218,6 +3963,15 @@ fun PlayerScreen(
     var clockText by remember { mutableStateOf("") }
     var batteryPct by remember { mutableStateOf<Int?>(null) }
     var specBadge by remember { mutableStateOf<String?>(null) }
+
+    /**
+     * 实测渲染帧率：Format.frameRate 很多流不给 —— 转码 HLS 的 TS 里常拿不到（UNSET），
+     * 不少 WEB-DL 的封装也没写全 —— 于是胶囊上的 FPS 段直接消失（用户报"帧数显示失效"）。
+     * 这里按"每秒实际渲染出的输出缓冲数"兜底测：播放中每秒对
+     * videoDecoderCounters.renderedOutputBufferCount 取一次增量 ≈ 真实渲染帧率。
+     * 切档/换解码器时计数器会换实例（计数从零重来），增量变负就丢弃当轮、自动重记。
+     */
+    var specFps by remember { mutableStateOf(0) }
 
     // 锁定态 3 秒无操作 → 锁按钮降至 25% 透明度；任意点击唤醒（lockWakeAt 变化即重置）
     LaunchedEffect(screenLocked, lockWakeAt) {
@@ -3230,13 +3984,15 @@ fun PlayerScreen(
         }
     }
 
-    // 实时网速：带宽计的估算值（bits/s → 人类可读），每秒刷新
-    LaunchedEffect(bandwidthMeterRef) {
-        val meter = bandwidthMeterRef ?: return@LaunchedEffect
+    // 实时网速：真实字节计每秒采样（挂在上游工厂，缓存命中不经网络 → 空闲时归零）。
+    // 旧实现读 DefaultBandwidthMeter.bitrateEstimate：那个计在 media3 1.4.1 里根本收不到
+    // 传输采样（setBandwidthMeter 只影响选轨/缓冲决策，不接自定义 DataSource），估算值
+    // 永远停在按国家给的种子值 ≈ 293KB/s（用户报的"卡在 293"就是它），空闲时也不衰减。
+    LaunchedEffect(Unit) {
         while (true) {
-            val bytesPerSec = (meter.bitrateEstimate / 8.0).coerceAtLeast(0.0)
+            val bytesPerSec = hudNetSpeed.bytesPerSec()
             netSpeedText = when {
-                bytesPerSec >= 1024.0 * 1024.0 ->
+                bytesPerSec >= 1024L * 1024L ->
                     String.format(java.util.Locale.CHINA, "%.1f MB/s", bytesPerSec / 1024.0 / 1024.0)
                 else ->
                     String.format(java.util.Locale.CHINA, "%.0f KB/s", bytesPerSec / 1024.0)
@@ -3266,7 +4022,7 @@ fun PlayerScreen(
     // 早先用 snapshotFlow { player.videoSize } 是错的——Player 的属性不是快照状态，
     // snapshotFlow 求值一次后不会再触发，而首次求值时首帧还没解码（0×0），
     // 于是 specBadge 永远是 null，胶囊整条渲染不出来。
-    LaunchedEffect(vsVideoSize) {
+    LaunchedEffect(vsVideoSize, specFps) {
         val vs = vsVideoSize
         if (vs.width <= 0 || vs.height <= 0) {
             specBadge = null
@@ -3293,9 +4049,19 @@ fun PlayerScreen(
             // dvhe / dvh1 = HEVC 承载的杜比视界；dva1 = AVC 承载的（早先只认 dvh1/dva1，
             // 而 WEB-DL 里最常见的是 dvhe，于是 DV 片源被显示成 HEVC）
             "dvh1" in codecs || "dvhe" in codecs || "dva1" in codecs -> "DV"
-            "hvc1" in codecs || "hev1" in codecs -> "HEVC"
-            "avc1" in codecs || "avc3" in codecs -> "AVC"
+            "hvc1" in codecs || "hev1" in codecs -> "H265"
+            "avc1" in codecs || "avc3" in codecs -> "H264"
             "av01" in codecs -> "AV1"
+            else -> ""
+        }
+        // 帧率：优先用格式自带的 frameRate（MP4/MKV 一般有，23.976→24、29.97→30、
+        // 59.94→60，HUD 上大家就这么读）；转码 HLS 常常 UNSET，退回实测渲染帧率
+        // （specFps，见下面的每秒测量循环——它到位后本 effect 会因 key 变化重算）。
+        // Format.frameRate 是 Float，未知为 NO_VALUE(-1) / 0。
+        val vfFps = vf?.frameRate ?: -1f
+        val fpsText = when {
+            vfFps > 0f -> "${Math.round(vfFps)}FPS"
+            specFps > 0 -> "${specFps}FPS"
             else -> ""
         }
         // 排障用（adb logcat -s PlayerColor）：这一档到底是什么 —— 杜比视界的 profile 就在
@@ -3306,22 +4072,57 @@ fun PlayerScreen(
                 "mime=${vf?.sampleMimeType ?: "-"} " +
                 "color=${vf?.colorInfo?.let { colorDesc(it) } ?: "无"}",
         )
-        specBadge = (res + hdr).let { if (codec.isNotBlank()) "$it · $codec" else it }
+        specBadge = listOf(res + hdr, fpsText, codec)
+            .filter { it.isNotBlank() }
+            .joinToString(" · ")
     }
 
-    // 缓冲动效的显隐：连续缓冲超过 400ms 才出现，避免每次细微卡顿都闪一下；
+    // 实测帧率的每秒采样：见 specFps 的注释。只在播放中取样（暂停/缓冲时重记基线），
+    // 1..240 的合理区间过滤切档瞬间计数器换实例造成的负增量/异常跳变。
+    LaunchedEffect(player) {
+        var last = -1
+        while (true) {
+            delay(1000)
+            val counters = runCatching { player.videoDecoderCounters }.getOrNull()
+            if (counters == null || !player.isPlaying) {
+                last = -1
+                continue
+            }
+            val now = counters.renderedOutputBufferCount
+            val d = now - last
+            if (last >= 0 && d in 1..240) {
+                val fps = Math.round(d.toFloat())
+                if (fps != specFps) specFps = fps
+            }
+            last = now
+        }
+    }
+
+    // 缓冲动效的显隐：默认连续缓冲超过 400ms 才出现，避免每次细微卡顿都闪一下；
+    // 目标已在本机的 seek 放宽到 1.5 秒（本地重新装填/寻关键帧的瞬态不该闪圈）；
     // 缓冲一结束立刻淡出（LaunchedEffect 换 key 会取消上一次的 delay）
-    LaunchedEffect(rebuffering) {
+    LaunchedEffect(rebuffering, player, cachedSeekAt) {
         if (rebuffering) {
-            delay(400)
+            val cachedSeek = cachedSeekAt > 0L &&
+                SystemClock.elapsedRealtime() - cachedSeekAt < CACHED_SEEK_HINT_TTL_MS
+            delay(if (cachedSeek) CACHED_SEEK_REBUFFER_SHOW_DELAY_MS else REBUFFER_SHOW_DELAY_MS)
             showBuffering = true
         } else {
             showBuffering = false
         }
     }
 
+    /** 字幕微调文案：与按钮的 + / - 同号，+ = 提前、- = 延后 */
+    fun subOffsetLabel(): String = when {
+        subOffsetMs > 0 -> "字幕提前 ${subOffsetMs / 1000.0}s"
+        subOffsetMs < 0 -> "字幕延后 ${(-subOffsetMs) / 1000.0}s"
+        else -> "时间轴微调"
+    }
+
     /**
      * 字幕时间轴微调：基于原始字节平移时间轴后重建媒体。
+     * [deltaMs] 正 = 字幕提前（按钮 +0.5s），负 = 延后。落到字幕文件时取反号，
+     * 因为 [shiftSubtitleTimestamps] 的参数是"原时间戳加多少"。
      * 还没有原始字节时（仅挂了 115 官方字幕），先把官方字幕下载到本地作为基准，
      * 之后官方字幕与在线搜索字幕走同一套"本地副本 + 平移"链路。
      */
@@ -3329,6 +4130,8 @@ fun PlayerScreen(
         scope.launch {
             try {
                 if (onlineSubOriginal == null) {
+                    // 把官方字幕转成本地副本后，这一路归用户显式选择：后续不自动恢复缓存里的在线字幕
+                    subChoiceExplicit = true
                     val first = subtitles.firstOrNull() ?: run {
                         toast("当前没有可微调的字幕")
                         return@launch
@@ -3336,8 +4139,11 @@ fun PlayerScreen(
                     val bytes = withContext(Dispatchers.IO) {
                         downloadSubtitleBytes(container.okHttpClient, first.url)
                     }
-                    // 编码归一，与在线/本地外挂字幕同一条链路（官方 srt 也可能是 GBK）
-                    onlineSubOriginal = normalizeSubtitleEncoding(bytes)
+                    // 编码归一，与在线/本地外挂字幕同一条链路（官方 srt 也可能是 GBK）。
+                    // 同上：放 IO，别让首次微调时的大字幕解码卡主线程。
+                    onlineSubOriginal = withContext(Dispatchers.IO) {
+                        normalizeSubtitleEncoding(bytes)
+                    }
                     onlineSubCfg = first
                     onlineSubExt = if (first.mime == "text/vtt") "vtt" else "srt"
                     subOrigin = SubOrigin.OFFICIAL
@@ -3346,11 +4152,14 @@ fun PlayerScreen(
                     subtitles = emptyList()
                 }
                 subsEnabled = true
+                // 字幕崩溃自愈可能把这一路整体关掉；用户主动点微调就是明确要字幕，这里补回来
+                useSubs = true
                 scope.launch { container.playerPrefs.setSubtitlesEnabled(true) }
                 subOffsetMs = (subOffsetMs + deltaMs).coerceIn(-600000L, 600000L)
                 val original = onlineSubOriginal ?: return@launch
                 val shifted = withContext(Dispatchers.IO) {
-                    shiftSubtitleTimestamps(original, subOffsetMs)
+                    // 取反：subOffsetMs 正 = 提前 = 原时间戳减掉这么多
+                    shiftSubtitleTimestamps(original, -subOffsetMs)
                 }
                 val dir = java.io.File(context.cacheDir, "online_subs").apply { mkdirs() }
                 val file = java.io.File(dir, "sub_${System.currentTimeMillis()}.${onlineSubExt}")
@@ -3359,10 +4168,8 @@ fun PlayerScreen(
                     (onlineSubCfg ?: SubtitleCfg("", mimeForSubtitleExt(onlineSubExt), null, null))
                         .copy(url = android.net.Uri.fromFile(file).toString()),
                 )
-                rebuildCurrentMedia()
-                setIndicator(
-                    "字幕偏移 " + (if (subOffsetMs >= 0) "+" else "") + subOffsetMs / 1000.0 + "s",
-                )
+                rebuildSubtitleSeamless()
+                setIndicator(subOffsetLabel())
             } catch (e: Exception) {
                 // 同上：调字幕失败不该把播放界面换成报错页
                 toast("字幕调整失败：${e.message}")
@@ -3426,11 +4233,24 @@ fun PlayerScreen(
     val currentPlayer by rememberUpdatedState(player)
 
     /**
-     * 双击三区配置（左右步长 = 设置页的"快进/快退秒数"）。
+     * 双击三区配置：三个区域的动作来自设置页（左/中/右各选一个），
+     * 快退/快进的步长 = 设置页的"双击快进/快退秒数"。
      * 普通模式与 VR 模式共用同一份：VR 下双击也要能快退/暂停/快进，且行为与普通模式一致。
      */
-    val doubleTapConfig = remember(prefs.seekSeconds) {
-        DoubleTapConfig(leftSeconds = prefs.seekSeconds, rightSeconds = prefs.seekSeconds)
+    val doubleTapConfig = remember(
+        prefs.seekSeconds,
+        prefs.doubleTapLeft,
+        prefs.doubleTapMiddle,
+        prefs.doubleTapRight,
+    ) {
+        DoubleTapConfig(
+            leftAction = prefs.doubleTapLeft,
+            middleAction = prefs.doubleTapMiddle,
+            rightAction = prefs.doubleTapRight,
+            leftSeconds = prefs.seekSeconds,
+            middleSeconds = prefs.seekSeconds,
+            rightSeconds = prefs.seekSeconds,
+        )
     }
 
     @Composable
@@ -3645,7 +4465,8 @@ fun PlayerScreen(
                     if (danmuActive) {
                         DanmakuOverlay(
                             comments = danmuComments,
-                            startPosMs = positionMs,
+                            // 直接问播放器，别读 positionMs：那会让弹幕层每 250ms 重组一轮
+                            startPosMs = { player.currentPosition.coerceAtLeast(0L) },
                             playing = isPlaying && !rebuffering,
                             speed = currentSpeed,
                             viewRef = danmuViewRef,
@@ -3758,7 +4579,11 @@ fun PlayerScreen(
                     seekPreviewBoost = boosting
                 },
                 onSeekCommit = { target ->
-                    player.seekTo(target)
+                    if (player.isCurrentMediaItemSeekable) {
+                        seekToWithCacheHint(target)
+                    } else {
+                        notifySeekUnsupported()
+                    }
                     seekPreviewTarget = null
                 },
                 onSeekPreviewCancel = { seekPreviewTarget = null },
@@ -4321,9 +5146,9 @@ fun PlayerScreen(
                         )
                     }
                     InteractiveSeekBar(
-                        positionMs = positionMs,
-                        durationMs = durationMs,
-                        bufferedMs = bufferedMs,
+                        position = positionState,
+                        duration = durationState,
+                        buffered = bufferedState,
                         cachedRangesMs = prefetchState.rangesMs,
                         onSeekStart = {
                             // 拖拽期间冻结进度轮询，并暂停 4 秒自动淡出倒计时
@@ -4332,10 +5157,16 @@ fun PlayerScreen(
                         },
                         onSeekFinished = { target ->
                             // 抬手才提交唯一一次 seekTo，随后重新开始 4 秒倒计时
-                            player.seekTo(target)
-                            positionMs = target
-                            isDraggingSeek = false
-                            pulseControlRow()
+                            if (!player.isCurrentMediaItemSeekable) {
+                                notifySeekUnsupported()
+                                isDraggingSeek = false
+                                pulseControlRow()
+                            } else {
+                                seekToWithCacheHint(target)
+                                positionMs = target
+                                isDraggingSeek = false
+                                pulseControlRow()
+                            }
                         },
                         modifier = Modifier
                             .fillMaxWidth()
@@ -4484,14 +5315,79 @@ fun PlayerScreen(
                                         }
                                     }
                                 }
+                                // 字幕图标四态：关(斜线/半透) / 115官方(白) /
+                                // 外挂在线(白+蓝点) / 开着但没字幕(灰+感叹号角标)。
+                                val subtitleIconState = when {
+                                    !subsEnabled -> SubtitleIconState.OFF
+                                    !useSubs -> SubtitleIconState.NONE
+                                    subtitles.isNotEmpty() ||
+                                        (onlineSubs.isNotEmpty() && subOrigin == SubOrigin.OFFICIAL) ->
+                                        SubtitleIconState.OFFICIAL
+                                    onlineSubs.isNotEmpty() -> SubtitleIconState.EXTERNAL
+                                    else -> SubtitleIconState.NONE
+                                }
+                                @Composable
+                                fun SubtitleIcon() {
+                                    Box {
+                                        when (subtitleIconState) {
+                                            SubtitleIconState.OFF -> Icon(
+                                                Icons.Outlined.SubtitlesOff,
+                                                "字幕已关闭",
+                                                tint = Color.White.copy(alpha = 0.55f),
+                                            )
+                                            SubtitleIconState.OFFICIAL -> Icon(
+                                                Icons.Outlined.Subtitles,
+                                                "115 官方字幕",
+                                                tint = Color.White,
+                                            )
+                                            SubtitleIconState.EXTERNAL -> {
+                                                Icon(
+                                                    Icons.Outlined.Subtitles,
+                                                    "在线/外挂字幕",
+                                                    tint = Color.White,
+                                                )
+                                                // 右上角蓝点 = 不是 115 原生那一路
+                                                Box(
+                                                    Modifier
+                                                        .align(Alignment.TopEnd)
+                                                        .size(8.dp)
+                                                        .background(Color(0xFF4FC3F7), CircleShape),
+                                                )
+                                            }
+                                            SubtitleIconState.NONE -> {
+                                                Icon(
+                                                    Icons.Outlined.Subtitles,
+                                                    "字幕已开启但没有字幕文件",
+                                                    tint = Color.White.copy(alpha = 0.55f),
+                                                )
+                                                // 右下角感叹号 = 开关开着，只是没内容可显示
+                                                Box(
+                                                    Modifier
+                                                        .align(Alignment.BottomEnd)
+                                                        .size(11.dp)
+                                                        .background(Color(0xFFFF8A65), CircleShape),
+                                                    contentAlignment = Alignment.Center,
+                                                ) {
+                                                    Text(
+                                                        "!",
+                                                        color = Color.Black,
+                                                        fontSize = 8.sp,
+                                                        fontWeight = FontWeight.Bold,
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                                 // 字幕：当前来源 / 加载本地字幕 / 搜索在线字幕 / 显示开关 / 时间轴微调
                                 Box {
-                                    IconButton(onClick = { subsMenuOpen = true }) {
-                                        Icon(
-                                            if (subsEnabled) Icons.Outlined.Subtitles else Icons.Outlined.SubtitlesOff,
-                                            "字幕",
-                                            tint = Color.White,
-                                        )
+                                    IconButton(onClick = {
+                                        subsMenuOpen = true
+                                        // 打开前先续命一次：万一上一轮倒计时正卡在切帧间隙，
+                                        // 这里立刻把控制排点亮，避免菜单刚弹出就被旧定时器带走。
+                                        pulseControlRow()
+                                    }) {
+                                        SubtitleIcon()
                                     }
                                     DropdownMenu(expanded = subsMenuOpen, onDismissRequest = { subsMenuOpen = false }) {
                                         // 当前挂在播放器上的是哪一路字幕（纯信息行，不做成菜单项：
@@ -4505,6 +5401,11 @@ fun PlayerScreen(
                                             Text(
                                                 currentSubDesc + if (subsEnabled) "" else "（显示已关闭）",
                                                 style = MaterialTheme.typography.bodyMedium,
+                                                // 文案在第一次点 ±0.5s 后会从「115 官方字幕」变成
+                                                // 「本地字幕副本 · 长文件名」。不锁一行的话文案换行会把
+                                                // 整个贴底菜单顶高，±0.5s 的落点同样会漂。
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
                                             )
                                         }
                                         HorizontalDivider()
@@ -4535,24 +5436,32 @@ fun PlayerScreen(
                                                 setSubsEnabled(!subsEnabled)
                                             },
                                         )
-                                        if (onlineSubs.isNotEmpty()) {
-                                            DropdownMenuItem(
-                                                text = { Text("卸下外挂字幕，还原 115 官方") },
-                                                onClick = {
-                                                    subsMenuOpen = false
-                                                    restoreOfficialSubs()
-                                                },
-                                            )
-                                        }
+                                        // 🚨 这一行必须常驻（无外挂时灰显）：点第一次 ±0.5s 会把官方字幕
+                                        // 转成"外挂本地副本"，onlineSubs 从空变非空。若这时才插入这一行，
+                                        // 贴底锚定的菜单会瞬间长高一行、把 ±0.5s 顶走，连续点第二下就点空/点错
+                                        // —— 这正是上次"归零行常驻"之后仍然「微调失效」的残留原因。
+                                        DropdownMenuItem(
+                                            text = { Text("卸下外挂字幕，还原 115 官方") },
+                                            onClick = {
+                                                subsMenuOpen = false
+                                                restoreOfficialSubs()
+                                            },
+                                            enabled = onlineSubs.isNotEmpty(),
+                                        )
                                         HorizontalDivider()
-                                        // 时间轴微调：整行点击不关闭菜单，方便连续点按 ±0.5s 找准对齐点
+                                        // 时间轴微调：整行点击不关闭菜单，方便连续点按 ±0.5s 找准对齐点。
+                                        // 这一行的宽度/位置必须恒定：菜单底部对齐锚点，增删行或加宽都会让
+                                        // ±0.5s 挪位置，连续点第二下就会点空/点到别的项（11-21 实测踩到）。
                                         DropdownMenuItem(
                                             text = {
                                                 Row(verticalAlignment = Alignment.CenterVertically) {
                                                     Text(
-                                                        if (subOffsetMs == 0L) "时间轴微调"
-                                                        else "偏移 " + (if (subOffsetMs > 0) "+" else "") +
-                                                            subOffsetMs / 1000.0 + "s",
+                                                        subOffsetLabel(),
+                                                        // 固定宽度：文案从「时间轴微调」变「字幕提前 10.0s」
+                                                        // 时菜单不能跟着变宽，否则贴底锚点下 ±0.5s 会横移。
+                                                        modifier = Modifier.width(120.dp),
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis,
                                                     )
                                                     Spacer(Modifier.weight(1f))
                                                     TextButton(onClick = { applySubOffset(-500L) }) {
@@ -4566,12 +5475,13 @@ fun PlayerScreen(
                                             onClick = {},
                                             enabled = onlineSubOriginal != null || subtitles.isNotEmpty(),
                                         )
-                                        if (subOffsetMs != 0L) {
-                                            DropdownMenuItem(
-                                                text = { Text("偏移归零") },
-                                                onClick = { applySubOffset(-subOffsetMs) },
-                                            )
-                                        }
+                                        // 「归零」常驻（无偏移时灰显）：只改 enabled、不增删这一行，
+                                        // 这样菜单高度恒定，上面那一行的位置就不会在点击后跳动。
+                                        DropdownMenuItem(
+                                            text = { Text("偏移归零") },
+                                            onClick = { applySubOffset(-subOffsetMs) },
+                                            enabled = subOffsetMs != 0L,
+                                        )
                                     }
                                 }
                                 // 弹幕（实验室）：点开贴底的弹幕面板 —— 显示开关、重新匹配、
@@ -4642,9 +5552,9 @@ fun PlayerScreen(
                 modifier = Modifier.align(Alignment.BottomCenter),
             ) {
                 MiniProgressBar(
-                    positionMs = positionMs,
-                    durationMs = durationMs,
-                    bufferedMs = bufferedMs,
+                    position = positionState,
+                    duration = durationState,
+                    buffered = bufferedState,
                     cachedRangesMs = prefetchState.rangesMs,
                 )
             }
@@ -4671,11 +5581,148 @@ fun PlayerScreen(
         }
     }
 
+    /**
+     * 投屏遥控层 + 配套的返回拦截 / 遥控字幕搜索。
+     *
+     * ★ 必须能在 loading 闸门之前调用：「投屏中」浮标与通知都是 `remoteIntent()` 新建本页，
+     *   而 loading 要等整条**本地播放**链路（videoPlay → 字幕 → 历史 → downUrl → prepare）
+     *   跑完才置 false，实测几秒；可那些结果投屏态根本不会被播放（见
+     *   `player.playWhenReady = !CastSession.isActive()`）。遥控界面只依赖 CastSession 的
+     *   进程级状态，组合时立即可读，没有任何理由等本地加载 —— 这是"点遥控器先转圈"的真因。
+     *
+     * 同一函数在两处调用：闸门之前（投屏态只出遥控层）和主 Box 末尾（正常态盖住画面）。
+     */
+    @Composable
+    fun castRemoteLayer() {
+        AnimatedVisibility(
+            visible = castCasting || castConnecting,
+            enter = fadeIn(tween(220)),
+            exit = fadeOut(tween(180)),
+        ) {
+            CastRemoteScreen(
+                deviceName = when (val s = castState) {
+                    is CastUiState.Casting -> s.device.name
+                    is CastUiState.Connecting -> s.device.name
+                    else -> ""
+                },
+                title = data?.fileName ?: currentName,
+                playing = (castState as? CastUiState.Casting)?.playing ?: false,
+                connecting = castConnecting,
+                // 画质/解码/字幕这些"扩展"要电视端拿 pick_code 自己去 115 取：本地文件
+                // 没有 pick_code（见 startCasting），面板上就别摆出注定失败的那几个键
+                supportsExtras = CastSession.device?.target == CastTarget.PadTv &&
+                    currentPickCode.isNotEmpty(),
+                // 本地投屏时电视端要等中转喂够元数据才报得出时长，那之前进度条会禁用 ——
+                // 这个文件的时长本地播放器早就解析好了，先拿它兜底，进度就能拖
+                fallbackDurationMs = if (localUri != null) durationMs else 0L,
+                // 面板上的「退/进」跟随设置里的双击步长，同一个手势在本地与投屏上结果一致
+                seekStepMs = prefs.seekSeconds * 1000L,
+                onTogglePlay = {
+                    val s = castState
+                    if (s is CastUiState.Casting) {
+                        scope.launch { CastSession.setPlaying(!s.playing) }
+                    }
+                },
+                onStop = {
+                    scope.launch {
+                        val srcPick = CastSession.sourcePickCode
+                        val srcLocal = CastSession.sourceLocalUri
+                        val pos = CastSession.stopAndPosition(context.applicationContext)
+                        // 还在同一部片上才把本地接回电视的进度；换过片就别乱跳。
+                        // 本地源没有 pick_code —— 用 uri 认（见 CastSession.sourceLocalUri）
+                        val sameSource = if (srcLocal != null) {
+                            srcLocal == localUri
+                        } else {
+                            srcPick.isNotEmpty() && srcPick == currentPickCode
+                        }
+                        if (sameSource) {
+                            val target = pos ?: CastSession.lastPositionMs
+                            if (target > 0) {
+                                val dur = player.duration
+                                if (dur > 0) {
+                                    player.seekTo(target.coerceAtMost((dur - 1000).coerceAtLeast(0)))
+                                } else {
+                                    player.seekTo(target)
+                                }
+                            }
+                            player.play()
+                        }
+                        toast("已停止投屏")
+                    }
+                },
+                onSeek = { ms -> scope.launch { CastSession.seekTo(ms) } },
+                onSpeed = { s -> scope.launch { CastSession.setSpeed(s) } },
+                onVolumeDown = { scope.launch { CastSession.volumeDown() } },
+                onVolumeUp = { scope.launch { CastSession.volumeUp() } },
+                // 解码方式与播放器：改的是电视端的播放行为（软解能救硬解花屏的片；
+                // "电视自带播放器"是内置播放器放不了时的兜底，代价是遥控会失效）
+                onDecode = { m -> scope.launch { CastSession.setDecode(m) } },
+                onPlayer = { m -> scope.launch { CastSession.setPlayer(m) } },
+                // 画质与字幕：与电视端画质面板/字幕键同一条路径；搜索字幕由这里代下载后推给电视
+                onQuality = { def -> scope.launch { CastSession.setQuality(def) } },
+                onSubtitle = { on -> scope.launch { CastSession.setSubtitle(on) } },
+                onSearchSubtitle = { castSubSearchOpen = true },
+            )
+        }
+        // 投屏中按返回：先交代一句"投屏没停"，再退出——通知栏里有回到遥控器的入口
+        BackHandler(enabled = castCasting || castConnecting) {
+            toast("投屏继续；通知栏里可回到遥控器")
+            onBack()
+        }
+        // 遥控界面的在线字幕搜索：结果下载后不走本地挂载，base64 推给电视端落盘加载
+        if (castSubSearchOpen) {
+            SubtitleSearchDialog(
+                client = container.okHttpClient,
+                api = container.openApi,
+                videoDurationMs = durationMs,
+                initialKeyword = (data?.fileName ?: currentName).substringBefore('.').ifBlank { currentName },
+                uploadTargetCid = null,
+                uploadBaseName = (data?.fileName ?: currentName).substringBeforeLast('.'),
+                onLoad = { cfg, bytes, ext ->
+                    castSubSearchOpen = false
+                    val castPickCode = currentPickCode
+                    scope.launch {
+                        val data = withContext(Dispatchers.IO) {
+                            // 与本地挂载同一套 GBK→UTF-8 归一：电视端按 UTF-8 解
+                            val normalized = normalizeSubtitleEncoding(bytes)
+                            // 投屏搜到的字幕也进同一份缓存：以后在本机看同一视频可直接恢复
+                            if (castPickCode.isNotBlank()) {
+                                runCatching {
+                                    container.subtitleCache.put(castPickCode, cfg, normalized, ext)
+                                }
+                            }
+                            normalized
+                        }
+                        val ok = CastSession.pushSubtitle(cfg.title, cfg.mime, data)
+                        toast(if (ok) "已推送给电视加载" else "推送失败（电视端失联？）")
+                    }
+                },
+                onDismiss = { castSubSearchOpen = false },
+            )
+        }
+    }
+
     if (loading) {
-        Box(
-            Modifier.fillMaxSize().background(Color.Black),
-            contentAlignment = Alignment.Center,
-        ) { CircularProgressIndicator(color = Color.White) }
+        // ★ 投屏态不画转圈：整条本地加载都是给"本地播放"用的，此刻平板只是遥控器。
+        //   先组合遥控层再 return，点进来立刻见遥控器，不再空等几秒。
+        if (castCasting || castConnecting) {
+            castRemoteLayer()
+        } else if (heroPosterActive) {
+            // 文件页飞行进来的：加载期就摆着刚飞到位的那张海报（同一图源、同一 16:9 落点、同一圆角），
+            // 不再切成黑底居中大转圈；小徽标延迟出现，起播快时整段无圈
+            PlayerHeroPlaceholder(
+                model = heroModel,
+                fileName = currentName,
+                showBadge = heroBadge,
+                modifier = Modifier.fillMaxSize(),
+                bitmap = heroHandoffBitmap,
+            )
+        } else {
+            Box(
+                Modifier.fillMaxSize().background(Color.Black),
+                contentAlignment = Alignment.Center,
+            ) { CircularProgressIndicator(color = Color.White) }
+        }
         return
     }
     if (error != null) {
@@ -4685,7 +5732,15 @@ fun PlayerScreen(
         ) {
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                 Text(error!!, color = Color.White)
-                TextButton(onClick = onBack) { Text("返回", color = Color.White) }
+                Row {
+                    TextButton(onClick = {
+                        // 重试：清掉错误态、回到全屏加载，让主加载链路整条重跑
+                        error = null
+                        loading = true
+                        reloadToken++
+                    }) { Text("重试", color = Color.White) }
+                    TextButton(onClick = onBack) { Text("返回", color = Color.White) }
+                }
             }
         }
         return
@@ -4889,7 +5944,7 @@ fun PlayerScreen(
                         )
                         Spacer(Modifier.height(8.dp))
                         LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            itemsIndexed(playQueue) { i, entry ->
+                            itemsIndexed(playQueue, key = { i, _ -> queueKeys[i] }) { i, entry ->
                                 val isCurrent = i == currentIndex
                                 Surface(
                                     color = if (isCurrent) MaterialTheme.colorScheme.primary.copy(alpha = 0.22f)
@@ -4932,6 +5987,23 @@ fun PlayerScreen(
         }
     }
 
+        // 首帧还没出来：继续盖着飞行幕落下的那张海报（与加载页同一张、同一落点），
+        // 首帧到了淡出 —— 加载页 → 播放器（视频面）之间不出黑帧，也不把居中转圈硬切出来
+        AnimatedVisibility(
+            visible = heroPosterActive,
+            enter = fadeIn(tween(160)),
+            exit = fadeOut(tween(280)),
+            modifier = Modifier.matchParentSize(),
+        ) {
+            PlayerHeroPlaceholder(
+                model = heroModel,
+                fileName = currentName,
+                showBadge = heroBadge,
+                modifier = Modifier.fillMaxSize(),
+                bitmap = heroHandoffBitmap,
+            )
+        }
+
         // ---- 续播提示：打开播过的片时浮出「从头开始」，几秒后自动淡出 ----
         // 不点就保持从上次位置继续；放在播放列表抽屉之前，抽屉打开时盖在它上面
         FadePresence(
@@ -4963,7 +6035,7 @@ fun PlayerScreen(
                     Spacer(Modifier.width(8.dp))
                     TextButton(
                         onClick = {
-                            player.seekTo(0L)
+                            seekToWithCacheHint(0L)
                             player.play()
                             positionMs = 0L
                             resumePromptMs = null
@@ -5026,7 +6098,7 @@ fun PlayerScreen(
                     }
                     HorizontalDivider(color = Color.White.copy(alpha = 0.15f))
                     LazyColumn(Modifier.fillMaxSize(), state = playlistListState) {
-                        itemsIndexed(playQueue) { i, entry ->
+                        itemsIndexed(playQueue, key = { i, _ -> queueKeys[i] }) { i, entry ->
                             SwipeToDeleteRow(
                                 modifier = Modifier.fillMaxWidth(),
                                 onDelete = { deletePlaylistItem(i) },
@@ -5087,91 +6159,11 @@ fun PlayerScreen(
                 }
             }
         }
-        // 投屏中的整屏遥控界面：盖住暂停的本地画面，把平板变成一台遥控器。
-        // 放在主 Box 的最后发射——视频面、标题栏、各种提示都被它盖住；只有 dialog（独立窗口）在它之上。
-        AnimatedVisibility(
-            visible = castCasting || castConnecting,
-            enter = fadeIn(tween(220)),
-            exit = fadeOut(tween(180)),
-        ) {
-            CastRemoteScreen(
-                deviceName = when (val s = castState) {
-                    is CastUiState.Casting -> s.device.name
-                    is CastUiState.Connecting -> s.device.name
-                    else -> ""
-                },
-                title = data?.fileName ?: currentName,
-                playing = (castState as? CastUiState.Casting)?.playing ?: false,
-                connecting = castConnecting,
-                supportsExtras = CastSession.device?.target == CastTarget.PadTv,
-                onTogglePlay = {
-                    val s = castState
-                    if (s is CastUiState.Casting) {
-                        scope.launch { CastSession.setPlaying(!s.playing) }
-                    }
-                },
-                onStop = {
-                    scope.launch {
-                        val srcPick = CastSession.sourcePickCode
-                        val pos = CastSession.stopAndPosition(context.applicationContext)
-                        // 还在同一部片上才把本地接回电视的进度；换过片就别乱跳
-                        if (srcPick.isNotEmpty() && srcPick == currentPickCode) {
-                            val target = pos ?: CastSession.lastPositionMs
-                            if (target > 0) {
-                                val dur = player.duration
-                                if (dur > 0) {
-                                    player.seekTo(target.coerceAtMost((dur - 1000).coerceAtLeast(0)))
-                                } else {
-                                    player.seekTo(target)
-                                }
-                            }
-                            player.play()
-                        }
-                        toast("已停止投屏")
-                    }
-                },
-                onSeek = { ms -> scope.launch { CastSession.seekTo(ms) } },
-                onSpeed = { s -> scope.launch { CastSession.setSpeed(s) } },
-                onVolumeDown = { scope.launch { CastSession.volumeDown() } },
-                onVolumeUp = { scope.launch { CastSession.volumeUp() } },
-                // 解码方式与播放器：改的是电视端的播放行为（软解能救硬解花屏的片；
-                // "电视自带播放器"是内置播放器放不了时的兜底，代价是遥控会失效）
-                onDecode = { m -> scope.launch { CastSession.setDecode(m) } },
-                onPlayer = { m -> scope.launch { CastSession.setPlayer(m) } },
-                // 画质与字幕：与电视端画质面板/字幕键同一条路径；搜索字幕由这里代下载后推给电视
-                onQuality = { def -> scope.launch { CastSession.setQuality(def) } },
-                onSubtitle = { on -> scope.launch { CastSession.setSubtitle(on) } },
-                onSearchSubtitle = { castSubSearchOpen = true },
-            )
-        }
+        // 投屏遥控层见 castRemoteLayer()：这里保留一次调用，让它在主 Box 最后发射盖住画面
+        castRemoteLayer()
     }
 
-    // 投屏中按返回：先交代一句"投屏没停"，再退出——通知栏里有回到遥控器的入口
-    BackHandler(enabled = castCasting || castConnecting) {
-        toast("投屏继续；通知栏里可回到遥控器")
-        onBack()
-    }
-
-    // 遥控界面的在线字幕搜索：结果下载后不走本地挂载，base64 推给电视端落盘加载
-    if (castSubSearchOpen) {
-        SubtitleSearchDialog(
-            client = container.okHttpClient,
-            api = container.openApi,
-            videoDurationMs = durationMs,
-            initialKeyword = (data?.fileName ?: currentName).substringBefore('.').ifBlank { currentName },
-            uploadTargetCid = null,
-            uploadBaseName = (data?.fileName ?: currentName).substringBeforeLast('.'),
-            onLoad = { cfg, bytes, _ ->
-                castSubSearchOpen = false
-                scope.launch {
-                    // 与本地挂载同一套 GBK→UTF-8 归一：电视端按 UTF-8 解
-                    val ok = CastSession.pushSubtitle(cfg.title, cfg.mime, normalizeSubtitleEncoding(bytes))
-                    toast(if (ok) "已推送给电视加载" else "推送失败（电视端失联？）")
-                }
-            },
-            onDismiss = { castSubSearchOpen = false },
-        )
-    }
+    // 返回拦截与遥控字幕搜索已并入 castRemoteLayer()，投屏态在 loading 闸门之前也能用
 
     if (showSubSearch) {
         SubtitleSearchDialog(

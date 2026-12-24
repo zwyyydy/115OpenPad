@@ -17,8 +17,18 @@ android {
         minSdk = 26
         targetSdk = 35
         // 这里的版本号 = 本次要发布的版本（发版提交在 release 线上做，见 tools/release_notes）
-        versionCode = 9
-        versionName = "0.8.0"
+        versionCode = 10
+        versionName = "0.9.0"
+        // 32 位 ABI（armeabi-v7a/x86）全链砍掉：splits 只出 64 位拆分包，
+        // 这里管 universal——include 列表不约束 universal，没这行它照样四套全带。
+        ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
+        /**
+         * 只保留中/英两套 locale 资源。
+         *
+         * App 只有中文界面，但 AndroidX / Compose 自带的翻译（数十种语言）会整包打进来 ——
+         * 关掉后 release 包能小一点，系统组件（日期选择、权限弹窗）仍有中英文可用。
+         */
+        resourceConfigurations += listOf("zh", "en")
     }
 
     signingConfigs {
@@ -36,21 +46,23 @@ android {
             )
             signingConfig = signingConfigs.getByName("debug")
         }
-        // 从源码直接装的 debug 包在「关于」里带 -dev 后缀（0.8.0-dev）：master 的版本号只在
+        // 从源码直接装的 debug 包在「关于」里带 -dev 后缀（0.9.0-dev）：master 的版本号只在
         // 发版时前进，不加后缀的话"开发版"和"已发布的同名版本"在界面上完全分不出来，
         // 装机后看着像"没更新"。发布用的包在 release 线上构建、不受这里影响。
         debug {
             versionNameSuffix = "-dev"
         }
     }
-    // 按 ABI 拆包。QuickJS 带四套 native 库，release 里每套约 4MB；
-    // universal 包保留一份（模拟器/老设备兜底），正式分发优先用 arm64 那个。
+    // 按 ABI 拆包。QuickJS 每套 native 库约 4MB；2026-11-09 砍掉 32 位的
+    // armeabi-v7a/x86（现有设备全 64 位：平板/手机/电视/投影 arm64、MEmu x86_64），
+    // universal 兜底只含这两个 64 位 ABI——纯 32 位老设备从此没有可跑的包。
+    // 正式分发优先用 arm64 那个。
     // 注意：debug 也会拆，装机时用 app-universal-debug.apk（或对应 ABI 的那个）。
     splits {
         abi {
             isEnable = true
             reset()
-            include("armeabi-v7a", "arm64-v8a", "x86", "x86_64")
+            include("arm64-v8a", "x86_64")
             isUniversalApk = true
         }
     }
@@ -127,6 +139,8 @@ dependencies {
     implementation("io.coil-kt:coil-compose:2.7.0")
     implementation("androidx.media3:media3-exoplayer:1.4.1")
     implementation("androidx.media3:media3-exoplayer-hls:1.4.1")
+    // 网页外链播放要按请求走代理（DefaultHttpDataSource 用的是 HttpURLConnection，设不了代理）
+    implementation("androidx.media3:media3-datasource-okhttp:1.4.1")
     implementation("androidx.media3:media3-ui:1.4.1")
     implementation("com.google.zxing:core:3.5.3")
 

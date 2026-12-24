@@ -16,9 +16,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
-import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -26,6 +24,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import com.open115.pad.ui.theme.liquidGlass
 
 /**
  * 媒体库这条线的**玻璃卡**：库列表 / 扫描记录 / 观影历史三个页面共用同一套外观。
@@ -57,7 +56,7 @@ fun GlassCard(
     onClick: (() -> Unit)? = null,
     onLongClick: (() -> Unit)? = null,
     elevation: Dp = 14.dp,
-    shape: RoundedCornerShape = RoundedCornerShape(18.dp),
+    shape: RoundedCornerShape = RoundedCornerShape(16.dp),
     dimmed: Boolean = false,
     highlighted: Boolean = false,
     content: @Composable () -> Unit,
@@ -84,34 +83,31 @@ fun GlassCard(
                 scaleY = scale
                 alpha = if (dimmed) 0.35f else 1f
             }
-            .shadow(
+            .liquidGlass(
+                shape = shape,
                 elevation = elevation,
-                shape = shape,
-                spotColor = accent.copy(alpha = 0.55f),
-                ambientColor = accent.copy(alpha = 0.30f),
+                tint = when {
+                    highlighted -> accent.copy(alpha = 0.20f)
+                    pressed -> accent.copy(alpha = 0.10f)
+                    else -> null
+                },
             )
-            .clip(shape)
-            // 填充要整块均匀：早先 0.10 → 0.035 的竖向渐隐压在近全黑的媒体库底上，
-            // 上沿还看得出是卡片、往下淡得跟背景一样，整张卡就散成"上面一道亮边 + 下面一块方角暗斑"。
-            // 两端收窄后四边圆角都在，一眼是一块圆角面板。
-            .background(
-                Brush.verticalGradient(
-                    listOf(Color.White.copy(alpha = 0.12f), Color.White.copy(alpha = 0.085f)),
-                ),
-            )
-            .border(
-                width = if (highlighted || pressed) 2.dp else 1.dp,
-                brush = Brush.verticalGradient(
-                    if (highlighted) {
-                        listOf(accent.copy(alpha = 0.85f), accent.copy(alpha = 0.40f))
-                    } else if (pressed) {
-                        listOf(accent.copy(alpha = 0.60f), accent.copy(alpha = 0.18f))
-                    } else {
-                        // 底边描边别虚到底：下缘是"这块暗斑有没有圆角"的唯一线索
-                        listOf(Color.White.copy(alpha = 0.28f), Color.White.copy(alpha = 0.11f))
-                    },
-                ),
-                shape = shape,
+            .then(
+                if (highlighted || pressed) {
+                    Modifier.border(
+                        width = 2.dp,
+                        brush = Brush.verticalGradient(
+                            if (highlighted) {
+                                listOf(accent.copy(alpha = 0.85f), accent.copy(alpha = 0.40f))
+                            } else {
+                                listOf(accent.copy(alpha = 0.60f), accent.copy(alpha = 0.18f))
+                            },
+                        ),
+                        shape = shape,
+                    )
+                } else {
+                    Modifier
+                },
             )
             .then(clickable),
     ) { content() }

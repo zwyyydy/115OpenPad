@@ -1,5 +1,7 @@
 package com.open115.pad.ui.more
 
+import com.open115.pad.ui.theme.LiquidTopBar
+
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -66,7 +68,7 @@ fun MoreScreen(
     onOpen: (String) -> Unit,
 ) {
     Column(Modifier.fillMaxSize()) {
-        TopAppBar(title = { Text("更多") })
+        LiquidTopBar(title = { Text("更多") })
         LazyColumn(
             Modifier.fillMaxSize(),
             contentPadding = PaddingValues(16.dp),
@@ -82,7 +84,7 @@ fun MoreScreen(
                             Box(
                                 Modifier
                                     .size(40.dp)
-                                    .clip(RoundedCornerShape(10.dp))
+                                    .clip(RoundedCornerShape(12.dp))
                                     .background(AppColors.BlueBg),
                                 contentAlignment = Alignment.Center,
                             ) {

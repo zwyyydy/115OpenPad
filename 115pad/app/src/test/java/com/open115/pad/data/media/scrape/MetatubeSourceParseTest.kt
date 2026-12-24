@@ -18,7 +18,7 @@ class MetatubeSourceParseTest {
     fun search_mapsSnakeCaseFields() {
         val root = """
             [
-              {"id":"abc-123","number":"ABC-123","title":"サンプル作品","provider":"fanza",
+              {"id":"abc-123","number":"abc-123","title":"サンプル作品","provider":"fanza",
                "homepage":"https://www.dmm.co.jp/x","thumb_url":"https://pics.dmm.co.jp/t.jpg",
                "cover_url":"https://pics.dmm.co.jp/c.jpg","score":4.2,
                "actors":["演員甲","演員乙"],"release_date":"2024-06-07"},
@@ -31,7 +31,7 @@ class MetatubeSourceParseTest {
         assertEquals("metatube", c.sourceId)
         assertEquals("fanza:abc-123", c.id)
         assertEquals("サンプル作品", c.title)
-        assertEquals("ABC-123", c.number)
+        assertEquals("abc-123", c.number)
         assertEquals(2024, c.year)
         assertEquals("https://pics.dmm.co.jp/t.jpg", c.posterUrl)
         assertEquals(4.2, c.rating!!, 0.0001)
@@ -45,7 +45,7 @@ class MetatubeSourceParseTest {
     @Test
     fun info_mapsAllWritableFields() {
         val root = """
-            {"id":"abc-123","number":"ABC-123","title":"サンプル作品",
+            {"id":"abc-123","number":"abc-123","title":"サンプル作品",
              "summary":"あらすじ","provider":"fanza","homepage":"https://h",
              "director":"監督A、監督B","actors":["演員甲","演員乙"],
              "thumb_url":"https://t.jpg","big_thumb_url":"https://bt.jpg",
@@ -95,7 +95,7 @@ class MetatubeSourceParseTest {
     fun info_emptyStringBigCover_fallsBackToCover() {
         // FANZA 数字版实测：big_cover_url 是 "" 不是 null，elvis 挡不住空串
         val root = """
-            {"id":"abc00123","number":"ABC-123","title":"T","provider":"FANZA","homepage":"https://h",
+            {"id":"abc00123","number":"abc-123","title":"T","provider":"FANZA","homepage":"https://h",
              "big_cover_url":"","cover_url":"https://c.jpg","big_thumb_url":"","thumb_url":"https://t.jpg"}
         """.trimIndent()
         val m = source.parseInfoResponse(root, "FANZA", "abc00123", "回退", ScrapeKind.MOVIE)
@@ -107,7 +107,7 @@ class MetatubeSourceParseTest {
     fun search_envelopeShape_fromRealServer() {
         // 真服务器的形状：gin 层包 {"data": [...]} 信封（上报过"无法解析"就是漏了它）
         val root = """
-            {"data":[{"id":"abc00123","number":"ABC-123","title":"サンプル作品","provider":"FANZA",
+            {"data":[{"id":"abc00123","number":"abc-123","title":"サンプル作品","provider":"FANZA",
                "homepage":"https://h","thumb_url":"https://t.jpg","score":4.76,
                "actors":["演員甲"],"release_date":"2024-06-07T00:00:00Z"}]}
         """.trimIndent()
@@ -115,13 +115,13 @@ class MetatubeSourceParseTest {
         assertEquals(1, list.size)
         assertEquals("FANZA:abc00123", list[0].id)
         assertEquals(2024, list[0].year)
-        assertEquals("ABC-123", list[0].number)
+        assertEquals("abc-123", list[0].number)
     }
 
     @Test
     fun info_envelopeShape_fromRealServer() {
         val root = """
-            {"data":{"id":"abc00123","number":"ABC-123","title":"T","summary":"あらすじ",
+            {"data":{"id":"abc00123","number":"abc-123","title":"T","summary":"あらすじ",
               "provider":"FANZA","homepage":"https://h","actors":["演員甲"],
               "big_cover_url":"","cover_url":"https://c.jpg","preview_images":["https://p1.jpg"],
               "maker":"メーカー","genres":["ジャンル3"],"score":4.76,"runtime":163,

@@ -39,11 +39,18 @@
         android:name="android.permission.WRITE_EXTERNAL_STORAGE"
         android:maxSdkVersion="28" />
 
+    <!--
+      4K 高码率播放要同时装下样本缓冲、解码器与 UI：默认堆（常见 256/512MB）在
+      "图片缓存 + 4K 缓冲"叠加时会直接见底，ART 抛预分配的 OutOfMemoryError → 闪退。
+      这里申请大堆只是留余量，真正的占用仍由 PlayerMemory 的缓冲预算、
+      播放页让出图片缓存、以及 onTrimMemory 兜着（见 App115）。
+    -->
     <application
         android:name=".App115"
         android:allowBackup="true"
         android:icon="@mipmap/ic_launcher"
         android:label="@string/app_name"
+        android:largeHeap="true"
         android:networkSecurityConfig="@xml/network_security_config"
         android:supportsRtl="true"
         android:theme="@style/Theme.Open115">
@@ -75,6 +82,7 @@
                 mypad://download?url=<urlencoded>
                 pan115://download?url=<urlencoded>
               同时兼容把链接直接作为 path 的写法：mypad://download/<urlencoded>
+              另外 magnet: / ed2k: 链接也可通过第三方 App 的「分享到」纯文本送进来。
             -->
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
@@ -95,6 +103,17 @@
                 <data android:scheme="magnet" />
             </intent-filter>
 
+            <!--
+              可选：同样接管 ed2k: 隐式协议（电驴链接），点 ed2k 链接时出现在"打开方式"里。
+              链接形如 ed2k://|file|名字|大小|hash|/，MainActivity 把整条交给 LinkParser 识别后提交云下载。
+            -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="ed2k" />
+            </intent-filter>
+
             <!-- 系统"分享到"：接收其它 App 分享的纯文本（浏览器、社交软件等） -->
             <intent-filter>
                 <action android:name="android.intent.action.SEND" />
@@ -109,7 +128,7 @@
           ⚠️ 这两个 intent-filter 必须挂在 PlayerActivity，**不能挂 MainActivity**：
              MainActivity.extractDownloadUrl 对任何未识别的 VIEW 都 `return data.toString()`
              当成下载链接提交到云端离线下载，视频 Uri 会被误投进去。
-             现有 MainActivity 的 filter 只匹配 mypad:// / pan115:// / magnet: 和 SEND text/plain，
+             现有 MainActivity 的 filter 只匹配 mypad:// / pan115:// / magnet: / ed2k: 和 SEND text/plain，
              不会截走视频，所以那边不用改。
 
           不限定 scheme：content://（下载文件给的是这个）、file://、http(s):// 都能进来。
@@ -118,7 +137,6 @@
             android:name=".player.PlayerActivity"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden"
             android:exported="true"
-            android:supportsPictureInPicture="true"
             android:theme="@style/Theme.Open115.Player">
 
             <!-- 文件管理器 / 浏览器点开视频、音频 -->

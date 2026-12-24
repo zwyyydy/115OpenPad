@@ -4,6 +4,7 @@ import com.open115.pad.util.AppLog as Log
 import com.open115.pad.data.FileItem
 import com.open115.pad.data.ImageUrlResolver
 import com.open115.pad.data.OpenApi
+import com.open115.pad.data.PathNode
 import com.open115.pad.data.envData
 import com.open115.pad.data.envMsg
 import com.open115.pad.data.parseFilesResponse
@@ -88,12 +89,29 @@ data class SignalDirStatus(
 data class SignalInspection(
     val name: String,
     val dirs: List<SignalDirStatus>,
+    /** 库根比这批目录深时的具体建议（见 [rootLiftHint]），没有就是 null */
+    val hint: String? = null,
 ) {
     /** 需要同步的（在库内、但库里还没条目） */
     val pending: List<SignalDirStatus> get() = dirs.filter { it.inLibrary && !it.synced }
     val syncedCount: Int get() = dirs.count { it.synced }
     val outsideCount: Int get() = dirs.count { !it.inLibrary }
-    val allSynced: Boolean get() = dirs.isNotEmpty() && pending.isEmpty()
+
+    /**
+     * 全部落在库外 —— 刮削目录结构改过（多一层/少一层）时就是这个样子。
+     *
+     * 这种时候 [pending] 一定是空的（库外的不算待同步），**不能**据此说"已同步"：
+     * 早先的判据只看 pending，于是"5 个目录全在库外"也会得出"都已同步"，用户看一眼就放弃排查了。
+     */
+    val outsideOnly: Boolean get() = dirs.isNotEmpty() && outsideCount == dirs.size
+
+    /**
+     * ★ 必须**全部在库内**、且都已有条目才算"都已同步"。
+     *
+     * 只看 `pending.isEmpty()` 是不够的：库外目录不计入 pending，会让"一个都认不出"和
+     * "全都同步过"长得一样 —— 而这两种情况的下一步动作正好相反。
+     */
+    val allSynced: Boolean get() = dirs.isNotEmpty() && pending.isEmpty() && outsideCount == 0
 }
 
 internal val padSignalJson = Json { ignoreUnknownKeys = true }
@@ -137,7 +155,18 @@ internal fun normSignalPath(path: String): String = path.trim().trim('/', ' ')
  *   只比字符串的话，不带斜杠的库会整库匹配不上；即使匹配上，拿服务器那套写法去扫，
  *   写进 `dirPath` 的形式也会跟历史行不一致（同一目录出现两份索引）。
  */
-internal data class PathMatch(val library: MediaLibraryEntity, val path: String)
+internal data class PathMatch(
+    val library: MediaLibraryEntity,
+    val path: String,
+    /**
+     * 这条路径的 cid（**只有按目录名回落时才有**：那边是逐级下钻过来的，cid 已经在手里）。
+     *
+     * 带上它就不必再让 [PadSync.resolveDirCid] 从库根重新列一遍 —— 那条路的列举只取首页，
+     * 库根下几百个目录时同一个目标可能第一次认得出、第二次认不出（典型的"文件明明在，
+     * 界面说找不到"）。按完整路径认库时没有这个信息，留空。
+     */
+    val cid: String? = null,
+)
 
 /**
  * 按"去掉前导斜杠再比"的规则找**最长**匹配的库根（库根可能嵌套，
@@ -176,6 +205,74 @@ internal fun ancestorPaths(path: String, floor: String): List<String> {
         cur = cur.substringBeforeLast('/', "")
     }
     return out
+}
+
+/**
+ * 目录名像不像番号：`abc-123`、`ABC-301-C`。
+ * 只用于 [rootLiftHint] 把 `failed` / `2048` / `杂物目录` 这类杂物挡在外面。
+ */
+private val CODE_LIKE = Regex("""^[A-Za-z]{2,6}[-_]?\d{2,5}(?![0-9])""")
+
+/**
+ * 库根**比这批目录深**时，给出"把根路径改到哪一层"的具体建议（纯字符串判断，单测直接打）。
+ *
+ * 现场（用户报的）：媒体库「示例库」的根是 `下载根/刮削输出`，MDCx 改了新建规则后
+ * 输出变成 `下载根/<番号>` —— 正好落在库根的**上一级**。这批目录永远进不了这个库（回落也只能
+ * 命中 `刮削输出` 里的旧副本），界面上只剩"同步不了了"。用户真正要做的动作是把根路径上提一层，
+ * 所以提示里直接写出来，别让他从"不在库内"这四个字里猜。
+ *
+ * 判据：取每条库外路径的祖先里、**正好是某个库根的上一级**的目录当锚点，多数票胜出；
+ * 找不到（真的在别的树里、或者差得不止一层）就不猜 —— 只建议"往上提一层"，
+ * 因为那是改刮削结构之后最常见的形态，再往上提会把大片无关目录卷进库里。
+ */
+internal fun rootLiftHint(outside: List<String>, libraries: List<MediaLibraryEntity>): String? {
+    // 只看**像番号的目录名**：库外路径里常混着 `failed`、`2048`、`杂物目录` 这类杂物，
+    // 拿它们去推"该把库根提到哪一层"会推出一个很吓人的结论（实测：只有 /下载根/failed 时
+    // 也会建议把根改成 下载根）。杂物不参与判断，宁可不提示。
+    val paths = outside.map { normSignalPath(it) }
+        .filter { p -> p.isNotEmpty() && CODE_LIKE.containsMatchIn(p.substringAfterLast('/')) }
+        .distinct().sorted()
+    if (paths.isEmpty()) return null
+    val roots = libraries.flatMap { lib -> lib.rootPaths.map { normSignalPath(it) to lib.name } }
+        .filter { it.first.isNotEmpty() }
+    if (roots.isEmpty()) return null
+    // 库根的**直接**上一级（空串 = 库根就在账号根下，没有可提的一层）
+    fun parentOf(root: String): String = root.substringBeforeLast('/', "")
+
+    fun ancestors(p: String): List<String> {
+        val segs = p.split('/').filter { it.isNotEmpty() }
+        // 从自己开始往上（自己也可能就是库根的上一级）
+        return (segs.size downTo 1).map { segs.take(it).joinToString("/") }
+    }
+
+    val votes = LinkedHashMap<String, Int>()
+    paths.forEach { p ->
+        val hit = ancestors(p).firstOrNull { a -> roots.any { (r, _) -> parentOf(r) == a } }
+        if (hit != null) votes[hit] = (votes[hit] ?: 0) + 1
+    }
+    val anchor = votes.maxByOrNull { it.value }?.key ?: return null
+    val root = roots.filter { (r, _) -> parentOf(r) == anchor }
+        .maxByOrNull { it.first.length } ?: return null
+    // ★ 措辞留余地：库外路径也可能是**原始下载目录**（刮削输出在库内、下载目录在库根上面一层），
+    //   那种情况该修的是流水线，不该把库根往上提 —— 所以只说"如果这批就是刮削输出"。
+    return "库根「${root.second}」现在是 ${root.first}，比这批目录深一层：" +
+        "如果这批目录就是刮削输出（不是原始下载目录），把根路径改成 $anchor 就行" +
+        " —— 老片本来就在 $anchor 下面，路径不变、索引不用重建"
+}
+
+/**
+ * 从列目录返回的祖先链里取**父目录**（给"库根上一级"的信号目录查找用）。
+ *
+ * ★ 云端那条链**含不含被请求的目录自身不保证**（`FilesScreen.normalizePathChain` 里也按这个前提处理）：
+ *   · 末尾就是自己 → 父目录是倒数第二项
+ *   · 末尾是父目录（链里不含自己）→ 父目录就是末尾
+ *   早先直接取 `path[size-2]`，碰上第二种形态会取到爷爷目录 —— 于是去账号根里找 `.pad_signal`，
+ *   结果和"只在库根下找"一样找不到。两种形态都有单测钉住。
+ */
+internal fun parentOfChain(nodes: List<PathNode>, selfCid: String): PathNode? {
+    val clean = nodes.filter { !it.cid.isNullOrEmpty() }
+    val last = clean.lastOrNull() ?: return null
+    return if (last.cid == selfCid) clean.getOrNull(clean.size - 2) else last
 }
 
 /**
@@ -226,8 +323,38 @@ class PadSync(
         /** 服务器默认写的信号目录名（在媒体库根下面） */
         internal const val SIGNAL_DIR_NAME = ".pad_signal"
 
+        /**
+         * 找不到信号目录时的统一文案。
+         *
+         * 别只说"没找到"：这条路上用户唯一能做的是**手选信号目录**或者改库根，
+         * 所以两个动作都要写出来（现场就是这么卡住的）。
+         */
+        private const val SIGNAL_DIR_MISSING =
+            "没找到信号目录 $SIGNAL_DIR_NAME（库根及上一级都没有）—— 服务器写在别处就去设置里手选「信号目录」，" +
+                "或者把媒体库根改到刮削输出的那一层"
+
         /** 一次列信号目录取多少条（服务器只留最近 50 个） */
         private const val SIGNAL_LIST_LIMIT = 100
+
+        /**
+         * 列**库内目录**时每页取多少条（与信号目录分开：信号目录只有几十个文件，库根下几百个目录）。
+         *
+         * 早先这里复用 [SIGNAL_LIST_LIMIT]（=100）且**不翻页**，于是"番号目录排在 100 名之后"
+         * 就没法换到 cid —— 信号明明落在库内，界面报「在库内但没找到」。库根下 300+ 目录很常见
+         * （见 85e7673 的实测），所以库内列举一律翻页。
+         */
+        private const val DIR_LIST_LIMIT = 200
+
+        /** 单个目录最多翻多少页（200 × 20 = 4000 个子目录，再多就放弃，别打满 115 频控） */
+        private const val DIR_LIST_MAX_PAGES = 20
+
+        /**
+         * 按目录名回落时，最多翻多少页（每页 [SIGNAL_LIST_LIMIT] 项）。
+         *
+         * 兜底本身是低频动作（只在信号路径认不出库根时发生），但一个库根下几百项很常见，
+         * 全翻一遍会打满 115 的频控 —— 24 页 = 2400 项，够覆盖绝大多数库，再多就放弃回落。
+         */
+        private const val REMAP_MAX_PAGES = 24
 
         /** 一轮最多按信号定向扫几个目录；超了改成整库快速扫描（省请求也更稳） */
         private const val MAX_TARGETED_DIRS = 80
@@ -286,6 +413,14 @@ class PadSync(
     /** 最近一次列目录失败的原因（限流/网络）—— 用来把状态行写实话，别把"列不动"说成"没新信号" */
     private var lastListError: String? = null
 
+    /**
+     * **这一轮**有没有请求失败过（限流/断网）。
+     *
+     * 与 [lastListError] 的区别：那个会被后面的成功调用清空，这里只在本轮开始时重置。
+     * 用途见 [pollInner] 末尾：失败过的轮次**不能推进游标**，否则没换到 cid 的目录就悄悄丢了。
+     */
+    private var roundListError: String? = null
+
     /** 起常驻轮询（登录后调）。重复调只起一个；间隔每轮重读，改设置下一轮就生效 */
     fun start() {
         if (loop?.isActive == true) return
@@ -323,9 +458,10 @@ class PadSync(
     private suspend fun pollInner(manual: Boolean): PadSyncReport {
         if (!prefs.padSyncEnabled.first()) return PadSyncReport(note = "已关闭")
         if (manual) discoverTried = false
+        roundListError = null
 
         val dir = signalDir() ?: return PadSyncReport(
-            note = lastListError?.let { "列目录失败：$it" } ?: "没找到信号目录 $SIGNAL_DIR_NAME",
+            note = lastListError?.let { "列目录失败：$it" } ?: SIGNAL_DIR_MISSING,
         )
         val page = listFiles(dir.cid) ?: return PadSyncReport(note = "列信号目录失败：${lastListError ?: "网络异常"}")
         val files = page.items.filter { !it.isDir }
@@ -367,8 +503,23 @@ class PadSync(
         // （快速扫描省请求，且"没变的叶子目录"本来就会被剪掉）。
         // ★ 只扫**信号里那些目录所属的库**，不是所有库 —— 积压时按整账号的库全扫一遍，
         //   碰上大库（几百个演员目录）会瞬间打满 115 的访问上限（实测踩过，见 PAD_SIGNAL.md）。
+        // ★ 归属必须**算上按目录名回落**：库根还是改结构之前那一层时，只按完整路径认库会得到
+        //   0 个库，于是"改为这 0 个库快速扫描"——游标照推、一个库都没扫，整批变动就此丢掉。
         if (signals.size > MAX_TARGETED_SIGNALS || dirs.size > MAX_TARGETED_DIRS) {
-            val owners = dirs.mapNotNull { libraryForPath(it, libraries)?.library?.id }.distinct()
+            val outside = dirs.filter { libraryForPath(it, libraries) == null }
+            val remapped = if (outside.isEmpty()) emptyMap() else remapOutsidePaths(outside, libraries)
+            val owners = (
+                dirs.mapNotNull { libraryForPath(it, libraries)?.library?.id } +
+                    remapped.values.map { it.library.id }
+                ).distinct()
+            if (owners.isEmpty()) {
+                prefs.setPadCursor(newest)
+                return PadSyncReport(
+                    signals = signals.size,
+                    note = "积压 ${signals.size} 个信号/${dirs.size} 个目录，但一个都不在任何库内" +
+                        " —— 媒体库的根路径多半还是刮削改结构之前的那一层，去媒体库里改一下",
+                )
+            }
             owners.mapNotNull { id -> libraries.firstOrNull { it.id == id } }
                 .forEach { lib ->
                     scanner.enqueue(lib, ScanMode.Fast)
@@ -387,13 +538,33 @@ class PadSync(
         val queued = queueDirs(dirs, libraries)
         // gone：同样按库的写法换算，才能删到历史行（换算不出来就按原样删）
         applyGone(gone, libraries)
+
+        // ★ 这一轮有请求失败（限流/断网）、又有目录没换到 cid → **不推进游标**。
+        //   推了就等于把它们悄悄丢掉：信号文件还在，但下一轮的水位线已经越过它，
+        //   那部片再也不会被这条链路扫到（只能等下一次全量扫描）。重试是幂等的。
+        val failed = roundListError
+        if (failed != null && queued.unresolvedPaths.isNotEmpty()) {
+            return PadSyncReport(
+                signals = signals.size,
+                dirs = queued.resolved,
+                note = "同步 ${signals.size} 个信号，排了 ${queued.resolved} 个目录；" +
+                    "${queued.unresolvedPaths.size} 个目录没换到 cid（$failed）—— 本轮不推进游标，稍后重试",
+            )
+        }
         prefs.setPadCursor(newest)
 
         val note = buildString {
             append("同步 ${signals.size} 个信号")
             if (queued.resolved > 0) append("，排了 ${queued.resolved} 个目录（${queued.libraries} 个库）")
             if (gone.isNotEmpty()) append("，清掉 ${gone.size} 个已移走目录")
-            if (queued.outside > 0) append("，${queued.outside} 个目录不在任何库内")
+            if (queued.outside > 0) {
+                // 已经排进去几个时，剩下的库外路径多半是原始下载目录/子目录 —— 别写成"同步没成"
+                append(
+                    if (queued.resolved > 0) "，另有 ${queued.outside} 个在库外（已忽略）"
+                    else "，${queued.outside} 个目录不在任何库内",
+                )
+            }
+            append(queued.problemDetail())
         }
         return PadSyncReport(signals = signals.size, dirs = queued.resolved, gone = gone.size, note = note)
     }
@@ -410,7 +581,7 @@ class PadSync(
         discoverTried = false
         val dir = signalDir() ?: return@withLock SignalFileList(
             emptyList(),
-            lastListError?.let { "列目录失败：$it" } ?: "没找到信号目录 $SIGNAL_DIR_NAME",
+            lastListError?.let { "列目录失败：$it" } ?: SIGNAL_DIR_MISSING,
         )
         val page = listFiles(dir.cid)
             ?: return@withLock SignalFileList(emptyList(), "列信号目录失败：${lastListError ?: "网络异常"}")
@@ -436,17 +607,19 @@ class PadSync(
         val signal = parseSignal(text) ?: return@withLock null
         val libraries = dao.libraries().first()
         val dirs = signal.dirs.map { it.trimEnd('/') }.filter { it.isNotEmpty() }.distinct()
+        val statuses = dirs.map { raw ->
+            val match = libraryForPath(raw, libraries)
+            SignalDirStatus(
+                raw = raw,
+                path = match?.path ?: raw,
+                libraryName = match?.library?.name.orEmpty(),
+                existing = match?.let { runCatching { dao.movieCountIn(it.path) }.getOrDefault(0) } ?: 0,
+            )
+        }
         SignalInspection(
             name = name,
-            dirs = dirs.map { raw ->
-                val match = libraryForPath(raw, libraries)
-                SignalDirStatus(
-                    raw = raw,
-                    path = match?.path ?: raw,
-                    libraryName = match?.library?.name.orEmpty(),
-                    existing = match?.let { runCatching { dao.movieCountIn(it.path) }.getOrDefault(0) } ?: 0,
-                )
-            },
+            dirs = statuses,
+            hint = rootLiftHint(statuses.filter { !it.inLibrary }.map { it.raw }, libraries),
         )
     }
 
@@ -481,7 +654,7 @@ class PadSync(
 
     private suspend fun applySignalInner(name: String, onlyPaths: List<String>?): PadSyncReport {
         discoverTried = false
-        val dir = signalDir() ?: return PadSyncReport(note = "没找到信号目录 $SIGNAL_DIR_NAME")
+        val dir = signalDir() ?: return PadSyncReport(note = SIGNAL_DIR_MISSING)
         val page = listFiles(dir.cid)
             ?: return PadSyncReport(note = "列信号目录失败：${lastListError ?: "网络异常"}")
         val file = page.items.firstOrNull { !it.isDir && it.fn == name }
@@ -512,13 +685,67 @@ class PadSync(
             if (queued.resolved > 0) append("：排了 ${queued.resolved} 个目录（${queued.libraries} 个库）")
             else append("：没排出目录")
             if (gone.isNotEmpty()) append("，${gone.size} 个已移走目录留给自动同步清理")
-            if (queued.outside > 0) append("，${queued.outside} 个目录不在任何库内")
+            if (queued.outside > 0) {
+                // 已经排进去几个时，剩下的库外路径多半是原始下载目录/子目录 —— 别写成"同步没成"
+                append(
+                    if (queued.resolved > 0) "，另有 ${queued.outside} 个在库外（已忽略）"
+                    else "，${queued.outside} 个目录不在任何库内",
+                )
+            }
+            append(queued.problemDetail())
         }
         return PadSyncReport(signals = 1, dirs = queued.resolved, gone = 0, note = note)
     }
 
-    /** [queueDirs] 的结果：排进了几个目录、涉及几个库、几个路径不属于任何库 */
-    private data class DirsQueued(val resolved: Int, val libraries: Int, val outside: Int)
+    /**
+     * [queueDirs] 的结果：排进了几个目录、涉及几个库、几个路径不属于任何库。
+     *
+     * 除了计数还带**具体路径**：刮削规则一改（比如 MDCx 去掉演员那一层、`/演员/番号` → `/番号`），
+     * 信号里的目录就可能和库根对不上，或者路径段在 115 上已经改了名 —— 这两种情况早先都只
+     * 打一行日志、界面上只剩一句"没排出目录"，用户完全无从下手。带上路径，同步结果里直接
+     * 能看出是哪一层断的。
+     */
+    private data class DirsQueued(
+        val resolved: Int,
+        val libraries: Int,
+        val outside: Int,
+        /** 这一轮一共要排多少个目录（用来判断"全军覆没"） */
+        val total: Int = 0,
+        /** 落在所有库根之外（库根被改过 / 信号结构与库根不匹配） */
+        val outsidePaths: List<String> = emptyList(),
+        /** 在库内、但沿路径找不到这一层目录（被改名 / 移走 / 分页里没列到） */
+        val unresolvedPaths: List<String> = emptyList(),
+        /** 库根比这批目录深时的具体建议（见 [rootLiftHint]） */
+        val hint: String? = null,
+    )
+
+    /**
+     * 出问题时的路径明细（一切正常返回空串，不占地方）。
+     *
+     * 这是"改了刮削规则之后流水线同步不生效"唯一的现场：信号里的目录落在库根之外、
+     * 或者某一层在 115 上已经改了名。早先界面只有一句"没排出目录"，看不出是哪一层断的。
+     */
+    private fun DirsQueued.problemDetail(): String = buildString {
+        val concrete = hint
+        if (concrete != null) {
+            // 能算出"改到哪一层"就直接说，比让用户自己对照两边路径强
+            append("\n$concrete")
+        } else if (total > 0 && outsidePaths.size == total) {
+            append("\n所有目录都不在库内 —— 媒体库的根路径多半还是刮削改结构之前的那一层，去媒体库里改一下")
+        }
+        if (outsidePaths.isNotEmpty() && resolved == 0) {
+            // 一条都没排进去才值得逐个列出来；已经排进去几个时，剩下的多半是原始下载目录/子目录，
+            // 列出来只会让人以为同步坏了（摘要行里已经给了个数）
+            append("\n【不在库内】\n· ")
+            append(outsidePaths.take(3).joinToString("\n· "))
+            if (outsidePaths.size > 3) append("\n· …另有 ${outsidePaths.size - 3} 个")
+        }
+        if (unresolvedPaths.isNotEmpty()) {
+            append("\n【在库内但没找到】\n· ")
+            append(unresolvedPaths.take(3).joinToString("\n· "))
+            if (unresolvedPaths.size > 3) append("\n· …另有 ${unresolvedPaths.size - 3} 个")
+        }
+    }
 
     /**
      * 把这些目录落到扫描队列（自动轮询与手动同步共用）。
@@ -531,14 +758,34 @@ class PadSync(
         dirs: List<String>,
         libraries: List<MediaLibraryEntity>,
     ): DirsQueued {
-        val matches = dirs.mapNotNull { p -> libraryForPath(p, libraries)?.let { it.library.id to it } }
-        val grouped = matches.groupBy({ it.first }, { it.second.path })
+        // ① 先按完整路径认库
+        val directMatches = dirs.mapNotNull { p -> libraryForPath(p, libraries)?.let { p to it } }
+        val directPaths = directMatches.map { it.first }.toSet()
+        val unmatched = dirs.filter { it !in directPaths }
+        // ② 认不出的再按**目录名**回落一次（刮削工具改了结构、信号还按旧根写的时候靠它）
+        val remapped = if (unmatched.isNotEmpty()) remapOutsidePaths(unmatched, libraries) else emptyMap()
+        val resolvedByPath: Map<String, PathMatch> = buildMap {
+            directMatches.forEach { (p, m) -> put(p, m) }
+            remapped.forEach { (p, m) -> put(p, m) }
+        }
+        val outsidePaths = dirs.filter { it !in resolvedByPath }
+        val grouped = resolvedByPath.values.groupBy { it.library.id }
         var queued = 0
         var resolvedCount = 0
-        grouped.forEach { (libId, paths) ->
+        val unresolvedPaths = ArrayList<String>()
+        // 同一轮里多条路径常常共享上级目录（片目录 + 它的子目录）：列一次就够。
+        // 尤其重要 —— 库根下有几百个目录时要翻好几页，每条路径各翻一遍就是白花请求。
+        val dirCache = HashMap<String, List<Pair<String, String>>>()
+        grouped.forEach { (libId, matches) ->
             val library = libraries.firstOrNull { it.id == libId } ?: return@forEach
-            val resolved = paths.mapNotNull { p -> resolveDirCid(library, p)?.let { it to p } }
+            val unique = matches.distinctBy { it.path }
+            val resolved = unique.mapNotNull { m ->
+                // 回落那条路已经把 cid 攥在手里了（逐级下钻来的），没必要时再列一遍
+                (m.cid ?: resolveDirCid(library, m.path, dirCache))?.let { it to m.path }
+            }
             resolvedCount += resolved.size
+            // 在库内却没解析出 cid：目录被改名 / 移走 / 列目录分页里没翻到 —— 也要能看见
+            unresolvedPaths += unique.map { it.path }.filter { p -> resolved.none { it.second == p } }
             if (resolved.isNotEmpty()) {
                 resolved.forEach { (_, p) -> dropCaches(p) }
                 scanner.enqueueTargeted(library, resolved)
@@ -546,10 +793,93 @@ class PadSync(
                 scanner.dropAutoQueued(library.id)
                 queued++
             } else {
-                Log.i(TAG, "「${library.name}」这几个目录没解析出 cid（跳过）：$paths")
+                Log.i(TAG, "「${library.name}」这几个目录没解析出 cid（跳过）：${unique.map { it.path }}")
             }
         }
-        return DirsQueued(resolvedCount, queued, dirs.size - matches.size)
+        return DirsQueued(
+            resolved = resolvedCount,
+            libraries = queued,
+            outside = outsidePaths.size,
+            total = dirs.size,
+            outsidePaths = outsidePaths,
+            unresolvedPaths = unresolvedPaths,
+            // 只有在**一个都没排进队列**时才建议动库根：能按目录名回落成功，说明库根是对的
+            //（信号里的原始下载目录本来就在库外），这时候让用户改库根反而把结构搞歪
+            hint = if (resolvedCount == 0) rootLiftHint(outsidePaths, libraries) else null,
+        )
+    }
+
+    /**
+     * 信号里的路径落在所有库根之外时，按**目录名**回落一次。
+     *
+     * 典型场景（用户报的）：MDCx 改了刮削规则，实际输出到
+     * `下载根/刮削输出/<番号 演员名>`，但信号里写的是 `/下载根/<番号>` —— 中间少了一层。
+     * 让用户去改库根等于跟着刮削工具的结构走，不如按目录名认一次。
+     *
+     * 做法：先找出"库根的**父目录**正好是这条路径的祖先"的那个库（信号 `/下载根/…` ↔
+     * 库根 `下载根/刮削输出`），然后从库根开始**逐级下钻**，每一段都要求唯一命中。
+     *
+     * 逐级下钻（而不是"匹配一段、剩下原样拼"）是为了**新旧两种布局都成立**：
+     * - 新扁平：`/下载根/abc-123` → `刮削输出/abc-123 示例演员`
+     * - 旧演员层：`/下载根/示例演员二/abc-123` → `刮削输出/示例演员二/abc-123 示例演员二`
+     *   旧布局的第二段同样可能带演员后缀，原样拼会得到不存在的路径。
+     *
+     * 任何一段没命中或多义命中都放弃这条路径（原样留在 outside 里，不猜）。
+     * 页数有预算 [REMAP_MAX_PAGES]，别把 115 频控打满。
+     */
+    private suspend fun remapOutsidePaths(
+        paths: List<String>,
+        libraries: List<MediaLibraryEntity>,
+    ): Map<String, PathMatch> {
+        if (paths.isEmpty()) return emptyMap()
+        // 页数预算**跨路径共享**：兜底本身是低频动作，但一个库根下几百项时全翻一遍会打满频控
+        val budget = intArrayOf(REMAP_MAX_PAGES)
+        // cid → 该目录下的 (子目录名, cid)。多条路径常常共享目录（同一部片的主目录 + 它的子目录），
+        // 缓存一次就不必为每条路径重新列一遍。
+        val dirCache = HashMap<String, List<Pair<String, String>>>()
+
+        val out = HashMap<String, PathMatch>()
+        for (p in paths) {
+            // 候选库根：库根的**父目录**正好是这条路径的祖先
+            // （信号 `/下载根/...` ↔ 库根 `下载根/刮削输出` 就是这样对上的）
+            var done = false
+            for (lib in libraries) {
+                if (done) break
+                lib.rootCids.zip(lib.rootPaths).forEach { (rootCid, rawRoot) ->
+                    if (done) return@forEach
+                    val rootPath = rawRoot.trimEnd('/')
+                    // 相对段：`/下载根/abc-123` + 库根父 `下载根` → [abc-123]
+                    // （归一化写在 [relativeSegments] 里，那个有单测 —— 前导斜杠不一致是这里最容易踩的坑）
+                    val rel = relativeSegments(p, rootPath.substringBeforeLast('/', ""))
+                        ?: return@forEach
+
+                    // ★ 从库根开始**逐级下钻**，每一段都做"唯一名匹配"：新旧两种布局走的是同一条路。
+                    //   新（扁平）：[abc-123]                → 刮削输出/abc-123 示例演员
+                    //   旧（演员层）：[示例演员二, abc-123]  → 刮削输出/示例演员二/abc-123 示例演员二
+                    //   旧布局的第二段同样带演员后缀，所以**不能**把剩余段原样拼上去（那会拼出
+                    //   `.../示例演员二/abc-123` 这种不存在的路径），必须每一级都往下认一次。
+                    var cid = rootCid
+                    var acc = rootPath
+                    var ok = true
+                    for (seg in rel) {
+                        if (seg.length < 2) { ok = false; break }
+                        val dirs = childDirs(cid, dirCache, budget)
+                        if (dirs == null) { ok = false; break }
+                        val hits = dirs.filter { (name, _) -> padLeafMatches(name, seg) }
+                        if (hits.size != 1) { ok = false; break } // 没命中或多义都不猜
+                        acc = "$acc/${hits[0].first}"
+                        cid = hits[0].second
+                    }
+                    if (ok) {
+                        // cid 一并带出去：入队时不必从库根再列一遍（那一遍可能翻不到这一项）
+                        out[p] = PathMatch(lib, acc, cid)
+                        Log.i(TAG, "信号路径 $p 不在库内，按目录名补到 $acc")
+                        done = true
+                    }
+                }
+            }
+        }
+        return out
     }
 
     /** gone：按库的写法换算后清索引（换算不出来就按原样清）。[deleteGone] 里连带清缓存与索引 */
@@ -563,34 +893,117 @@ class PadSync(
 
     private suspend fun signalDir(): DirRef? {
         val saved = prefs.padSignalCid.first()
-        if (saved.isNotEmpty()) return DirRef(saved, prefs.padSignalName.first())
-        if (discoverTried) return null
+        val savedName = prefs.padSignalName.first()
+        var cached: DirRef? = null
+        if (saved.isNotEmpty()) {
+            // ★ 缓存的 cid **必须先验一次**：刮削规则一改（比如 MDCx 去掉演员那一层，
+            //   `/演员/番号` → `/番号`），`.pad_signal` 往往跟着重建／搬到新位置，cid 就换了；
+            //   早先这里直接返回旧 cid，于是列目录一直失败、同步一直"没信号"，界面上只表现为
+            //   "流水线不动了"，而缓存永远不会自愈（要用户手动清数据才知道）。
+            //   列得出来就照用；列不出来（目录没了/挪走）就丢掉缓存、重新在库根下找一遍。
+            val probe = listFiles(saved)
+            if (probe != null) return DirRef(saved, savedName)
+            // ★ 列不出来有两种原因：目录真没了/搬了，或者**只是这一次被限流**。
+            //   早先一律当成"失效"把缓存删掉 —— 实测一次 429 就清掉了一个好好的 cid，
+            //   之后库根下又找不到（信号目录在库根上一级），同步停了 8 小时。
+            //   现在先留着当兜底，让下面的查找去纠正它；找到了会覆盖。
+            cached = DirRef(saved, savedName)
+            discoverTried = false
+        }
+        if (discoverTried) return cached
         discoverTried = true
 
-        // 自己找：库根都是已知 cid，列一层看有没有 .pad_signal（一次请求）
-        dao.libraries().first().forEach { lib ->
-            lib.rootCids.zip(lib.rootPaths).forEach { (cid, _) ->
-                val hit = listFiles(cid)?.items?.firstOrNull { it.isDir && it.fn == SIGNAL_DIR_NAME }
+        // 自己找，两步：
+        // ① 库根下（每个库根一次列目录）
+        // ② 库根的**上一级** —— 流水线把信号写在它自己的输出根下，而那个根可能比库根高一层。
+        //    现场：库根 `下载根/刮削输出`，MDCx 改了新建规则后输出上提到 `下载根`，
+        //    `.pad_signal` 也跟着到了上一级。只往下找就永远找不到，界面上只剩"同步不了了"。
+        //    上一级的 cid 从列目录返回的祖先链里拿（`data.path` 倒数第二项），不额外花请求。
+        // 找的顺序：先库根本身，**紧接着**它的上一级；找到就返回。
+        // 每探一个父目录都先去重（多个库常常共用一个父），常见情况只多花 1 次请求。
+        val parents = HashSet<String>()
+        val libs = dao.libraries().first()
+        scanning@ for (lib in libs) {
+            for ((cid, _) in lib.rootCids.zip(lib.rootPaths)) {
+                val page = listFiles(cid)
+                if (page == null) {
+                    // 已经被限流 / 断网：继续列只会把额度打得更空，这一轮到此为止
+                    if (lastListError != null) break@scanning
+                    continue
+                }
+                val hit = page.items.firstOrNull { it.isDir && it.fn == SIGNAL_DIR_NAME }
                 if (hit != null) {
-                    val found = DirRef(hit.fid ?: return@forEach, hit.fn)
+                    val found = DirRef(hit.fid ?: continue, hit.fn)
                     Log.i(TAG, "找到信号目录「${found.name}」cid=${found.cid}")
                     prefs.setPadSignalDir(found.cid, found.name)
                     return found
                 }
+                val up = parentOfChain(page.path, cid) ?: continue
+                val upCid = up.cid
+                if (upCid.isNullOrEmpty() || !parents.add(upCid)) continue
+                val upHit = listFiles(upCid)?.items?.firstOrNull { it.isDir && it.fn == SIGNAL_DIR_NAME }
+                    ?: continue
+                val found = DirRef(upHit.fid ?: continue, "${up.name}/$SIGNAL_DIR_NAME")
+                Log.i(TAG, "信号目录在库根之外（上一级）：「${found.name}」cid=${found.cid}")
+                prefs.setPadSignalDir(found.cid, found.name)
+                return found
             }
         }
-        Log.i(TAG, "没找到信号目录 $SIGNAL_DIR_NAME（库根下没有）")
-        return null
+        // 查找过程中有请求失败（限流/网络）→ 这一轮不算"找过了"，下一轮接着找；
+        // 全部列成功、确实没有 .pad_signal 才锁住（否则每轮白列 9 个库根）
+        if (lastListError != null) discoverTried = false
+        Log.i(TAG, "没找到信号目录 $SIGNAL_DIR_NAME（库根及其上一级都没有）")
+        return cached
     }
 
-    private suspend fun listFiles(cid: String) =
-        runCatching { parseFilesResponse(api.files(cid = cid, limit = SIGNAL_LIST_LIMIT)) }
+    private suspend fun listFiles(cid: String, limit: Int = SIGNAL_LIST_LIMIT) =
+        runCatching { parseFilesResponse(api.files(cid = cid, limit = limit)) }
             .onSuccess { lastListError = null }
             .onFailure {
                 lastListError = it.message ?: it::class.java.simpleName
+                roundListError = roundListError ?: lastListError
                 Log.w(TAG, "列目录失败 cid=$cid: ${it.message}")
             }
             .getOrNull()
+
+    /**
+     * 列一个目录下的**全部**子目录（翻页），返回 (目录名, cid)。
+     *
+     * 两条路共用：[resolveDirCid] 逐段下钻换 cid、[remapOutsidePaths] 按目录名认片。
+     * 早先两处各自只取首页（100 项）：库根下三百多个番号目录时，排在后面的目录换不到 cid，
+     * 信号明明落在库内，界面却报「在库内但没找到」。
+     *
+     * @param budget 非空 = 跨调用共享的页数预算（回落那条路用，见 [REMAP_MAX_PAGES]）；用完即返回 null
+     */
+    private suspend fun childDirs(
+        cid: String,
+        cache: MutableMap<String, List<Pair<String, String>>>,
+        budget: IntArray? = null,
+    ): List<Pair<String, String>>? {
+        cache[cid]?.let { return it }
+        var pages = 0
+        fun takePage(): Boolean {
+            if (budget != null && budget[0] <= 0) return false
+            if (pages >= DIR_LIST_MAX_PAGES) return false
+            pages++
+            if (budget != null) budget[0]--
+            return true
+        }
+        if (!takePage()) return null
+        val first = listFiles(cid, DIR_LIST_LIMIT) ?: return null
+        val all = first.items.toMutableList()
+        while (all.size < first.count && takePage()) {
+            val page = runCatching {
+                parseFilesResponse(api.files(cid = cid, limit = DIR_LIST_LIMIT, offset = all.size))
+            }.getOrNull() ?: break
+            if (page.items.isEmpty()) break
+            all += page.items
+        }
+        val dirs = all.filter { it.isDir && it.fn.isNotBlank() }
+            .mapNotNull { f -> f.fid?.let { fid -> f.fn to fid } }
+        cache[cid] = dirs
+        return dirs
+    }
 
     /**
      * 读信号文件正文：115 要先用 pick_code 换直链再 GET。
@@ -645,7 +1058,11 @@ class PadSync(
      *     再从那儿一层层列下去 —— 起点优先取路径下最深的、`scan_state` 里有的祖先；
      *     一个都没有就退回**库根本身**（它的 cid 是库设置里现成的，不需要任何请求换来）。
      */
-    private suspend fun resolveDirCid(library: MediaLibraryEntity, path: String): String? {
+    private suspend fun resolveDirCid(
+        library: MediaLibraryEntity,
+        path: String,
+        dirCache: MutableMap<String, List<Pair<String, String>>> = HashMap(),
+    ): String? {
         dao.scanStateKeyByPath(path)?.let { return it }
         val rootPair = library.rootCids.zip(library.rootPaths)
             .filter { (_, rp) -> path == rp.trimEnd('/') || path.startsWith(rp.trimEnd('/') + "/") }
@@ -659,7 +1076,9 @@ class PadSync(
         var cid = hit?.second ?: rootPair.first
         val rest = path.removePrefix(basePath).trimStart('/').split('/').filter { it.isNotEmpty() }
         for (seg in rest) {
-            cid = listFiles(cid)?.items?.firstOrNull { it.isDir && it.fn == seg }?.fid ?: return null
+            // ★ 必须**翻页列全**：库根下几百个番号目录时，只取首页会漏掉排在后面的那一个
+            //   —— 明明在库内，这里返回 null，界面就报「在库内但没找到」
+            cid = childDirs(cid, dirCache)?.firstOrNull { it.first == seg }?.second ?: return null
         }
         return cid
     }
@@ -686,4 +1105,41 @@ class PadSync(
         dao.deleteLibraryContent(path)
         Log.i(TAG, "清理已移走的目录：$path")
     }
+}
+
+/**
+ * 信号里的目录名 vs 库里的目录名（`abc-123` ↔ `abc-123 示例演员`）。
+ *
+ * 只认"番号 + 分隔符 + 其它"三种真实布局：
+ * - 同名：`abc-123` = `abc-123`
+ * - 番号 + 演员：`abc-123 示例演员`、`ABC-301_某某`
+ * - 番号 + 版本后缀：`ABC-301-C`、`ABC-301.4K`
+ *
+ * **不能用裸 startsWith**：`ABC-30` 会命中 `ABC-301`，信号里那一部就会被挂到别人家的目录上
+ * —— 同步显示成功，片却是错的。所以要求紧跟着的字符必须是分隔符。
+ */
+internal fun padLeafMatches(dirName: String, leaf: String): Boolean {
+    if (dirName.equals(leaf, ignoreCase = true)) return true
+    if (!dirName.startsWith(leaf, ignoreCase = true)) return false
+    if (dirName.length <= leaf.length) return false
+    return dirName[leaf.length] in charArrayOf(' ', '-', '_', '.')
+}
+
+/**
+ * 信号路径相对"库根父目录"的段（前后斜杠都归一化）。
+ *
+ * 两个来源的写法**从来不统一**：服务器写信号永远是 `/下载根/...`（带前导斜杠），
+ * 而库里存的库根可能是 `下载根/刮削输出`（不带）—— 不归一化就 `removePrefix("下载根/")`
+ * 匹配不上，段变成 `[下载根, abc-123]`，从库根下钻第一步就失败，整批回落白做。
+ * （`libraryForPath` 早就为同一个坑做过归一化，这里是第二处。）
+ *
+ * @return 匹配不上返回 null；匹配上返回去掉空段后的相对路径段
+ */
+internal fun relativeSegments(signalPath: String, rootParent: String): List<String>? {
+    val bare = signalPath.trim().trim('/')
+    val parent = rootParent.trim().trim('/')
+    if (parent.isEmpty() || bare.isEmpty()) return null
+    if (!bare.startsWith("$parent/")) return null
+    val rest = bare.removePrefix("$parent/")
+    return rest.split('/').filter { it.isNotBlank() }.ifEmpty { null }
 }

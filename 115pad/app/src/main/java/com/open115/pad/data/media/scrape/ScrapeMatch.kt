@@ -16,7 +16,11 @@ object ScrapeMatch {
      */
     fun cleanQueryTitle(raw: String): String {
         var s = raw
-        // 先整段删掉"连在一起"的技术标记 —— 点号会被后面的替换拆开，
+        // 先整段删掉「网站@视频」广告前缀（`xxxx.com@1.mp4`、`xxxx.la@1.mp4`）：
+        // `域名@` 连体是真名，点号替换把它拆成 `xxxx com@1`，检索词被广告词污染。
+        // 认 `字母域名.字母TLD@` 的形状（TLD 只认字母，`abc.123@` 的数字段不误伤）。
+        s = SITE_AD_PREFIX.replace(s, " ")
+        // 先整段删掉"连在一起"的技术标记 —— 点号会被下面的替换拆开，
         // `H.264` 拆成 `H`+`264`、`AC3 2.0` 拆成 `AC3`+`2`+`0`，单个词表就管不住了
         s = Regex("""(?i)\b[hd]\.?26[45]\b""").replace(s, " ")
         s = Regex("""(?i)\bx\.?26[45]\b""").replace(s, " ")
@@ -26,7 +30,7 @@ object ScrapeMatch {
         s = s.replace('_', ' ').replace('.', ' ')
         s = Regex("""\[[^\]]*]""").replace(s, " ")
         s = Regex("""【[^】]*】""").replace(s, " ")
-        // 番号形状（如 `ABC-123`）的连字符是身份的一部分：
+        // 番号形状（如 `abc-123`）的连字符是身份的一部分：
         // 拆掉后检索词变 `ABC 123`，元数据源按完整番号建索引，拆开就搜不到或搜成别的片。
         // 先护住这类连字符再分词；分隔用途的连字符（`1999-GROUP`、`WEB-DL`）不受影响照拆。
         val shielded = ID_WITH_HYPHEN.replace(s) { it.value.replace('-', ID_HYPHEN_SHIELD) }
@@ -114,6 +118,12 @@ object ScrapeMatch {
         "chs", "cht", "gb", "big5", "chinese", "中字", "中英", "国语", "粤语", "双语",
         "简中", "繁中", "简繁", "内封", "内嵌", "外挂", "字幕", "首发",
     )
+
+    /**
+     * 「网站@视频」广告前缀：`字母域名.字母TLD@`（`xxxx.com@1.mp4`、`xxxx.la@1.mp4`）。
+     * TLD 段只认字母（2~12 个）：`Movie.2023@x.mp4` 的数字段、`abc-123@` 这种无点形状都不误伤。
+     */
+    private val SITE_AD_PREFIX = Regex("""(?i)\b[a-z0-9][a-z0-9._-]*\.[a-z]{2,12}@""")
 
     /** 番号：字母段（可带少量数字，兼容 FC2/T28）+ 可选字母子段 + 2~8 位数字段 */
     private val ID_WITH_HYPHEN = Regex("""\b[A-Za-z]{1,6}\d{0,3}(?:-[A-Za-z]{1,4})?-\d{2,8}\b""")

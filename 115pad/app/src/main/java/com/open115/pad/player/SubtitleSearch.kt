@@ -182,10 +182,14 @@ fun queryDisplayName(context: Context, uri: Uri): String? = runCatching {
 fun shiftSubtitleTimestamps(bytes: ByteArray, offsetMs: Long): ByteArray {
     val text = runCatching { String(bytes, Charsets.UTF_8) }
         .getOrElse { String(bytes, Charsets.ISO_8859_1) }
-    val tsRegex = Regex("(\\d{1,2}):(\\d{2}):(\\d{2})([.,])(\\d{2,3})")
+    // 小时可省：WebVTT 允许 mm:ss.mmm（短于一小时的字幕很常见），
+    // 旧正则只认 hh:mm:ss.mmm，这类 vtt 会一行都平移不了 —— 表现为"微调没反应"。
+    val tsRegex = Regex("(?:(?:(\\d{1,2}):)?(\\d{2}):(\\d{2})([.,])(\\d{2,3}))")
 
     fun shiftMatch(m: MatchResult): String {
-        val (h, mi, s) = listOf(m.groupValues[1].toLong(), m.groupValues[2].toLong(), m.groupValues[3].toLong())
+        val h = m.groupValues[1].takeIf { it.isNotBlank() }?.toLong() ?: 0L
+        val mi = m.groupValues[2].toLong()
+        val s = m.groupValues[3].toLong()
         val sep = m.groupValues[4][0]
         val fracStr = m.groupValues[5]
         val fracDigits = fracStr.length
@@ -220,6 +224,20 @@ fun langTagFor(languages: List<String>): String {
         .joinToString("-") { it.trim() }
         .replace(Regex("[\\\\/:*?\"<>|\\s]"), "")
     return tag.ifBlank { "sub" }.take(40)
+}
+
+/**
+ * 搜索结果里展示的字幕/影片时长差（字幕时长 − 影片时长），按秒取整。
+ * 任一边时长未知（<= 0）返回 null；格式固定为 `+1s` / `-1s` / `+0`。
+ */
+internal fun subtitleDurationDiffLabel(subtitleDurationMs: Long, videoDurationMs: Long): String? {
+    if (subtitleDurationMs <= 0L || videoDurationMs <= 0L) return null
+    val delta = kotlin.math.round((subtitleDurationMs - videoDurationMs) / 1000.0).toLong()
+    return when {
+        delta > 0L -> "+${delta}s"
+        delta < 0L -> "${delta}s"
+        else -> "+0"
+    }
 }
 
 /**
@@ -367,13 +385,17 @@ internal fun SubtitleSearchDialog(
                                                 if (sub.durationMs > 0) {
                                                     append(" · ")
                                                     append(Format.duration(sub.durationMs / 1000))
+                                                    subtitleDurationDiffLabel(sub.durationMs, videoDurationMs)?.let {
+                                                        append(" · ")
+                                                        append(it)
+                                                    }
                                                 }
                                                 append(" · .")
                                                 append(sub.ext)
                                             },
                                             style = MaterialTheme.typography.bodySmall,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            maxLines = 1,
+                                            maxLines = 2,
                                             overflow = TextOverflow.Ellipsis,
                                         )
                                     }

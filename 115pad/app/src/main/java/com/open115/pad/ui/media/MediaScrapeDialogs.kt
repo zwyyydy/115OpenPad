@@ -58,6 +58,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import com.open115.pad.ui.components.FadeDialog
+import com.open115.pad.ui.components.TagChipEditor
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.ArrowDropDown
@@ -135,7 +136,7 @@ private fun CandidateRow(
     Surface(
         color = if (selected) MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)
         else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f),
-        shape = RoundedCornerShape(10.dp),
+        shape = RoundedCornerShape(12.dp),
         modifier = Modifier.fillMaxWidth().clickable(onClick = onClick),
     ) {
         Row(Modifier.padding(10.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -196,6 +197,10 @@ fun MediaScrapeDialog(
     onDismiss: () -> Unit,
     /** 写成功回调：新键（可能已经变成 tmdb-<id>，也可能为 null = 键没变），由外层决定要不要重解析卡片 */
     onWritten: (newKey: String?) -> Unit,
+    /** 实验室「视频替换」的预制标签（设置 → 实验室 → 视频替换的自定义标签）：手动编辑的类型字段可一键点选 */
+    presetTags: List<String> = emptyList(),
+    /** 全库常用标签（按覆盖卡片数排好序）的懒加载提供者：首次进手动编辑时现查；null = 无库上下文 */
+    libraryTagProvider: (suspend () -> List<String>)? = null,
 ) {
     var query by remember { mutableStateOf(scraper.cleanQueryTitle(plan.title)) }
     var picked by remember { mutableStateOf<ScrapeCandidate?>(null) }
@@ -210,6 +215,15 @@ fun MediaScrapeDialog(
     // 文件页拿不到 nfoJson，这种情况请从媒体库详情页进来编辑。
     var manualMode by remember { mutableStateOf(false) }
     val canManualEdit = prefill != null || plan.oldNfoFid.isNullOrBlank()
+    // 手动编辑的建议池：预制标签在前、全库常用标签在后（首次进手动编辑才查库，之后缓存住不重复查）
+    var manualTagSuggestions by remember { mutableStateOf<List<String>>(emptyList()) }
+    LaunchedEffect(manualMode) {
+        if (!manualMode || manualTagSuggestions.isNotEmpty()) return@LaunchedEffect
+        manualTagSuggestions = buildList {
+            addAll(presetTags)
+            libraryTagProvider?.let { addAll(runCatching { it() }.getOrDefault(emptyList())) }
+        }.distinctBy { it.lowercase() }
+    }
     // 剧集：默认带分集（每集真名/简介/首播）；电影不显示这个勾选
     var withEpisodes by remember { mutableStateOf(true) }
     var aiWorking by remember { mutableStateOf(false) }
@@ -295,8 +309,15 @@ fun MediaScrapeDialog(
     }
 
     val writeState by scraper.writeState.collectAsState()
+    // ★ 进场存档：上一轮刮削完成的 WriteState 会**留在 scraper 里** —— 写成功时外层是直接
+    //   showScrape=false 把对话框摘掉的，走不到 closeDialog() 里的 clearWrite()。而番号式行的
+    //   mediaKey 不随 nfo 变（plan.key 和上次一模一样），所以下面那条 LaunchedEffect 在本对话框
+    //   **第一次组合**时就会把上一轮的结果当成"刚写完"重放一次 → 外层立刻又关掉框 →
+    //   用户看到的就是「刮削成功后再点刮削没反应」。
+    //   只认进场之后完成的那一次写回（按实例比：StateFlow 每次完成写回都是新对象，比时间戳稳）。
+    val entryWrite = remember(plan.key) { scraper.writeState.value }
     val writing = writeState?.running == true && writeState?.key == plan.key
-    val finished = writeState?.takeIf { it.key == plan.key && !it.running }
+    val finished = writeState?.takeIf { it.key == plan.key && !it.running && it !== entryWrite }
 
     // 写成功 → 通知外层重解析（只发一次：finishedAt 是这一轮的标记）
     LaunchedEffect(finished?.finishedAt) {
@@ -335,6 +356,7 @@ fun MediaScrapeDialog(
                         prefill = prefill,
                         picked = picked,
                         scraper = scraper,
+                        suggestions = manualTagSuggestions,
                         onBack = { manualMode = false },
                     )
                 } else {
@@ -626,8 +648,16 @@ fun MediaScrapeDialog(
  *
  * 只列**写回 nfo 时需要人改的字段**：votes/sorttitle/outline/tag 等要么不参与展示，
  * 要么由扫描器自己补；把它们放进表单只会让页面更长。海报/背景/剧照不在这里改。
+ *
+ * `chipList = true` 的是多值列表字段：渲染成可点删的标签 chip（TagChipEditor），
+ * 值仍然以逗号串存在 values 里 —— buildManualMeta 的解析逻辑不用动。
  */
-private enum class ManualField(val label: String, val multiline: Boolean = false, val hint: String = "") {
+private enum class ManualField(
+    val label: String,
+    val multiline: Boolean = false,
+    val hint: String = "",
+    val chipList: Boolean = false,
+) {
     TITLE("标题"),
     ORIGINAL_TITLE("原名"),
     YEAR("年份"),
@@ -637,12 +667,12 @@ private enum class ManualField(val label: String, val multiline: Boolean = false
     CONTENT_RATING("分级"),
     TAGLINE("标语"),
     PLOT("简介", multiline = true),
-    GENRES("类型", hint = "逗号分隔"),
-    COUNTRIES("国家", hint = "逗号分隔"),
-    LANGUAGES("语言", hint = "逗号分隔"),
-    STUDIOS("制片公司", hint = "逗号分隔"),
-    DIRECTORS("导演", hint = "逗号分隔"),
-    WRITERS("编剧", hint = "逗号分隔"),
+    GENRES("类型", chipList = true),
+    COUNTRIES("国家", chipList = true),
+    LANGUAGES("语言", chipList = true),
+    STUDIOS("制片公司", chipList = true),
+    DIRECTORS("导演", chipList = true),
+    WRITERS("编剧", chipList = true),
     ACTORS("演员", multiline = true, hint = "每行一个：名字|角色"),
     TMDB_ID("TMDB ID"),
     IMDB_ID("IMDb ID"),
@@ -740,6 +770,8 @@ private fun ManualEditForm(
     prefill: NfoMeta?,
     picked: ScrapeCandidate?,
     scraper: MetadataScraper,
+    /** 类型字段的点选建议池：预制标签在前、全库常用标签在后（MediaScrapeDialog 已合并去重） */
+    suggestions: List<String> = emptyList(),
     onBack: () -> Unit,
 ) {
     val initial = remember(plan.key, prefill, picked?.id) { manualInitialValues(plan, prefill, picked) }
@@ -753,24 +785,40 @@ private fun ManualEditForm(
         Text("手动编辑元数据", fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
         Spacer(Modifier.height(2.dp))
         Text(
-            "只更新 nfo（标题/简介/演员等），不动海报/背景/剧照；表单里没有的原 nfo 标签会保留。",
+            "只更新 nfo（标题/简介/演员等），不动海报/背景/剧照；表单里没有的原 nfo 标签会保留" +
+                "（原 nfo 解析失败时按表单内容整份替换，旧文件在回收站可还原）。",
             fontSize = 12.sp,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
         Spacer(Modifier.height(10.dp))
         ManualField.values().forEach { f ->
-            OutlinedTextField(
-                value = values.getOrElse(f.ordinal) { "" },
-                onValueChange = { if (f.ordinal < values.size) values[f.ordinal] = it },
-                label = { Text(f.label, fontSize = 12.sp) },
-                placeholder = if (f.hint.isNotBlank()) {
-                    { Text(f.hint, fontSize = 12.sp) }
-                } else null,
-                singleLine = !f.multiline,
-                minLines = if (f.multiline) 3 else 1,
-                enabled = !writing,
-                modifier = Modifier.fillMaxWidth().padding(vertical = 3.dp),
-            )
+            if (f.chipList) {
+                // 多值字段：chip 编辑器（点 × 删、+ 添加、类型字段带点选建议）；
+                // 值仍是逗号串存在 values 里，保存解析与旧版完全一致
+                TagChipEditor(
+                    tags = splitManualList(values.getOrElse(f.ordinal) { "" }),
+                    onChange = { list ->
+                        if (f.ordinal < values.size) values[f.ordinal] = list.joinToString("，")
+                    },
+                    label = f.label,
+                    enabled = !writing,
+                    suggestions = if (f == ManualField.GENRES) suggestions else emptyList(),
+                    modifier = Modifier.fillMaxWidth().padding(vertical = 3.dp),
+                )
+            } else {
+                OutlinedTextField(
+                    value = values.getOrElse(f.ordinal) { "" },
+                    onValueChange = { if (f.ordinal < values.size) values[f.ordinal] = it },
+                    label = { Text(f.label, fontSize = 12.sp) },
+                    placeholder = if (f.hint.isNotBlank()) {
+                        { Text(f.hint, fontSize = 12.sp) }
+                    } else null,
+                    singleLine = !f.multiline,
+                    minLines = if (f.multiline) 3 else 1,
+                    enabled = !writing,
+                    modifier = Modifier.fillMaxWidth().padding(vertical = 3.dp),
+                )
+            }
         }
         if (writing) {
             Spacer(Modifier.height(8.dp))
@@ -880,7 +928,7 @@ fun ScrapeBatchPanel(scraper: MetadataScraper, onClose: () -> Unit) {
                 itemsIndexed(s.items, key = { _, it -> it.mediaKey }) { index, item ->
                     Surface(
                         color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f),
-                        shape = RoundedCornerShape(10.dp),
+                        shape = RoundedCornerShape(12.dp),
                         modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp)
                             .clickable(enabled = !s.searching && !s.writing && !item.written) { pickerIndex = index },
                     ) {

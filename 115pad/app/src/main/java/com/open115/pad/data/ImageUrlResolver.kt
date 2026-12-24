@@ -1,16 +1,26 @@
 package com.open115.pad.data
 
 import com.open115.pad.util.AppLog as Log
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
+import java.io.IOException
+import java.util.concurrent.ConcurrentHashMap
+import kotlin.coroutines.resume
 import kotlin.math.roundToInt
 
 /**
@@ -53,8 +63,63 @@ class ImageUrlResolver(
 
     private val lock = Mutex()
 
-    /** 串行化「取字节落盘」（见 fetchToCache 的注释：稳定 key 让同一张图的多个 URL 指向同一文件） */
-    private val fetchLock = Mutex()
+    /**
+     * 落盘并发：同一张图的不同 URL 必须串行（见 fetchBytesToCache 的注释），
+     * 但**不同图之间不该互相等** —— 早先是一把全局锁，快速滑动时第 20 张要等前 19 张下完，
+     * 而 115 的接口还有 300ms 全局间隔，一屏图能排到十几秒。现在按 key 加锁 + 限量并发。
+     */
+    private val keyLocks = ConcurrentHashMap<String, Mutex>()
+    private val fetchSemaphore = Semaphore(DOWNLOAD_CONCURRENCY)
+
+    /**
+     * media_img 目录名快照：`cachedAmong` 被首页按"每个库一次"调用时，不必每个库都列一遍目录。
+     * 目录 mtime 变了（预取/下载新增或淘汰了海报）就重新列；只是命中后顶文件 mtime 不会改目录 mtime。
+     */
+    private data class MediaDirNames(val dir: File, val mtime: Long, val names: Set<String>)
+    private val mediaDirNamesLock = Any()
+    private var mediaDirNames: MediaDirNames? = null
+
+    private fun mediaDirNamesOf(dir: File): Set<String> {
+        val mtime = dir.lastModified()
+        if (mtime != 0L) {
+            synchronized(mediaDirNamesLock) {
+                mediaDirNames?.let { snap ->
+                    if (snap.dir == dir && snap.mtime == mtime) return snap.names
+                }
+            }
+        }
+        val names = runCatching { dir.list() }.getOrNull()?.toHashSet() ?: emptySet()
+        synchronized(mediaDirNamesLock) {
+            mediaDirNames = MediaDirNames(dir, mtime, names)
+        }
+        return names
+    }
+
+    /**
+     * 淘汰节流：按目录（media_img / huge_img）记新增字节，攒够阈值才列目录算总账。
+     * 同一时刻只允许一次目录淘汰，避免批量下载时多个协程各自把整个目录列一遍。
+     */
+    private val sweepLock = Any()
+    private val sweepGates = ConcurrentHashMap<String, CacheSweepGate>()
+
+    /**
+     * pickCode → 已落盘的本地文件路径（**进程内同步缓存**）。
+     *
+     * 意义不在省一次 stat，而在**让 UI 在第一帧就拿到 model**：海报墙/作品页的卡片是
+     * "滚动时组合、滚回来重新组合"的，以前每次重新组合都要挂起一个协程去查文件，
+     * 于是哪怕图就在磁盘上、Coil 内存里也有位图，回来的那几帧仍然是空白 ——
+     * 这是"已经加载过的图，回去还要再加载一遍"最直接的原因。
+     */
+    private val posterPaths = ConcurrentHashMap<String, String>()
+
+    /** 等这张图"有结论"的界面：预取/别的卡片解析完时 complete，叫醒它们 */
+    private val readySignals = ConcurrentHashMap<String, CompletableDeferred<Unit>>()
+
+    /** mtime 顶格的节流表（pickCode → 上次碰的时间），见 [touchLater] */
+    private val touchedAt = ConcurrentHashMap<String, Long>()
+    private val touchScope = kotlinx.coroutines.CoroutineScope(
+        Dispatchers.IO + kotlinx.coroutines.SupervisorJob(),
+    )
 
     private val lru = object : LinkedHashMap<String, Entry>(16, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Entry>): Boolean =
@@ -127,13 +192,29 @@ class ImageUrlResolver(
         // 不是发起者：等先到的那次解析结束，绝不再发一次请求
         if (!slot.owner) return slot.deferred.await()
 
-        val url = runCatching { parseDownUrl(key) }.getOrNull()
-        lock.withLock {
-            url?.let { lru[key] = Entry(now(), it) }
-            inFlight.remove(key)
+        var url: String? = null
+        try {
+            url = try {
+                parseDownUrl(key)
+            } catch (e: CancellationException) {
+                // 取消必须继续向上传：否则调用方以为"解析完了但没结果"，而且会掩盖取消语义
+                throw e
+            } catch (e: Throwable) {
+                null
+            }
+            return url
+        } finally {
+            // 无论成功、失败还是被取消，都要把 inFlight 槽位摘掉并叫醒等待者：
+            // 否则这个 key 之后所有解析都会挂在永远不完成的 deferred 上（海报永久空白）。
+            // 清理本身不能被取消打断，且要放在 NonCancellable 里避开"锁争用 + 已取消"的抛出。
+            withContext(NonCancellable) {
+                lock.withLock {
+                    url?.let { lru[key] = Entry(now(), it) }
+                    inFlight.remove(key)
+                }
+                slot.deferred.complete(url)
+            }
         }
-        slot.deferred.complete(url)
-        return url
     }
 
     private suspend fun parseDownUrl(pickCode: String): String {
@@ -190,14 +271,162 @@ class ImageUrlResolver(
      */
     suspend fun posterFor(pickCode: String?, cacheDir: File): Any? {
         if (pickCode.isNullOrBlank()) return null
+        // ① 进程内已知路径：同步返回，连线程都不切（滚回来/从详情页退回的首帧就靠它）
+        posterPathNow(pickCode, cacheDir)?.let { return it }
+        val model = try {
+            resolvePoster(pickCode, cacheDir)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            // 卡片滚出视口被取消了：**不要**叫醒等待者 —— 新一轮预取会接着做，
+            // 提前放行只会让每张卡各打一次接口，把批量解析又拆散了
+            throw e
+        } catch (e: Throwable) {
+            // 真失败也要放行：卡片该显示占位，而不是一直挂在 awaitReady 上
+            markReady(pickCode)
+            throw e
+        }
+        markReady(pickCode)
+        return model
+    }
+
+    private suspend fun resolvePoster(pickCode: String, cacheDir: File): Any? {
         val enabled = mediaCacheEnabled()
         if (enabled) {
-            cachedPoster(pickCode, cacheDir)?.let { return it.absolutePath }
+            cachedPoster(pickCode, cacheDir)?.let { file ->
+                rememberPosterPath(pickCode, file.absolutePath)
+                return file.absolutePath
+            }
         }
         val direct = resolveFromDownUrl(pickCode) ?: return null
         if (!enabled) return direct
-        return runCatching { fetchPosterToCache(pickCode, direct, cacheDir).absolutePath }
-            .getOrDefault(direct)
+        val file = runCatching { fetchPosterToCache(pickCode, direct, cacheDir) }.getOrNull()
+        return if (file != null) {
+            rememberPosterPath(pickCode, file.absolutePath)
+            file.absolutePath
+        } else {
+            direct
+        }
+    }
+
+    /**
+     * 这张海报**现在**能不能直接显示（同步、无挂起、一次 stat）。
+     *
+     * 给网格卡片首帧用：返回非 null 就立刻组 AsyncImage，不用先挂起查文件 ——
+     * 这正是"已加载的图回去还要再加载一遍"的修法。
+     *
+     * ★ 进程内没解析过 ≠ 磁盘上没有：落盘文件名就是 pickCode 的哈希（[targetOf]，确定性），
+     *   所以直接拼出来 stat 一次就知道。**冷启动后第一次滑动也就能把已有海报立刻铺出来**，
+     *   不用等"预取/解析"跑一轮（那种做法会让甩动时整屏空白，比原来更糟）。
+     *   文件被 LRU 淘汰/清缓存删掉时 stat 返回 0，顺手把死路径摘掉，下次走正常解析。
+     */
+    fun posterPathNow(pickCode: String?, cacheDir: File): String? {
+        if (pickCode.isNullOrBlank()) return null
+        posterPaths[pickCode]?.let { cached ->
+            if (File(cached).length() > 0L) {
+                touchLater(pickCode, cached)
+                return cached
+            }
+            posterPaths.remove(pickCode, cached)
+        }
+        if (!mediaCacheEnabled()) return null
+        val file = targetOf(File(cacheDir, MEDIA_DIR), pickCode)
+        // length() 对不存在的文件也返回 0：一次系统调用就够，不必 exists() + length()
+        if (file.length() <= 0L) return null
+        posterPaths[pickCode] = file.absolutePath
+        touchLater(pickCode, file.absolutePath)
+        return file.absolutePath
+    }
+
+    /**
+     * 把 mtime 顶到现在（LRU 的"最久未用"靠它判断），但**不在调用线程上做**：
+     * 走内存缓存的命中路径以前是每次读都 setLastModified，现在命中频率高得多（每秒几十次），
+     * 同步写元数据会变成翻页卡顿的来源。这里按文件 10 分钟最多碰一次。
+     */
+    private fun touchLater(pickCode: String, path: String) {
+        val now = now()
+        val last = touchedAt[pickCode] ?: 0L
+        if (now - last < TOUCH_INTERVAL_MS) return
+        touchedAt[pickCode] = now
+        touchScope.launch { runCatching { File(path).setLastModified(now) } }
+    }
+
+    private fun rememberPosterPath(pickCode: String, path: String) {
+        posterPaths[pickCode] = path
+    }
+
+    /** 海报落盘缓存开着吗（关掉时一切走 Coil 自己的缓存，预取也没有意义） */
+    fun isPosterCacheEnabled(): Boolean = mediaCacheEnabled()
+
+    /**
+     * 等这张图解析出结论（成功落盘，或确定失败）。
+     *
+     * 给"由页面统一喂图"的网格用：卡片不再各自去打接口，而是等页面批量预取的结果 ——
+     * 一张卡一次 downurl 的话，一屏 20 张就是 20 次请求（115 全局间隔 300ms，等于 6 秒排队）。
+     */
+    suspend fun awaitReady(pickCode: String?, cacheDir: File) {
+        if (pickCode.isNullOrBlank() || posterPathNow(pickCode, cacheDir) != null) return
+        readySignals.computeIfAbsent(pickCode) { CompletableDeferred() }.await()
+    }
+
+    private fun markReady(pickCode: String) {
+        readySignals.remove(pickCode)?.complete(Unit)
+    }
+
+    /**
+     * 预热一批海报（网格视口用）：**一次请求批量解析直链**，再限量并发落盘。
+     *
+     * 与逐张 [posterFor] 的差别都在"请求次数"上：
+     *  - 直链解析走 [prefetch]，一次 downurl 带几十个 pick_code（文档 §25 支持逗号分隔）——
+     *    整屏只占一个限速槽位，而不是几十个；
+     *  - 落盘字节走的是 CDN（Coil 那个不限速的 client），并发 [DOWNLOAD_CONCURRENCY] 张；
+     *  - 顺序按传入顺序（视口从上到下），最先看到的那几张最先落地。
+     *
+     * [shouldPause] 在每批开始前问一次：用户又开始快速滑动了就立刻收手，
+     * 别让已经滑过去的那一屏继续占带宽（真正可见的那些等滑停再补）。
+     */
+    suspend fun warmPosters(
+        pickCodes: List<String>,
+        cacheDir: File,
+        shouldPause: () -> Boolean = { false },
+    ) {
+        if (pickCodes.isEmpty() || !mediaCacheEnabled()) return
+        val need = pickCodes.asSequence()
+            .filter { it.isNotBlank() }
+            .distinct()
+            .filter { posterPathNow(it, cacheDir) == null }
+            .take(WARM_MAX)
+            .toList()
+        if (need.isEmpty()) return
+        for (chunk in need.chunked(DOWNURL_CHUNK)) {
+            if (shouldPause()) return
+            // 批量解析：失败/缺的条目由 posterFor 自己兜（宁可多一次请求，也别一直空着）
+            prefetch(chunk)
+            if (shouldPause()) return
+            coroutineScope {
+                for (code in chunk) {
+                    launch {
+                        // 已经开始甩动了：这一批里还没轮到的就别下了（也不叫醒等待者，
+                        // 滑停后新一轮预取会重新排它）
+                        if (shouldPause()) return@launch
+                        try {
+                            posterFor(code, cacheDir)
+                        } catch (e: CancellationException) {
+                            // 这一轮视口预取被新一轮取消：不要叫醒等待者，否则每张卡会各自去打接口，
+                            // 把"由页面统一批量喂图"拆散（posterFor 的取消语义同此）
+                            throw e
+                        } catch (_: Throwable) {
+                            // 真失败要叫醒：卡片该显示占位，不能一直挂在 awaitReady 上
+                        }
+                        markReady(code)
+                    }
+                }
+            }
+        }
+    }
+
+    /** 清掉进程内的路径缓存（清空海报缓存/换账号时调用，否则会拿着刚删掉的路径去显示） */
+    fun invalidateResolvedPaths() {
+        posterPaths.clear()
+        readySignals.clear()
     }
 
     /**
@@ -244,8 +473,8 @@ class ImageUrlResolver(
         if (pickCodes.isEmpty() || limit <= 0 || !mediaCacheEnabled()) return emptyList()
         val dir = File(cacheDir, MEDIA_DIR)
         return withContext(Dispatchers.IO) {
-            val names = runCatching { dir.list() }.getOrNull()?.toHashSet()
-                ?: return@withContext emptyList()
+            // 同一代预取里所有库共用这份目录快照：只 stat 一次目录，不再每个库 list 一遍
+            val names = mediaDirNamesOf(dir)
             if (names.isEmpty()) return@withContext emptyList()
             val hits = ArrayList<String>(limit)
             // 去重：同一个 pick_code 重复出现时不能把同一张海报铺两次
@@ -444,7 +673,12 @@ class ImageUrlResolver(
      * 否则占用会一直超着，直到用户下次下载一张新海报才降下来。
      */
     suspend fun sweepPosterCache(cacheDir: File) = withContext(Dispatchers.IO) {
-        pruneCache(File(cacheDir, MEDIA_DIR), mediaCacheMaxBytes())
+        val dir = File(cacheDir, MEDIA_DIR)
+        val maxBytes = mediaCacheMaxBytes()
+        synchronized(sweepLock) {
+            pruneCache(dir, maxBytes)
+            gateFor(MEDIA_DIR).markSwept()
+        }
     }
 
     /**
@@ -462,6 +696,8 @@ class ImageUrlResolver(
         val mediaDir = File(cacheDir, MEDIA_DIR)
         val hugeDir = File(cacheDir, HUGE_DIR)
         pickCodes.filter { it.isNotBlank() }.distinct().forEach { pc ->
+            // 内存里那份路径也要一起摘掉：留着的话，UI 会用"刚被删掉的路径"去加载
+            posterPaths.remove(pc)
             targetOf(mediaDir, pc).delete()
             // 由这张背景图裁出来的兜底海报也一起删（键是背景图 pickCode；手动裁剪过会带版本号）
             val rev = cropStore?.get(pc)?.rev ?: 0
@@ -472,37 +708,107 @@ class ImageUrlResolver(
         }
     }
 
+    private fun gateFor(dirName: String): CacheSweepGate =
+        sweepGates.computeIfAbsent(dirName) { CacheSweepGate() }
+
+    /**
+     * 写入后的淘汰检查：只有累计新增字节到阈值（或本目录进程内还没扫过）才真正列目录。
+     * 扫描放在 `sweepLock` 里串行，避免批量下载时多个协程同时扫同一目录。
+     */
+    private fun maybePruneCache(dirName: String, dir: File, maxBytes: Long, addedBytes: Long) {
+        synchronized(sweepLock) {
+            val gate = gateFor(dirName)
+            if (!gate.recordWrite(addedBytes, maxBytes)) return
+            pruneCache(dir, maxBytes)
+            gate.markSwept()
+        }
+    }
+
     private suspend fun fetchBytesToCache(stableKey: String, url: String, cacheDir: File, dirName: String, maxBytes: Long): File =
-        // 加了稳定 key 之后，同一张图的**不同 URL**会指向同一个文件（以前是不同文件、互不干扰），
-        // 所以这里必须串行化，否则两次并发下载会往同一个文件里交错写。
-        // 实际只有一个当前页在下载，串行化的开销可以忽略。
-        fetchLock.withLock {
-            withContext(Dispatchers.IO) {
-                val dir = File(cacheDir, dirName).apply { mkdirs() }
-                val target = targetOf(dir, stableKey)
-                if (target.exists() && target.length() > 0L) {
-                    // 复用时把 mtime 顶到现在：pruneCache 的"最久未用"就是靠它判断的
-                    target.setLastModified(System.currentTimeMillis())
-                } else {
-                    val tmp = File(dir, "${target.name}.tmp")
-                    client.newCall(Request.Builder().url(url).build()).execute().use { resp ->
-                        check(resp.isSuccessful) { "HTTP ${resp.code}" }
-                        val body = resp.body ?: error("空响应")
-                        body.byteStream().use { input ->
-                            tmp.outputStream().use { output -> input.copyTo(output) }
+        // 同一张图的不同 URL 指向同一个文件（稳定 key），所以**按 key** 串行化，避免并发交错写。
+        // ☠ 不能再用一把全局锁：快速滑动时第 20 张会被前 19 张的下完卡住。
+        // 另外整体限流（而不是完全不限）—— 一屏几十张同时下，CDN 那头也扛不住。
+        withKeyLock(stableKey) {
+            fetchSemaphore.withPermit {
+                withContext(Dispatchers.IO) {
+                    val dir = File(cacheDir, dirName).apply { mkdirs() }
+                    val target = targetOf(dir, stableKey)
+                    val writtenBytes: Long
+                    if (target.exists() && target.length() > 0L) {
+                        // 复用时把 mtime 顶到现在：pruneCache 的"最久未用"就是靠它判断的
+                        target.setLastModified(System.currentTimeMillis())
+                        writtenBytes = 0L
+                    } else {
+                        val tmp = File(dir, "${target.name}.tmp")
+                        // ★ 可取消：卡片滚出视口后这个协程会被取消，必须让 HTTP 也真的停下来，
+                        //   否则一次快速滑动会留下几十个"没人要但还在下"的请求
+                        downloadTo(tmp, url)
+                        // 先写临时文件再改名：下载中途被杀不会留下"半个文件"被当成有效缓存。
+                        // 那种坏文件永远不会被重下（exists() && length>0 就复用），这张图会永久打不开。
+                        if (!tmp.renameTo(target)) {
+                            tmp.copyTo(target, overwrite = true)
+                            tmp.delete()
                         }
+                        writtenBytes = target.length()
                     }
-                    // 先写临时文件再改名：下载中途被杀不会留下"半个文件"被当成有效缓存。
-                    // 那种坏文件永远不会被重下（exists() && length>0 就复用），这张图会永久打不开。
-                    if (!tmp.renameTo(target)) {
-                        tmp.copyTo(target, overwrite = true)
-                        tmp.delete()
-                    }
+                    // 不再每次写入都列目录：累计到阈值（或进程内第一次写入）才全量淘汰
+                    maybePruneCache(dirName, dir, maxBytes, writtenBytes)
+                    target
                 }
-                pruneCache(dir, maxBytes)
-                target
             }
         }
+
+    private suspend fun <T> withKeyLock(key: String, block: suspend () -> T): T {
+        // 锁按 key 建、用完不删：key 总量就是缓存里的图片数（几千），一个空 Mutex 几十字节。
+        // 用 computeIfAbsent 而不是 getOrPut：后者对 ConcurrentHashMap 不是原子操作，
+        // 同一张图的两个协程同时进来可能各建一把锁，然后同时往一个文件里写
+        val mutex = keyLocks.computeIfAbsent(key) { Mutex() }
+        return mutex.withLock { block() }
+    }
+
+    /**
+     * 把 URL 的字节写进 [tmp]（可取消）。
+     *
+     * 用 OkHttp 的 enqueue 而不是 execute：execute 是阻塞调用，协程被取消（卡片滚出视口）
+     * 它也不知道，会把整张图下完才放手 —— 快速滑动时这些"没人要的下载"正好堵住后面的。
+     */
+    private suspend fun downloadTo(tmp: File, url: String) {
+        val call = client.newCall(Request.Builder().url(url).build())
+        try {
+            suspendCancellableCoroutine<Unit> { cont ->
+                cont.invokeOnCancellation { runCatching { call.cancel() } }
+                call.enqueue(object : okhttp3.Callback {
+                    override fun onFailure(c: okhttp3.Call, e: IOException) {
+                        if (cont.isActive) cont.resumeWith(Result.failure(e))
+                    }
+
+                    override fun onResponse(c: okhttp3.Call, response: okhttp3.Response) {
+                        response.use { resp ->
+                            if (!resp.isSuccessful) {
+                                if (cont.isActive) cont.resumeWith(Result.failure(IOException("HTTP ${resp.code}")))
+                                return
+                            }
+                            runCatching {
+                                val body = resp.body ?: throw IOException("空响应")
+                                body.byteStream().use { input ->
+                                    tmp.outputStream().use { output -> input.copyTo(output) }
+                                }
+                            }.onSuccess {
+                                // 写完了才发现已经被取消：协程不会再来改名，把临时文件清掉，
+                                // 否则 media_img 里会攒下一堆永远用不上的 .tmp
+                                if (cont.isActive) cont.resume(Unit) else tmp.delete()
+                            }.onFailure { e ->
+                                if (cont.isActive) cont.resumeWith(Result.failure(e))
+                            }
+                        }
+                    }
+                })
+            }
+        } catch (e: Throwable) {
+            tmp.delete()
+            throw e
+        }
+    }
 
     private fun now(): Long = System.currentTimeMillis()
 
@@ -514,6 +820,18 @@ class ImageUrlResolver(
 
         /** 直链签名有效期按 30 分钟算，留 10 分钟余量避免拿到临期链接 */
         private const val SIGN_TTL_MS = 20L * 60 * 1000
+
+        /** 预取一次带多少个 pick_code（downurl 支持逗号分隔）：URL/表单长度与"一次解析一整屏"的折中 */
+        private const val DOWNURL_CHUNK = 40
+
+        /** 一次视口预取最多处理多少张（再往后滑会重新触发，不必一把吃完） */
+        private const val WARM_MAX = 80
+
+        /** 海报字节的并发下载数：再多就只是和 CDN 互相排队，还容易把内存打满 */
+        private const val DOWNLOAD_CONCURRENCY = 3
+
+        /** 命中落盘缓存时顶 mtime 的最小间隔（LRU 靠它判"最久未用"，不必每次读都写元数据） */
+        private const val TOUCH_INTERVAL_MS = 10L * 60 * 1000
 
         /** 兜底海报的键前缀：和普通图共用命名规则，但要能一眼看出它是"裁出来的" */
         private const val DERIVED_PREFIX = "poster-from-fanart|"

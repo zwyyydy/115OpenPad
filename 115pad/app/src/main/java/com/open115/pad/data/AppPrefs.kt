@@ -94,18 +94,15 @@ class AppPrefs(private val context: Context) {
         it[KEY_WALLPAPER_BLUR] = (v.coerceIn(0f, 1f) * 100).roundToInt()
     }
 
-    // ---- 壁纸玻璃卡（列表行）三参数：设置里可调 ----
+    // ---- 壁纸玻璃卡（列表行）参数：卡片透明度与行间缝隙可在设置里调；圆角统一走标准 ----
     val glassCardAlpha: Flow<Float> = context.appDataStore.data.map { (it[KEY_GLASS_ALPHA] ?: 78) / 100f }
     val glassGapDp: Flow<Int> = context.appDataStore.data.map { it[KEY_GLASS_GAP] ?: 8 }
-    val glassRadiusDp: Flow<Int> = context.appDataStore.data.map { it[KEY_GLASS_RADIUS] ?: 14 }
 
     suspend fun setGlassCardAlpha(v: Float) = context.appDataStore.edit {
         it[KEY_GLASS_ALPHA] = (v.coerceIn(0f, 1f) * 100).roundToInt()
     }
 
     suspend fun setGlassGapDp(v: Int) = context.appDataStore.edit { it[KEY_GLASS_GAP] = v.coerceIn(0, 24) }
-
-    suspend fun setGlassRadiusDp(v: Int) = context.appDataStore.edit { it[KEY_GLASS_RADIUS] = v.coerceIn(0, 28) }
 
     // ---- 后台任务：任务进行时防止被杀（设置 → 后台任务） ----
 
@@ -150,6 +147,17 @@ class AppPrefs(private val context: Context) {
 
     suspend fun setLogToFile(on: Boolean) = context.appDataStore.edit { it[KEY_LOG_TO_FILE] = on }
 
+    // ---- 实验室：API 访问统计 ----
+    /**
+     * 是否统计 115 API 的分类调用次数并捕获「已达访问上限」现场。
+     * 默认关：只在排查频控规则时打开，长期开只是多存一点内存里的时间戳。
+     */
+    val apiAccessStatsEnabled: Flow<Boolean> =
+        context.appDataStore.data.map { it[KEY_API_ACCESS_STATS] ?: false }
+
+    suspend fun setApiAccessStatsEnabled(on: Boolean) =
+        context.appDataStore.edit { it[KEY_API_ACCESS_STATS] = on }
+
     companion object {
         /** 「全局请求间隔」的档位（设置页直接渲染这一份） */
         val API_RATE_OPTIONS = listOf(
@@ -171,9 +179,9 @@ class AppPrefs(private val context: Context) {
         private val KEY_WALLPAPER_BLUR = intPreferencesKey("wallpaper_blur")
         private val KEY_GLASS_ALPHA = intPreferencesKey("glass_card_alpha")
         private val KEY_GLASS_GAP = intPreferencesKey("glass_gap_dp")
-        private val KEY_GLASS_RADIUS = intPreferencesKey("glass_radius_dp")
         private val KEY_KEEP_ALIVE = booleanPreferencesKey("keep_alive")
         private val KEY_API_RATE = longPreferencesKey("api_rate_interval_ms")
         private val KEY_LOG_TO_FILE = booleanPreferencesKey("log_to_file")
+        private val KEY_API_ACCESS_STATS = booleanPreferencesKey("api_access_stats_enabled")
     }
 }

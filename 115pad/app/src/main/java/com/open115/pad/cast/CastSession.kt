@@ -98,6 +98,15 @@ internal object CastSession {
     var sourcePickCode: String = ""
         private set
 
+    /**
+     * 这一次投的是**本机文件**时，它的 uri（否则为空）。
+     *
+     * 本地源没有 pick_code（[sourcePickCode] 会是空串），停止投屏后要判断"电视上放的这部
+     * 是不是平板手上的这部"就只能靠它。语义与 [sourcePickCode] 平行，不随 stop 清空。
+     */
+    var sourceLocalUri: String? = null
+        private set
+
     /** 投屏片的标题：通知与遥控界面都显示它（通知点击回遥控器时要带上） */
     var sourceTitle: String = ""
         private set
@@ -113,6 +122,18 @@ internal object CastSession {
     private var appContext: Context? = null
 
     fun isActive(): Boolean = _state.value is CastUiState.Casting || _state.value is CastUiState.Connecting
+
+    /**
+     * 当前会话正在连/正在投的设备（null = 空闲）。
+     *
+     * ★ 不能只看 [device] 字段：它是在 start **成功收尾**时才写的，Connecting 期间还是空的。
+     *   而"已经在投屏时再点投屏"这条捷径要的正是"这一秒投给谁"，所以从状态里取。
+     */
+    fun activeDevice(): CastDevice? = when (val s = _state.value) {
+        is CastUiState.Casting -> s.device
+        is CastUiState.Connecting -> s.device
+        else -> null
+    }
 
     /**
      * 开始投屏。成功返回 null，失败返回给用户看的原因。
@@ -138,6 +159,25 @@ internal object CastSession {
         resolveUrl: (suspend (String) -> String?)? = null,
         /** 当前集的外挂字幕直链（PadTv 通道挂给电视当文本轨；DLNA 忽略） */
         subtitles: List<CastSubtitle> = emptyList(),
+        /** 回源/直拉要补的请求头（网页投屏的 Referer/Cookie/浏览器 UA；115 投屏为空） */
+        headers: Map<String, String> = emptyMap(),
+        /**
+         * 即使目标是电视端也走**平板中转**（网页投屏用）：
+         * - Referer/Cookie/浏览器 UA 由平板补（电视端只拿到一个普通的局域网地址）；
+         * - 平板上的 VPN/代理才会生效，电视只连平板；
+         * - 代价是平板必须保活（中转在本机）。
+         * HLS 也支持中转：中转会把播放列表里的分片/密钥/嵌套列表地址全部改写成本机地址。
+         */
+        forceRelay: Boolean = false,
+        /** 上游是 HLS（调用方已知时传；没传也会按地址/文件名再判一次） */
+        hls: Boolean = false,
+        /**
+         * 投的是**本机文件**（content:// / file://）时它的 uri。
+         *
+         * 非空时强制走平板中转：电视拿不到平板上的文件，只能由中转把字节喂出去。
+         * [sourceUrl] 在这条路上不参与（本地源没有"上游地址"）。
+         */
+        localUri: String? = null,
     ): String? = withContext(Dispatchers.IO) {
         mutex.withLock {
             stopInternalLocked(sendStop = true)
@@ -145,15 +185,69 @@ internal object CastSession {
             lastRemotePickCode = ""
             _state.value = CastUiState.Connecting(device)
 
-            val mime = castMimeOf(fileName)
+            val isHls = hls ||
+                fileName.substringBefore('?').substringBefore('#').endsWith(".m3u8", ignoreCase = true) ||
+                sourceUrl.substringBefore('?').substringBefore('#').endsWith(".m3u8", ignoreCase = true)
+            val mime = if (isHls) "application/x-mpegURL" else castMimeOf(fileName)
             val padTvSubs = subtitles.map { PadTvSubtitle(url = it.url, mime = it.mime, name = it.name) }
 
-            // 两条通道：电视端接收器（免中转直连）/ DLNA 渲染器（通用兼容，需本机中转）
+            // 两条通道：电视端接收器（免中转直连）/ DLNA 渲染器（通用兼容，需本机中转）。
+            // forceRelay 把电视端那条也压到中转上（见参数注释）；本地文件也必须中转 ——
+            // 电视拿不到平板上的 content://，这是唯一能把字节送出去的路径。
+            val isLocal = localUri != null
+            val useRelay = device.target != CastTarget.PadTv || forceRelay || isLocal
+            var relayServer: CastRelayServer? = null
+            val relayUrl = if (useRelay) {
+                val server = CastRelayServer(http)
+                val url = try {
+                    server.start(
+                        sourceUrl = sourceUrl,
+                        fileName = fileName,
+                        mime = mime,
+                        headers = headers,
+                        hls = isHls,
+                        // 本地源：中转按 Range 从 ContentResolver 读，电视那侧看到的是一条普通 HTTP 流
+                        localSource = localUri?.let { UriLocalSource(context.applicationContext, it) },
+                    )
+                } catch (e: Exception) {
+                    _state.value = CastUiState.Idle
+                    return@withLock e.message ?: "本机中转启动失败"
+                }
+                relayServer = server
+                url
+            } else {
+                null
+            }
+            relay = relayServer
+            // 中转在本机：电视端也**必须保活**（锁屏/退出界面后还得继续喂流）；直拉不用。
+            // 保活服务起不来只影响"锁屏后还稳不稳"，不该阻断这次投屏
+            runCatching { CastService.start(context, device.name, keepAlive = relayServer != null) }
+
             val error: Throwable? = if (device.target == CastTarget.PadTv) {
                 // ★ 直链与 UA 一起交给电视、由它自己拉流；平板发完这条指令就自由了
                 val remote = PadTvClient(http, device.avTransportUrl)
+                // 直拉时网页投屏要带浏览器 UA；走中转则由中转补，电视端给个普通 UA 即可
+                val tvUa = if (relayServer != null) {
+                    APP_USER_AGENT
+                } else {
+                    headers.entries.firstOrNull { it.key.equals("User-Agent", ignoreCase = true) }
+                        ?.value?.takeIf { it.isNotBlank() } ?: APP_USER_AGENT
+                }
                 val e = runCatching {
-                    remote.play(sourceUrl, title, mime, startMs, APP_USER_AGENT, pickCode, token, padTvSubs)
+                    remote.play(
+                        url = relayUrl ?: sourceUrl,
+                        title = title,
+                        // 扩展名推不出类型时（网页投屏常见）交给电视端嗅探：带着 octet-stream
+                        // 反而会让它挑错解复用器
+                        mime = mime.takeIf { it != "application/octet-stream" },
+                        positionMs = startMs,
+                        ua = tvUa,
+                        // 本机文件没有 pick_code：传 uri 上去电视会拿它去请求 115 接口，必然失败
+                        pickCode = if (isLocal) "" else pickCode,
+                        token = token,
+                        subs = padTvSubs,
+                        headers = if (relayServer != null) emptyMap() else headers,
+                    )
                 }.exceptionOrNull()
                 if (e == null) {
                     padTv = remote
@@ -176,27 +270,13 @@ internal object CastSession {
                             )
                         }
                     }
-                    // 通知：PadTv 不需要保活（流是电视自己拉的），但**离开播放页之后要有一条
-                    // 回到遥控器的路**——通知就是那个入口（点击落到播放页，也就是遥控界面）
-                    runCatching { CastService.start(context, device.name, keepAlive = false) }
                 }
                 e
             } else {
-                val server = CastRelayServer(http)
-                val localUrl = try {
-                    server.start(sourceUrl, fileName, mime)
-                } catch (e: Exception) {
-                    _state.value = CastUiState.Idle
-                    return@withLock e.message ?: "本机中转启动失败"
-                }
-                relay = server
-                // 保活服务起不来只影响"锁屏后还稳不稳"，不该阻断这次投屏
-                runCatching { CastService.start(context, device.name, keepAlive = true) }
-
                 val dlna = DlnaClient(http, device)
                 client = dlna
                 runCatching {
-                    dlna.setAvTransportUri(localUrl, title, mime)
+                    dlna.setAvTransportUri(relayUrl!!, title, mime)
                     delay(400)
                     dlna.play()
                     // 从本地播放位置接着投；电视不支持 seek 就算了，从头播也算合理降级
@@ -215,7 +295,10 @@ internal object CastSession {
             }
 
             this@CastSession.device = device
+            // 记住这一台：下次投屏先单播探它（几十毫秒），不用干等广播；也是"投屏中再点投屏直接投"的依据
+            CastHistory.remember(appContext ?: context, device)
             sourcePickCode = pickCode
+            sourceLocalUri = localUri
             sourceTitle = title
             lastPositionMs = startMs.coerceAtLeast(0)
             _progress.value = CastProgress(startMs.coerceAtLeast(0), 0)
@@ -223,7 +306,8 @@ internal object CastSession {
             Log.i(
                 TAG,
                 if (device.target == CastTarget.PadTv) {
-                    "已投屏到 ${device.name}（电视端直拉，免中转）"
+                    if (relayServer != null) "已投屏到 ${device.name}（电视端拉本机中转）"
+                    else "已投屏到 ${device.name}（电视端直拉，免中转）"
                 } else {
                     "已投屏到 ${device.name}"
                 },

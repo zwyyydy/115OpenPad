@@ -3,7 +3,9 @@ package com.open115.pad.data
 import android.content.Context
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.Flow
@@ -77,6 +79,15 @@ class TransferLog(private val context: Context) {
     val uploads: Flow<List<UploadRecord>> = context.transferDataStore.data
         .map { decode(it[KEY_UPLOADS]) }
 
+    /**
+     * 「仅删除下载记录」隐藏掉的 DownloadManager 任务 id。
+     *
+     * 这些任务不调用 `DownloadManager.remove()`——旧系统上它可能连带删除已落盘的文件；
+     * 改为在传输中心的下载列表里按 id 过滤掉，文件原样保留在公共下载目录。
+     */
+    val hiddenDownloads: Flow<Set<Long>> = context.transferDataStore.data
+        .map { p -> p[KEY_HIDDEN_DOWNLOADS].orEmpty().mapNotNull { it.toLongOrNull() }.toSet() }
+
     suspend fun addDownload(rec: DownloadRecord) = context.transferDataStore.edit { p ->
         p[KEY_DOWNLOADS] = Json.encodeToString(
             (decode<DownloadRecord>(p[KEY_DOWNLOADS]).filterNot { it.id == rec.id } + rec)
@@ -88,6 +99,30 @@ class TransferLog(private val context: Context) {
         val cur = decode<DownloadRecord>(p[KEY_DOWNLOADS])
         val next = cur.filterNot { it.id == id }
         if (next.size != cur.size) p[KEY_DOWNLOADS] = Json.encodeToString(next)
+    }
+
+    /** 批量摘掉下载历史记录（多选彻底删除后调用） */
+    suspend fun removeDownloads(ids: Collection<Long>) {
+        if (ids.isEmpty()) return
+        context.transferDataStore.edit { p ->
+            val cur = decode<DownloadRecord>(p[KEY_DOWNLOADS])
+            val next = cur.filterNot { it.id in ids }
+            if (next.size != cur.size) p[KEY_DOWNLOADS] = Json.encodeToString(next)
+        }
+    }
+
+    /**
+     * 仅删除下载记录（可多条）：摘掉历史记录并把任务 id 记入隐藏集合（列表不再显示），
+     * **不调用 DownloadManager.remove、不删已下载文件**。一次 edit 完成，避免列表短暂闪回。
+     */
+    suspend fun detachDownloads(ids: Collection<Long>) {
+        if (ids.isEmpty()) return
+        context.transferDataStore.edit { p ->
+            val cur = decode<DownloadRecord>(p[KEY_DOWNLOADS])
+            val next = cur.filterNot { it.id in ids }
+            if (next.size != cur.size) p[KEY_DOWNLOADS] = Json.encodeToString(next)
+            p[KEY_HIDDEN_DOWNLOADS] = p[KEY_HIDDEN_DOWNLOADS].orEmpty() + ids.map { it.toString() }
+        }
     }
 
     /** 记一条"上传中"，返回记录 id 供结束后回填 */
@@ -258,18 +293,21 @@ class TransferLog(private val context: Context) {
         const val MAX_CONCURRENT_UPLOADS = 2
         val KEY_DOWNLOADS = stringPreferencesKey("download_records")
         val KEY_UPLOADS = stringPreferencesKey("upload_records")
+        val KEY_HIDDEN_DOWNLOADS = stringSetPreferencesKey("hidden_download_ids")
     }
 
     /** 进程内正在上传/已认领续传的记录 id（内存态，防恢复扫描与进行中的上传双开） */
-    private val activeUploads = mutableSetOf<Long>()
-    private val resuming = mutableSetOf<Long>()
+    // 全部并发容器：写入方有 IO 池（上传协程）与主线程（传输中心 UI）两侧，
+    // HashSet/HashMap 并发写有结构损坏风险，意图集合被并发踩踏的代价是丢暂停/取消意图。
+    private val activeUploads = ConcurrentHashMap.newKeySet<Long>()
+    private val resuming = ConcurrentHashMap.newKeySet<Long>()
 
     /** 上传协程 Job（recordId → Job），TransferScreen 暂停/取消用 */
-    private val uploadJobs = mutableMapOf<Long, Job>()
+    private val uploadJobs = ConcurrentHashMap<Long, Job>()
 
     /** 暂停/取消意图登记：请求方先登记再 cancel 协程，catch 分支消费意图分类落地 */
-    private val pauseRequests = mutableSetOf<Long>()
-    private val cancelRequests = mutableSetOf<Long>()
+    private val pauseRequests = ConcurrentHashMap.newKeySet<Long>()
+    private val cancelRequests = ConcurrentHashMap.newKeySet<Long>()
 
     // ==================== 上传并发闸 ====================
 

@@ -34,6 +34,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.outlined.BookmarkBorder
+import androidx.compose.material.icons.outlined.AccountTree
 import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.CreateNewFolder
@@ -74,6 +75,7 @@ import androidx.compose.ui.unit.dp
 import com.open115.pad.appContainer
 import com.open115.pad.data.FileItem
 import com.open115.pad.data.QuickDir
+import com.open115.pad.data.isArchiveName
 import com.open115.pad.data.isTextFile
 import com.open115.pad.ui.components.ConfirmDialog
 import com.open115.pad.ui.components.TextEntryDialog
@@ -82,6 +84,7 @@ import com.open115.pad.ui.components.isImageItem
 import com.open115.pad.ui.components.videoExts
 import com.open115.pad.ui.theme.AppColors
 import com.open115.pad.ui.theme.KindBadge
+import com.open115.pad.ui.theme.liquidGlass
 import com.open115.pad.util.Format
 import androidx.compose.ui.platform.LocalContext
 import kotlinx.coroutines.launch
@@ -113,6 +116,14 @@ fun DualPaneContent(
     onActivate: (FilesViewModel, FileItem) -> Unit = { _, _ -> },
     /** 用户触摸了哪一栏（点行、滚动、点头部都算）：true=左栏。返回键的分级处理跟着它走 */
     onPaneOperate: (Boolean) -> Unit = {},
+    /** 云解压：fromLeft 指在哪一栏；items 是该栏选择集里的压缩包 */
+    onUnzip: (fromLeft: Boolean, items: List<FileItem>) -> Unit = { _, _ -> },
+    /** 导出某一栏的当前目录树 */
+    onExportTree: (fromLeft: Boolean) -> Unit = {},
+    /** 云任务（云解压/导出目录树）在后台跑、弹窗被收起时的横幅文案；null=不显示 */
+    hiddenWebTask: String? = null,
+    /** 点横幅：把云任务的进度弹窗叫回来 */
+    onShowWebTask: () -> Unit = {},
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -153,12 +164,15 @@ fun DualPaneContent(
             }
         }
 
+        // 云任务被收起后的细横幅：两栏共用一条挂在最上面（任务是应用级的，两栏各挂一条就是重复）
+        hiddenWebTask?.let { label -> WebTaskBanner(label, onShowWebTask) }
+
         Box(Modifier.weight(1f)) {
             Row(Modifier.fillMaxSize()) {
-                DualPaneColumn(vmA, quickDirs, Modifier.weight(1f), notify, onActivate) { onPaneOperate(true) }
+                DualPaneColumn(vmA, quickDirs, Modifier.weight(1f), notify, onActivate, onExportTree = { onExportTree(true) }) { onPaneOperate(true) }
                 // 中缝分隔线：窄屏上两栏的分界要一眼可辨
                 Box(Modifier.width(1.dp).fillMaxHeight().background(AppColors.CardBorder))
-                DualPaneColumn(vmB, quickDirs, Modifier.weight(1f), notify, onActivate) { onPaneOperate(false) }
+                DualPaneColumn(vmB, quickDirs, Modifier.weight(1f), notify, onActivate, onExportTree = { onExportTree(false) }) { onPaneOperate(false) }
             }
 
             // 底部浮动操作条：任一栏有勾选就升起；两栏同时有勾选则两组按钮都给。
@@ -166,11 +180,20 @@ fun DualPaneContent(
             val uiA by vmA.ui.collectAsState()
             val uiB by vmB.ui.collectAsState()
             var pendingDelete by remember { mutableStateOf<Boolean?>(null) }
+            val archivesA = uiA.items.filter {
+                it.fid in uiA.selection && !it.isDir && isArchiveName(it.fn)
+            }
+            val archivesB = uiB.items.filter {
+                it.fid in uiB.selection && !it.isDir && isArchiveName(it.fn)
+            }
             CrossActionBar(
                 leftSel = uiA.selection.size,
                 rightSel = uiB.selection.size,
+                leftArchives = archivesA.size,
+                rightArchives = archivesB.size,
                 onCross = { fromLeft, copy -> cross(if (fromLeft) vmA else vmB, if (fromLeft) vmB else vmA, copy) },
                 onDelete = { fromLeft -> pendingDelete = fromLeft },
+                onUnzip = { fromLeft -> onUnzip(fromLeft, if (fromLeft) archivesA else archivesB) },
                 onClear = { vmA.clearSelection(); vmB.clearSelection() },
                 modifier = Modifier.align(Alignment.BottomCenter),
             )
@@ -201,6 +224,8 @@ private fun DualPaneColumn(
     modifier: Modifier = Modifier,
     notify: (String?) -> Unit,
     onActivate: (FilesViewModel, FileItem) -> Unit,
+    /** 导出这一栏当前目录的目录树（网页会话功能） */
+    onExportTree: () -> Unit = {},
     /** 这一栏被触摸（点行/滚动/点头部）时回调：用来记"最近操作的是哪一栏" */
     onOperate: () -> Unit,
 ) {
@@ -334,6 +359,9 @@ private fun DualPaneColumn(
                     )
                 }
             }
+            IconButton(onClick = onExportTree) {
+                Icon(Icons.Outlined.AccountTree, contentDescription = "导出目录树", modifier = Modifier.size(18.dp))
+            }
             IconButton(onClick = { vm.refresh() }) {
                 Icon(Icons.Outlined.Refresh, contentDescription = "刷新", modifier = Modifier.size(18.dp))
             }
@@ -357,27 +385,53 @@ private fun DualPaneColumn(
                     listState.firstVisibleItemScrollOffset
             }.collect { (k, off) -> scrollMap[key] = k to off }
         }
-        LazyColumn(Modifier.weight(1f), state = listState) {
-            items(ui.display, key = { it.fid ?: it.fn }) { item ->
-                DualFileRow(
-                    item = item,
-                    selected = item.fid != null && item.fid in ui.selection,
-                    highlightSeq = ui.highlight?.takeIf { it == item.fn }?.let { ui.highlightSeq },
-                    onBodyClick = {
-                        when {
-                            item.isDir -> vm.openDir(item)
-                            // 视频/图片/文本：点本体直接预览（与单面板同一套）；其余类型点本体 = 勾选
-                            item.isv == 1 ||
-                                item.fn.substringAfterLast('.', "").lowercase() in videoExts ||
-                                isImageItem(item) ||
-                                isTextFile(item.fn) -> onActivate(vm, item)
-                            else -> vm.toggleSelect(item.fid)
-                        }
-                    },
-                    onCircleClick = { vm.toggleSelect(item.fid) },
-                    onLongClick = { vm.toggleSelect(item.fid) },
-                )
+        Box(Modifier.weight(1f)) {
+            LazyColumn(Modifier.fillMaxSize(), state = listState) {
+                items(ui.display, key = { it.fid ?: it.fn }) { item ->
+                    DualFileRow(
+                        item = item,
+                        selected = item.fid != null && item.fid in ui.selection,
+                        highlightSeq = ui.highlightSeq.takeIf {
+                            (ui.highlightFid != null && item.fid == ui.highlightFid) ||
+                                (ui.highlight != null && item.fn == ui.highlight)
+                        },
+                        onBodyClick = {
+                            when {
+                                item.isDir -> vm.openDir(item)
+                                // 视频/图片/文本：点本体直接预览（与单面板同一套）；其余类型点本体 = 勾选
+                                item.isv == 1 ||
+                                    item.fn.substringAfterLast('.', "").lowercase() in videoExts ||
+                                    isImageItem(item) ||
+                                    isTextFile(item.fn) -> onActivate(vm, item)
+                                else -> vm.toggleSelect(item.fid)
+                            }
+                        },
+                        onCircleClick = { vm.toggleSelect(item.fid) },
+                        onLongClick = { vm.toggleSelect(item.fid) },
+                    )
+                }
             }
+            // 双栏里每栏也是独立目录：同样按该栏的可见条目数启用回顶/到底按钮
+            ScrollEdgeJumpButtons(
+                itemCount = ui.display.size,
+                loadedCount = ui.items.size,
+                totalCount = ui.count,
+                loadingMore = ui.loadingMore,
+                onLoadMore = vm::loadMore,
+                viewMode = 0,
+                displayKey = ui.displayKey,
+                listState = listState,
+                gridState = null,
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    // 多选时底部跨栏操作条是盖在两栏之上的浮层：把按钮组抬到条上方，别被挡住
+                    .padding(
+                        start = 10.dp,
+                        top = 10.dp,
+                        end = 10.dp,
+                        bottom = if (ui.selectMode) 72.dp else 10.dp,
+                    ),
+            )
         }
     }
 
@@ -478,8 +532,11 @@ private fun DualFileRow(
 private fun CrossActionBar(
     leftSel: Int,
     rightSel: Int,
+    leftArchives: Int = 0,
+    rightArchives: Int = 0,
     onCross: (fromLeft: Boolean, copy: Boolean) -> Unit,
     onDelete: (fromLeft: Boolean) -> Unit,
+    onUnzip: (fromLeft: Boolean) -> Unit = {},
     onClear: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -491,21 +548,20 @@ private fun CrossActionBar(
             exit = fadeOut() + slideOutVertically { it },
             modifier = Modifier.align(Alignment.BottomCenter),
         ) {
-            Surface(
-                modifier = Modifier.padding(bottom = 12.dp).shadow(8.dp, RoundedCornerShape(50)),
-                shape = RoundedCornerShape(50),
-                color = Color(0xE6FFFFFF),
-                border = androidx.compose.foundation.BorderStroke(1.dp, C.CardBorder),
+            Row(
+                Modifier
+                    .padding(bottom = 12.dp)
+                    .liquidGlass(RoundedCornerShape(16.dp), elevation = 14.dp)
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 14.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Row(
-                    Modifier.padding(horizontal = 14.dp, vertical = 8.dp).horizontalScroll(rememberScrollState()),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
                     if (leftSel > 0) {
                         Text("已选 $leftSel 项", style = MaterialTheme.typography.labelLarge, color = C.TextPrimary)
                         CrossButton("移 ${leftSel} 项 →") { onCross(true, false) }
                         CrossButton("复 ${leftSel} 项 →", tonal = true) { onCross(true, true) }
+                        if (leftArchives > 0) CrossButton("解压 $leftArchives 项", tonal = true) { onUnzip(true) }
                         CrossButton("删 ${leftSel} 项", danger = true) { onDelete(true) }
                     }
                     if (rightSel > 0) {
@@ -513,6 +569,7 @@ private fun CrossActionBar(
                         Text("已选 $rightSel 项", style = MaterialTheme.typography.labelLarge, color = C.TextPrimary)
                         CrossButton("← 移 ${rightSel} 项") { onCross(false, false) }
                         CrossButton("← 复 ${rightSel} 项", tonal = true) { onCross(false, true) }
+                        if (rightArchives > 0) CrossButton("← 解压 $rightArchives 项", tonal = true) { onUnzip(false) }
                         CrossButton("删 ${rightSel} 项", danger = true) { onDelete(false) }
                     }
                     IconButton(onClick = onClear, modifier = Modifier.size(28.dp)) {
@@ -522,13 +579,13 @@ private fun CrossActionBar(
             }
         }
     }
-}
 
 @Composable
 private fun CrossButton(text: String, tonal: Boolean = false, danger: Boolean = false, onClick: () -> Unit) {
     val C = AppColors
     Button(
         onClick = onClick,
+        shape = RoundedCornerShape(12.dp),
         modifier = Modifier.height(32.dp),
         contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 12.dp),
         colors = when {

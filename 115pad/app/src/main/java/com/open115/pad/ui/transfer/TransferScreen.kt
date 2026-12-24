@@ -1,10 +1,16 @@
 package com.open115.pad.ui.transfer
 
+import android.app.Activity
 import android.app.DownloadManager
 import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.os.Environment
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.IntentSenderRequest
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -31,6 +37,8 @@ import androidx.compose.material.icons.outlined.OpenInNew
 import androidx.compose.material.icons.outlined.Pause
 import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.Refresh
+import androidx.compose.material3.Button
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -47,6 +55,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -65,10 +74,12 @@ import com.open115.pad.data.resumeUploadRecord
 import com.open115.pad.player.MusicPlayerActivity
 import com.open115.pad.player.PlayerActivity
 import com.open115.pad.ui.components.isLocalPlayable
+import com.open115.pad.ui.offline.CloudJumpTarget
 import com.open115.pad.ui.offline.OfflineEmbedded
 import com.open115.pad.ui.offline.OfflineViewModel
 import com.open115.pad.ui.recycle.RecycleEmbedded
 import com.open115.pad.ui.recycle.RecycleViewModel
+import com.open115.pad.ui.theme.LiquidTopBar
 import com.open115.pad.ui.theme.AppCard
 import com.open115.pad.ui.theme.AppChip
 import com.open115.pad.ui.theme.AppColors
@@ -90,7 +101,7 @@ import com.open115.pad.ui.components.FadeAlertDialog
  * 下载：不另建任务表，状态直接查系统；只额外记"什么时候开始下的"（DownloadManager 不提供）。
  * 上传：小文件直传没有进度过程；大文件分片上传按百分比回写 uploaded，行内显示已传字节与进度条。
  */
-private data class DlTask(
+internal data class DlTask(
     val id: Long,
     val name: String,
     val status: Int,
@@ -99,6 +110,11 @@ private data class DlTask(
     val reason: Int,
     val mime: String?,
     val localUri: String?,
+    /**
+     * Android 10+：DownloadManager 记录的文件在 MediaStore 里的 URI（COLUMN_MEDIAPROVIDER_URI）。
+     * 公共下载目录的 `local_uri` 在这些版本上恒为 `placeholder`，删除文件要靠这个 MediaStore 条目。
+     */
+    val mediaUri: String? = null,
     /**
      * 已完成但文件已不在：用户在系统「文件」里把它删了/移走了，或同名文件被后来的下载覆盖。
      * 只对 file:// 落地路径做判断——content:// 交给系统的场景不猜，宁可当它还在
@@ -117,6 +133,13 @@ private data class DlTask(
             status == DownloadManager.STATUS_PAUSED
 }
 
+/** 等系统删除确认（MediaStore.createDeleteRequest / Android 10 授权）返回时用的待办（可多条） */
+private data class PendingSystemDelete(
+    val targets: List<DlTask>,
+    val sender: android.content.IntentSender,
+    val token: ConfirmToken,
+)
+
 /** 取当前 App 名下的下载任务（DownloadManager.query 只会返回本应用入队的任务），新的在前 */
 private suspend fun queryDownloads(context: Context): List<DlTask> = withContext(Dispatchers.IO) {
     val dm = context.getSystemService(Context.DOWNLOAD_SERVICE) as? DownloadManager
@@ -126,6 +149,12 @@ private suspend fun queryDownloads(context: Context): List<DlTask> = withContext
         dm.query(DownloadManager.Query())?.use { c ->
             while (c.moveToNext()) {
                 fun col(name: String) = c.getColumnIndex(name)
+                // COLUMN_MEDIAPROVIDER_URI 是 API 29 才有的列；低版本 getColumnIndex 返回 -1
+                val mediaCol = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+                    runCatching { col(DownloadManager.COLUMN_MEDIAPROVIDER_URI) }.getOrDefault(-1)
+                } else {
+                    -1
+                }
                 out += DlTask(
                     id = c.getLong(col(DownloadManager.COLUMN_ID)),
                     name = c.getString(col(DownloadManager.COLUMN_TITLE)) ?: "未命名",
@@ -135,6 +164,7 @@ private suspend fun queryDownloads(context: Context): List<DlTask> = withContext
                     reason = c.getInt(col(DownloadManager.COLUMN_REASON)),
                     mime = c.getString(col(DownloadManager.COLUMN_MEDIA_TYPE)),
                     localUri = c.getString(col(DownloadManager.COLUMN_LOCAL_URI)),
+                    mediaUri = if (mediaCol >= 0) c.getString(mediaCol) else null,
                 )
             }
         }
@@ -215,32 +245,6 @@ private fun openDownloaded(context: Context, id: Long, mime: String?): String? {
     }
 }
 
-/**
- * 删除任务：先按 URI 删已下载的文件，再摘掉任务记录。
- *
- * 注意两点（都是实测踩出来的）：
- * ① 视频/图片/音频这类进系统媒体库的文件，Android 10+ 应用未必删得掉，删完必须回头
- *    看文件是否真的没了，没删掉就如实告知，不能谎报"已删除"；
- * ② `dm.remove()` 的返回值不可靠（实测出现过返回 0 但记录已消失的情况），所以判定
- *    一律以文件/记录的实际状态为准，不看返回值。
- */
-private suspend fun removeDownload(context: Context, task: DlTask): String? = withContext(Dispatchers.IO) {
-    val dm = context.getSystemService(Context.DOWNLOAD_SERVICE) as? DownloadManager
-        ?: return@withContext "系统下载器不可用"
-    runCatching {
-        dm.getUriForDownloadedFile(task.id)?.let { context.contentResolver.delete(it, null, null) }
-    }
-    runCatching { dm.remove(task.id) }
-    val filePath = task.localUri?.takeIf { it.startsWith("file://") }
-        ?.let { android.net.Uri.parse(it).path }
-    val stillThere = filePath != null && java.io.File(filePath).exists()
-    if (stillThere) {
-        "任务已移除；文件是媒体库文件，需在系统「文件」里删除（${task.name}）"
-    } else {
-        null
-    }
-}
-
 private fun speedText(bytesPerSec: Double): String = Format.size(bytesPerSec.toLong()) + "/s"
 
 /** 剩余时间：给量级感即可，不追求秒级精确 */
@@ -262,7 +266,7 @@ fun TransferScreen(
     /** 外部唤起提交成功后直达某个分页（"offline"），普通进页为空 */
     requestedTab: String = "",
     /** 云下载页点任务 → 跳到产物/保存位置目录（进文件页并打开）；未接线时为 null */
-    onCloudJump: ((cid: String, name: String) -> Unit)? = null,
+    onCloudJump: ((CloudJumpTarget) -> Unit)? = null,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -280,9 +284,25 @@ fun TransferScreen(
     var tasks by remember { mutableStateOf<List<DlTask>>(emptyList()) }
     var loaded by remember { mutableStateOf(false) }
     var pendingDelete by remember { mutableStateOf<DlTask?>(null) }
+    var pendingBatchDelete by remember { mutableStateOf<List<DlTask>?>(null) }
+    var pendingSystemDelete by remember { mutableStateOf<PendingSystemDelete?>(null) }
+    // 下载列表多选：长按行 / 行菜单「多选」进入；选择集非空即选择态
+    val selectedDownloadIds = remember { mutableStateListOf<Long>() }
+    val downloadSelectMode = selectedDownloadIds.isNotEmpty()
+    BackHandler(enabled = downloadSelectMode) { selectedDownloadIds.clear() }
 
     val downloadRecords by log.downloads.collectAsState(initial = emptyList())
     val startedAtById = remember(downloadRecords) { downloadRecords.associate { it.id to it.startedAt } }
+    // 「仅删除下载记录」隐藏的任务：DownloadManager 里还在，但不再出现在下载列表
+    val hiddenDownloadIds by log.hiddenDownloads.collectAsState(initial = emptySet())
+    val visibleTasks = remember(tasks, hiddenDownloadIds) {
+        tasks.filterNot { it.id in hiddenDownloadIds }
+    }
+    // 任务被删/被隐藏/系统清掉后把选择集里的失效 id 摘掉，避免工具条挂着已不存在的项
+    LaunchedEffect(visibleTasks) {
+        val alive = visibleTasks.mapTo(HashSet()) { it.id }
+        selectedDownloadIds.removeAll { it !in alive }
+    }
 
     // 速度：DownloadManager 只给累计字节，速度靠相邻两次采样差分；瞬时值抖动大，做指数平滑
     val samples = remember { mutableStateMapOf<Long, Pair<Long, Long>>() }
@@ -297,6 +317,96 @@ fun TransferScreen(
 
     fun notify(msg: String?) {
         if (msg != null) scope.launch { snackbarHostState.showSnackbar(msg) }
+    }
+
+    fun toggleDownloadSelection(id: Long) {
+        if (!selectedDownloadIds.remove(id)) selectedDownloadIds.add(id)
+    }
+
+    /** 摘掉已删除/已隐藏任务的历史记录、选择集，并刷新下载列表 */
+    suspend fun applyRemoved(ids: Set<Long>) {
+        if (ids.isEmpty()) return
+        log.removeDownloads(ids)
+        selectedDownloadIds.removeAll { it in ids }
+        tasks = queryDownloads(context)
+    }
+
+    /**
+     * 统一处理删除结果：Done / 部分失败的 removedIds 摘掉记录；Confirm 先把已成功部分收掉，
+     * 再把系统确认交给 LaunchedEffect 拉起（Android 10 多条时 finish 可能再返回 Confirm，形成下一轮确认）。
+     */
+    fun applyOutcome(targets: List<DlTask>, out: RemoveOutcome) {
+        when (out) {
+            is RemoveOutcome.Done -> scope.launch {
+                applyRemoved(out.removedIds)
+                notify(
+                    out.message
+                        ?: if (targets.size == 1) "已删除「${targets.single().name}」"
+                        else "已删除 ${out.removedIds.size} 项",
+                )
+            }
+            is RemoveOutcome.Failed -> scope.launch {
+                applyRemoved(out.removedIds)
+                notify(out.message)
+            }
+            is RemoveOutcome.Confirm -> {
+                if (out.removedIds.isNotEmpty()) scope.launch { applyRemoved(out.removedIds) }
+                pendingSystemDelete = PendingSystemDelete(targets, out.sender, out.token)
+            }
+        }
+    }
+
+    // 系统删除确认（Android 11+ MediaStore 弹窗 / Android 10 授权）回来后的收尾
+    val systemDeleteLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartIntentSenderForResult(),
+    ) { result ->
+        val pending = pendingSystemDelete ?: return@rememberLauncherForActivityResult
+        pendingSystemDelete = null
+        scope.launch {
+            val out = finishRemoveDownloads(
+                context = context,
+                tasks = pending.targets,
+                token = pending.token,
+                granted = result.resultCode == Activity.RESULT_OK,
+            )
+            applyOutcome(pending.targets, out)
+        }
+    }
+
+    // 有系统确认待办就拉起（放到 LaunchedEffect 里避免回调自引用 launcher）
+    LaunchedEffect(pendingSystemDelete) {
+        val pending = pendingSystemDelete ?: return@LaunchedEffect
+        runCatching {
+            systemDeleteLauncher.launch(IntentSenderRequest.Builder(pending.sender).build())
+        }.onFailure { e ->
+            pendingSystemDelete = null
+            notify("无法打开系统删除确认：${e.message ?: "未知错误"}")
+        }
+    }
+
+    /** 彻底删除（可多条）：删已下载文件/任务/历史记录（可能需要一次系统确认） */
+    fun startFullDeleteList(targets: List<DlTask>) {
+        if (targets.isEmpty()) return
+        scope.launch {
+            val out = beginRemoveDownloads(context, targets)
+            applyOutcome(targets, out)
+        }
+    }
+
+    fun startFullDelete(t: DlTask) = startFullDeleteList(listOf(t))
+
+    /** 仅删除下载记录（可多条）：不碰已下载文件，也不调用 dm.remove（旧系统它可能连带删文件），只隐藏任务并摘历史 */
+    fun removeDownloadRecordsOnly(targets: List<DlTask>) {
+        if (targets.isEmpty()) return
+        scope.launch {
+            val ids = targets.mapTo(HashSet()) { it.id }
+            log.detachDownloads(ids)
+            selectedDownloadIds.removeAll { it in ids }
+            notify(
+                if (targets.size == 1) "已移除下载记录，文件保留在 Download/115OpenPad"
+                else "已移除 ${targets.size} 条下载记录，文件保留在 Download/115OpenPad",
+            )
+        }
     }
 
     // ---- 上传暂停/继续/取消/重试 ----
@@ -344,7 +454,10 @@ fun TransferScreen(
     // 只在「下载」标签页跑：以前是 LaunchedEffect(Unit)，切到上传/云下载/回收站还在
     // 每秒查一次 DownloadManager；tab 变了就取消，切回来再自动重启。
     LaunchedEffect(tab) {
-        if (tab != 0) return@LaunchedEffect
+        if (tab != 0) {
+            selectedDownloadIds.clear()
+            return@LaunchedEffect
+        }
         while (true) {
             val now = System.currentTimeMillis()
             val list = queryDownloads(context)
@@ -375,7 +488,7 @@ fun TransferScreen(
     }
 
     Column(Modifier.fillMaxSize()) {
-        TopAppBar(
+        LiquidTopBar(
             title = { Text("传输中心") },
             actions = {
                 // 云下载/回收站分页有自己的刷新入口，顶栏刷新只管本机下载列表
@@ -398,7 +511,7 @@ fun TransferScreen(
                 .padding(horizontal = 16.dp, vertical = 2.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            AppChip("下载 ${tasks.size}", selected = tab == 0, onClick = { tab = 0 })
+            AppChip("下载 ${visibleTasks.size}", selected = tab == 0, onClick = { tab = 0 })
             AppChip("上传 ${uploads.size}", selected = tab == 1, onClick = { tab = 1 })
             if (showCloudTabs) {
                 AppChip("云下载", selected = tab == 2, onClick = { tab = 2 })
@@ -406,22 +519,56 @@ fun TransferScreen(
             }
         }
         if (tab == 0) {
-            // 明确告诉用户文件到底存哪儿：公共下载目录，系统「文件」App 里也能看到
-            Text(
-                "保存位置：Download/115OpenPad（系统「文件」App 中同样可见）",
-                style = MaterialTheme.typography.labelMedium,
-                color = AppColors.TextTertiary,
-                modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
-            )
+            if (downloadSelectMode) {
+                // 多选操作栏：全选作用于当前可见的下载列表
+                val allSelected = visibleTasks.isNotEmpty() && visibleTasks.all { it.id in selectedDownloadIds }
+                Row(
+                    Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        "已选 ${selectedDownloadIds.size} 项",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = AppColors.TextPrimary,
+                        modifier = Modifier.weight(1f),
+                    )
+                    TextButton(onClick = {
+                        if (allSelected) selectedDownloadIds.clear()
+                        else visibleTasks.forEach { if (it.id !in selectedDownloadIds) selectedDownloadIds.add(it.id) }
+                    }) { Text(if (allSelected) "全不选" else "全选") }
+                    TextButton(onClick = { selectedDownloadIds.clear() }) { Text("取消") }
+                    Button(onClick = {
+                        pendingBatchDelete = visibleTasks.filter { it.id in selectedDownloadIds }
+                    }) {
+                        Icon(Icons.Outlined.DeleteOutline, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("删除")
+                    }
+                }
+            } else {
+                // 明确告诉用户文件到底存哪儿：公共下载目录，系统「文件」App 里也能看到
+                Text(
+                    "保存位置：Download/115OpenPad（系统「文件」App 中同样可见）",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = AppColors.TextTertiary,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+                )
+            }
         }
         Box(Modifier.weight(1f)) {
             AdaptiveBody(Modifier.fillMaxSize()) {
                 when {
                     tab == 0 -> DownloadList(
                         loaded = loaded,
-                        tasks = tasks,
+                        tasks = visibleTasks,
                         speeds = speeds,
                         startedAtById = startedAtById,
+                        selectMode = downloadSelectMode,
+                        selectedIds = selectedDownloadIds.toSet(),
+                        onToggleSelect = { t -> toggleDownloadSelection(t.id) },
+                        onEnterSelect = { t ->
+                            if (t.id !in selectedDownloadIds) selectedDownloadIds.add(t.id)
+                        },
                         onPlay = { t ->
                             // 视频交给播放器（VR180 能用反投影/手势/字幕）；音频进简易音乐播放器
                             val uri = localUriOf(context, t.id)
@@ -484,22 +631,101 @@ fun TransferScreen(
     }
 
     pendingDelete?.let { t ->
+        val hasFile = t.status == DownloadManager.STATUS_SUCCESSFUL && !t.fileGone
         FadeAlertDialog(
             onDismissRequest = { pendingDelete = null },
-            title = { Text("删除下载") },
-            text = { Text("将删除「${t.name}」的任务记录与已下载的文件。") },
-            confirmButton = {
-                TextButton(onClick = {
-                    pendingDelete = null
-                    scope.launch {
-                        val msg = removeDownload(context, t)
-                        log.removeDownload(t.id)
-                        tasks = queryDownloads(context)
-                        notify(msg ?: "已删除「${t.name}」")
+            title = { Text(if (hasFile) "删除下载" else "移除下载记录") },
+            text = {
+                if (hasFile) {
+                    Column {
+                        Text("「${t.name}」")
+                        Spacer(Modifier.height(10.dp))
+                        Text("彻底删除：移除任务记录并删除已下载的文件；公共下载目录的文件可能需要系统弹窗确认一次。")
+                        Spacer(Modifier.height(6.dp))
+                        Text("仅删除记录：只移除下载列表里的记录，已下载的文件保留在 Download/115OpenPad。")
                     }
-                }) { Text("删除") }
+                } else {
+                    Text(
+                        if (t.active) "将取消「${t.name}」的下载并移除任务记录。"
+                        else "将移除「${t.name}」的任务记录。",
+                    )
+                }
+            },
+            confirmButton = {
+                if (hasFile) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        TextButton(onClick = {
+                            pendingDelete = null
+                            removeDownloadRecordsOnly(listOf(t))
+                        }) { Text("仅删除记录") }
+                        TextButton(
+                            onClick = {
+                                pendingDelete = null
+                                startFullDelete(t)
+                            },
+                            colors = androidx.compose.material3.ButtonDefaults.textButtonColors(
+                                contentColor = AppColors.RedFg,
+                            ),
+                        ) { Text("彻底删除") }
+                    }
+                } else {
+                    TextButton(onClick = {
+                        pendingDelete = null
+                        startFullDelete(t)
+                    }) { Text("移除") }
+                }
             },
             dismissButton = { TextButton(onClick = { pendingDelete = null }) { Text("取消") } },
+        )
+    }
+
+    pendingBatchDelete?.let { list ->
+        val allHaveFile = list.isNotEmpty() && list.all {
+            it.status == DownloadManager.STATUS_SUCCESSFUL && !it.fileGone
+        }
+        val doneBytes = list.filter { it.status == DownloadManager.STATUS_SUCCESSFUL }
+            .sumOf { if (it.total > 0) it.total else it.downloaded }
+        FadeAlertDialog(
+            onDismissRequest = { pendingBatchDelete = null },
+            title = { Text("删除 ${list.size} 项下载") },
+            text = {
+                Column {
+                    Text(
+                        "已选 ${list.size} 项" +
+                            if (doneBytes > 0) " · 已完成文件 ${Format.size(doneBytes)}" else "",
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    Text("彻底删除：移除任务记录并删除已下载的文件；Android 11+ 会合并成一次系统确认，进行中的下载会被取消。")
+                    Spacer(Modifier.height(6.dp))
+                    if (allHaveFile) {
+                        Text("仅删除记录：只移除这 ${list.size} 条下载记录，已下载的文件保留在 Download/115OpenPad。")
+                    } else {
+                        Text("所选包含未完成、失败或文件已不在的条目，因此只提供「彻底删除」。")
+                    }
+                }
+            },
+            confirmButton = {
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    if (allHaveFile) {
+                        TextButton(onClick = {
+                            val targets = list
+                            pendingBatchDelete = null
+                            removeDownloadRecordsOnly(targets)
+                        }) { Text("仅删除记录") }
+                    }
+                    TextButton(
+                        onClick = {
+                            val targets = list
+                            pendingBatchDelete = null
+                            startFullDeleteList(targets)
+                        },
+                        colors = androidx.compose.material3.ButtonDefaults.textButtonColors(
+                            contentColor = AppColors.RedFg,
+                        ),
+                    ) { Text("彻底删除") }
+                }
+            },
+            dismissButton = { TextButton(onClick = { pendingBatchDelete = null }) { Text("取消") } },
         )
     }
 
@@ -555,6 +781,10 @@ private fun DownloadList(
     tasks: List<DlTask>,
     speeds: Map<Long, Double>,
     startedAtById: Map<Long, Long>,
+    selectMode: Boolean,
+    selectedIds: Set<Long>,
+    onToggleSelect: (DlTask) -> Unit,
+    onEnterSelect: (DlTask) -> Unit,
     onPlay: (DlTask) -> Unit,
     onOpenExternal: (DlTask) -> Unit,
     onDelete: (DlTask) -> Unit,
@@ -580,6 +810,10 @@ private fun DownloadList(
                     task = t,
                     speed = speeds[t.id] ?: 0.0,
                     startedAt = startedAtById[t.id],
+                    selectMode = selectMode,
+                    selected = t.id in selectedIds,
+                    onToggleSelect = { onToggleSelect(t) },
+                    onEnterSelect = { onEnterSelect(t) },
                     onPlay = { onPlay(t) },
                     onOpenExternal = { onOpenExternal(t) },
                     onDelete = { onDelete(t) },
@@ -781,6 +1015,10 @@ private fun DownloadRow(
     task: DlTask,
     speed: Double,
     startedAt: Long?,
+    selectMode: Boolean,
+    selected: Boolean,
+    onToggleSelect: () -> Unit,
+    onEnterSelect: () -> Unit,
     onPlay: () -> Unit,
     onOpenExternal: () -> Unit,
     onDelete: () -> Unit,
@@ -796,16 +1034,29 @@ private fun DownloadRow(
     }
     var menuOpen by remember { mutableStateOf(false) }
     val openMenu: () -> Unit = { menuOpen = true }
-    AppCard(
-        Modifier.fillMaxWidth(),
-        // 没下完 / 文件已被移走的行不给点：点了没反应比不给点更像卡住
-        onClick = primary,
-        onLongClick = openMenu,
+    // 选中描边画在卡片外圈（Box 层），盖住卡片自带的灰边，选中/取消不糊边
+    Box(
+        Modifier.then(
+            if (selected) Modifier.border(2.dp, AppColors.Accent, com.open115.pad.ui.theme.CardShape)
+            else Modifier,
+        ),
     ) {
-        Column(Modifier.fillMaxWidth()) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                KindBadge(task.name, isDir = false)
-                Spacer(Modifier.width(12.dp))
+        AppCard(
+            Modifier.fillMaxWidth(),
+            // 普通态：没下完/文件已移走的行不给点（点了没反应比不给点更像卡住）；
+            // 选择态：单击切换勾选
+            onClick = if (selectMode) onToggleSelect else primary,
+            // 长按进多选（与文件页/云下载同一套手势）；长按菜单改由右侧 ⋮ 承担
+            onLongClick = if (selectMode) onToggleSelect else onEnterSelect,
+        ) {
+            Column(Modifier.fillMaxWidth()) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (selectMode) {
+                        Checkbox(checked = selected, onCheckedChange = { onToggleSelect() })
+                        Spacer(Modifier.width(4.dp))
+                    }
+                    KindBadge(task.name, isDir = false)
+                    Spacer(Modifier.width(12.dp))
                 Column(Modifier.weight(1f)) {
                     Text(
                         task.name,
@@ -867,14 +1118,16 @@ private fun DownloadRow(
                 Spacer(Modifier.width(8.dp))
                 val (label, tone) = statusVisual(task)
                 StatusDot(label, tone)
-                // 打开/删除收进 ⋮：行本身点一下就打开，两个图标常驻只是在右缘堆颜色。
-                IconButton(onClick = openMenu, modifier = Modifier.size(36.dp)) {
-                    Icon(
-                        Icons.Outlined.MoreVert,
-                        contentDescription = "更多",
-                        tint = AppColors.TextTertiary,
-                        modifier = Modifier.size(18.dp),
-                    )
+                // 打开/删除/多选收进 ⋮：行本身点一下就打开，两个图标常驻只是在右缘堆颜色。
+                if (!selectMode) {
+                    IconButton(onClick = openMenu, modifier = Modifier.size(36.dp)) {
+                        Icon(
+                            Icons.Outlined.MoreVert,
+                            contentDescription = "更多",
+                            tint = AppColors.TextTertiary,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
                 }
             }
             // 进行中的任务显示进度条：百分比未知（total 未上报）时退化成不确定进度
@@ -889,25 +1142,34 @@ private fun DownloadRow(
                     LinearProgressIndicator(modifier = Modifier.fillMaxWidth().height(4.dp))
                 }
             }
-            // 长按菜单。长按不是可发现的交互，所以行内那个图标按钮做的是同一件事，
-            // 这里只是把「外部打开」和「删除」也挂到长按上。
-            DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
-                if (ready) {
+            // 操作菜单收在 ⋮ 里；长按已改为进入多选（与文件页/云下载一致）
+            if (!selectMode) {
+                DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                    if (ready) {
+                        DropdownMenuItem(
+                            text = { Text("用其他应用打开") },
+                            onClick = {
+                                menuOpen = false
+                                onOpenExternal()
+                            },
+                        )
+                    }
                     DropdownMenuItem(
-                        text = { Text("用其他应用打开") },
+                        text = { Text("多选") },
                         onClick = {
                             menuOpen = false
-                            onOpenExternal()
+                            onEnterSelect()
+                        },
+                    )
+                    DropdownMenuItem(
+                        text = { Text("删除") },
+                        onClick = {
+                            menuOpen = false
+                            onDelete()
                         },
                     )
                 }
-                DropdownMenuItem(
-                    text = { Text("删除") },
-                    onClick = {
-                        menuOpen = false
-                        onDelete()
-                    },
-                )
+            }
             }
         }
     }

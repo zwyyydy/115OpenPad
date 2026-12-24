@@ -121,10 +121,14 @@ private fun ShotStrip(urls: List<String>, modifier: Modifier = Modifier) {
         }
     }
     zoom?.let { url ->
-        // 全屏看大图：Dialog 默认有宽度上限，要铺满得关掉（usePlatformDefaultWidth=false）
+        // 全屏看大图：Dialog 默认有宽度上限，要铺满得关掉（usePlatformDefaultWidth=false）；
+        // decorFitsSystemWindows=false 让窗口铺到系统栏底下，不然上下各漏一条底
         FadeDialog(
             onDismissRequest = { zoom = null },
-            properties = DialogProperties(usePlatformDefaultWidth = false),
+            properties = DialogProperties(
+                usePlatformDefaultWidth = false,
+                decorFitsSystemWindows = false,
+            ),
         ) {
             Box(
                 Modifier

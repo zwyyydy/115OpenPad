@@ -528,4 +528,84 @@ class ClusterFilesTest {
         assertEquals("ABC-301", mediaKeyOf("ABC-301", null, isEpisodeLike = false))
         assertEquals("tmdb-8078", mediaKeyOf("示例影片4 (1997) {tmdbid-8078}", null, isEpisodeLike = false))
     }
+
+    // ---------------- 同一部片被重复下载（用户实测） ----------------
+    // 症状：媒体库里那张卡点播放弹「这一集没有提取码，无法播放」，旁边还多出两张没海报的灰卡。
+
+    @Test
+    fun `同片重复下载_合成一条并挑没站点水印那份`() {
+        // 实测 `示例演员/abc-123-4K-C 示例演员/`：元数据前缀 abc-123-4K-C，
+        // 正片却有两份 —— `abc-123.mp4` 与 `www.example.com@abc-123.mp4`，同为约 12GB 同片长。
+        // 不合并时元数据那条 video=null（就是"没有提取码"的来源），两份视频各出一张灰卡。
+        val files = listOf(
+            f("abc-123-4K-C.nfo"),
+            f("abc-123-4K-C-poster.jpg"),
+            f("abc-123-4K-C-thumb.jpg"),
+            f("abc-123-4K-C.chs.ass"),
+            f("abc-123.mp4"),
+            f("www.example.com@abc-123.mp4"),
+        )
+        val cs = clusterFiles(files)
+        assertEquals(1, cs.size)
+        val c = cs.single()
+        assertEquals("键与标题仍然用元数据那个前缀", "abc-123-4K-C", c.prefix)
+        assertEquals("视频必须挂到这条上，否则点播放就是没提取码", "abc-123.mp4", c.video?.name)
+        assertEquals("abc-123-4K-C-poster.jpg", c.poster?.name)
+        assertTrue("只剩一个视频组 → 不该判成多集", !sniffDirectory(files).isMultiVideo)
+    }
+
+    @Test
+    fun `体积相同的重复副本_优先留不带站点水印的`() {
+        // 两份都约 12GB（真实情况），比体积分不出高下 —— 靠"名字干净"这条挑，
+        // 否则可能把带 `www.example.com@` 的那份当正片，标题/文件名跟着变脏
+        val cs = clusterFiles(
+            listOf(f("X-4K-C.nfo"), f("www.example.com@X.mp4"), f("X.mp4")),
+        )
+        assertEquals(1, cs.size)
+        assertEquals("X.mp4", cs.single().video?.name)
+    }
+
+    @Test
+    fun `元数据那条本来有视频时_水印副本被吞掉`() {
+        // 实测 `abc-123 示例演员二/`：`abc-123.mp4` 与 `WWW.EXAMPLE.COM@abc-123_PJ.mp4` 同片同大小。
+        // 这条本来能播，多出来的副本只是让墙上多一张没海报的灰卡。
+        val cs = clusterFiles(
+            listOf(
+                f("abc-123.nfo"), f("abc-123-poster.jpg"), f("abc-123.mp4"),
+                f("WWW.EXAMPLE.COM@abc-123_PJ.mp4"),
+            ),
+        )
+        assertEquals(1, cs.size)
+        assertEquals("abc-123", cs.single().prefix)
+        assertEquals("自己的正片不换", "abc-123.mp4", cs.single().video?.name)
+    }
+
+    @Test
+    fun `没有 nfo 的重复下载也只留一条`() {
+        // -C 是版本尾标，同基名 → 一条（挑体积最大的那份，这里都相等就留第一个）
+        assertEquals(1, clusterFiles(listOf(f("ABC-101.mp4"), f("ABC-101-C.mp4"))).size)
+    }
+
+    @Test
+    fun `不同番号不会被当成同一部片`() {
+        // 放宽合并最容易踩的就是这里：ABC-101 有 nfo 没视频，隔壁 ABC-102/ABC-103 的视频不能借给它
+        val cs = clusterFiles(listOf(f("ABC-101.nfo"), f("ABC-102.mp4"), f("ABC-103-C.mp4")))
+        assertNull("宁可不合并也别乱合并", cs.first { it.prefix == "ABC-101" }.video)
+    }
+
+    @Test
+    fun `归一化基名只剥站点水印与版本尾标`() {
+        assertEquals("abc-123", sameFeatureBaseKey("abc-123-4K-C"))
+        assertEquals("abc-123", sameFeatureBaseKey("www.example.com@abc-123"))
+        assertEquals("abc-123", sameFeatureBaseKey("WWW.EXAMPLE.COM@abc-123_PJ"))
+        // ☠ 集号/分盘标记**不能**被剥：剥了一季就并成一集、分盘并成一张
+        assertTrue(
+            "集号必须留在基名里",
+            sameFeatureBaseKey("剧 - S01E01") != sameFeatureBaseKey("剧 - S01E02"),
+        )
+        assertTrue(
+            "分盘标记必须留在基名里",
+            sameFeatureBaseKey("ABC-201-cd1") != sameFeatureBaseKey("ABC-201-cd2"),
+        )
+    }
 }

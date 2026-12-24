@@ -1,5 +1,6 @@
 package com.open115.pad.ui.components
 
+import android.view.HapticFeedbackConstants
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.animateFloatAsState
@@ -20,7 +21,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ProvideTextStyle
-import androidx.compose.material3.Surface
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
@@ -35,6 +36,7 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import com.open115.pad.ui.theme.liquidGlass
 import kotlinx.coroutines.launch
 
 /**
@@ -100,6 +102,17 @@ fun Modifier.pressScale(
 }
 
 /**
+ * 轻触感：给「确认发生了」的交互补一下物理反馈（开关/分段切换、长按进多选、破坏性确认）。
+ * 直接走 View 的常量——Compose 的 LocalHapticFeedback 只有 LongPress/TextHandleMove 两档，
+ * 覆盖不了这些场景；minSdk 26 高于用到的全部常量（CONTEXT_CLICK=23），无需版本分支。
+ */
+@Composable
+fun rememberHaptic(kind: Int = HapticFeedbackConstants.CONTEXT_CLICK): () -> Unit {
+    val view = LocalView.current
+    return remember(kind) { { view.performHapticFeedback(kind) } }
+}
+
+/**
  * 带入场淡入的 [Dialog]：全屏编辑器/面板这类自定义对话框用，内容淡入、窗口本身的
  * 变化交给系统。退场不动画 —— Compose 的 Dialog 窗口移除是即时的，要退场得每个
  * 调用点自己延迟清状态，不划算。
@@ -143,10 +156,8 @@ fun FadeAlertDialog(
         // 配合下面内容区的 weight(fill = false)：短内容照旧按内容高，上限只在超出时生效，
         // 超出部分由调用方自己的滚动区消化（见 LibraryEditDialog）。
         val maxDialogHeight = LocalConfiguration.current.screenHeightDp.dp * 0.88f
-        Surface(
-            shape = RoundedCornerShape(28.dp),
-            color = MaterialTheme.colorScheme.surfaceContainerHigh,
-            tonalElevation = 0.dp,
+        val shape = RoundedCornerShape(16.dp)
+        Box(
             modifier = Modifier
                 .widthIn(min = 280.dp, max = 560.dp)
                 .heightIn(max = maxDialogHeight)
@@ -154,42 +165,45 @@ fun FadeAlertDialog(
                     this.alpha = alpha.value
                     this.scaleX = scale.value
                     this.scaleY = scale.value
-                },
+                }
+                .liquidGlass(shape = shape, elevation = 20.dp, dense = true),
         ) {
-            Column {
-                title?.let {
-                    Box(Modifier.padding(start = 24.dp, end = 24.dp, top = 24.dp)) {
-                        CompositionLocalProvider(LocalContentColor provides MaterialTheme.colorScheme.onSurface) {
-                            ProvideTextStyle(MaterialTheme.typography.headlineSmall, content = it)
+            CompositionLocalProvider(LocalContentColor provides MaterialTheme.colorScheme.onSurface) {
+                Column {
+                    title?.let {
+                        Box(Modifier.padding(start = 24.dp, end = 24.dp, top = 24.dp)) {
+                            CompositionLocalProvider(LocalContentColor provides MaterialTheme.colorScheme.onSurface) {
+                                ProvideTextStyle(MaterialTheme.typography.headlineSmall, content = it)
+                            }
                         }
                     }
-                }
-                text?.let {
-                    Box(
+                    text?.let {
+                        Box(
+                            Modifier
+                                // 最多吃掉"标题与按钮之外剩下的高度"；fill = false 保证短内容不被拉高
+                                .weight(1f, fill = false)
+                                .padding(
+                                    start = 24.dp,
+                                    end = 24.dp,
+                                    top = if (title != null) 16.dp else 24.dp,
+                                ),
+                        ) {
+                            CompositionLocalProvider(LocalContentColor provides MaterialTheme.colorScheme.onSurfaceVariant) {
+                                ProvideTextStyle(MaterialTheme.typography.bodyMedium, content = it)
+                            }
+                        }
+                    }
+                    Row(
                         Modifier
-                            // 最多吃掉"标题与按钮之外剩下的高度"；fill = false 保证短内容不被拉高
-                            .weight(1f, fill = false)
-                            .padding(
-                                start = 24.dp,
-                                end = 24.dp,
-                                top = if (title != null) 16.dp else 24.dp,
-                            ),
+                            .fillMaxWidth()
+                            .padding(start = 24.dp, end = 24.dp, bottom = 24.dp)
+                            .padding(top = if (title != null || text != null) 8.dp else 24.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                        verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        CompositionLocalProvider(LocalContentColor provides MaterialTheme.colorScheme.onSurfaceVariant) {
-                            ProvideTextStyle(MaterialTheme.typography.bodyMedium, content = it)
-                        }
+                        dismissButton?.invoke()
+                        confirmButton()
                     }
-                }
-                Row(
-                    Modifier
-                        .fillMaxWidth()
-                        .padding(start = 24.dp, end = 24.dp, bottom = 24.dp)
-                        .padding(top = if (title != null || text != null) 8.dp else 24.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    dismissButton?.invoke()
-                    confirmButton()
                 }
             }
         }

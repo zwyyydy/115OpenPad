@@ -5,6 +5,9 @@ import android.graphics.drawable.BitmapDrawable
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.CubicBezierEasing
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
@@ -46,6 +49,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -54,29 +58,41 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
+import coil.compose.AsyncImagePainter
 import coil.imageLoader
 import coil.request.ImageRequest
 import com.open115.pad.appContainer
 import com.open115.pad.data.ImageUrlResolver
 import com.open115.pad.ui.components.ZoomState
 import com.open115.pad.ui.components.ZoomableBox
+import com.open115.pad.ui.components.fittedRect
+import com.open115.pad.ui.components.lerpRect
+import com.open115.pad.ui.components.STRIP_ZOOM_ENTER
+import com.open115.pad.ui.components.STRIP_ZOOM_EXIT
 import com.open115.pad.ui.theme.WallpaperCropFlow
 import com.open115.pad.ui.theme.wallpaperBasePath
 import com.open115.pad.util.Format
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.android.awaitFrame
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import kotlin.math.roundToInt
 
 /**
  * 剧照（`extrafanart/`）全屏浏览：左右翻页 + 双指缩放 + 下拉关闭 + 底部胶片条。
@@ -115,6 +131,14 @@ fun FanartViewer(
     cacheDir: File,
     /** 顶栏第一行的片名，让"这是哪部片的剧照"不用退出去看 */
     title: String,
+    /**
+     * 现查第 i 张剧照缩略图在窗口里的矩形（详情页横排的登记表）：
+     * 进场从被点的那张飞出来，退场飞回**当前这张**的瓦片——滚出横排视野的为 null，
+     * 此时调用方会收到 [requestScrollTo] 把它滚进来，飞行按住全屏等登记后压缩进剩余窗口。
+     */
+    originBoundsAt: (Int) -> Rect?,
+    /** 请详情页横排把第 i 张的缩略图滚进视野（远张退场时横排跟着退场一起动） */
+    requestScrollTo: (Int) -> Unit,
     onDismiss: () -> Unit,
 ) {
     if (pickCodes.isEmpty() && localFiles.isEmpty()) return
@@ -134,16 +158,97 @@ fun FanartViewer(
     /** 非空 = 壁纸裁切浮层开着（复用设置页那套横竖各裁一次） */
     var wallpaperCropUri by remember { mutableStateOf<String?>(null) }
 
+    // —— 飞行进出场（视频预览/大图画廊同款）：进场 0→1、closing 接管为 1→0，走完才真关 ——
+    val progress = remember { Animatable(0f) }
+    var closing by remember { mutableStateOf(false) }
+    /** 退场快照：关闭那一刻正在看的这张。飞回它的瓦片；滚出横排视野时等滚动登记。 */
+    var exitIndex by remember { mutableStateOf<Int?>(null) }
+    val requestClose: () -> Unit = {
+        if (!closing) {
+            exitIndex = pager.currentPage
+            if (originBoundsAt(pager.currentPage) == null) {
+                requestScrollTo(pager.currentPage)
+            }
+            closing = true
+        }
+    }
+    LaunchedEffect(closing) {
+        if (closing) {
+            // 远张（落点没登记到）退场拉长到 900ms：给横排的滚动与缩略图的登记留足窗口，
+            // 飞行在登记那一刻压缩进剩余窗口（arriveT）；单条连续曲线，中途不停不停顿。
+            // 近张照常 300ms。滚动失败/找不到时照常收尾，hero 随整体淡出。
+            val far = originBoundsAt(pager.currentPage) == null
+            progress.animateTo(
+                0f,
+                if (far) {
+                    tween(900, easing = CubicBezierEasing(0.6f, 0f, 0.4f, 1f))
+                } else {
+                    STRIP_ZOOM_EXIT
+                },
+            )
+            onDismiss()
+        } else {
+            // 等首帧画完再起跑（浮层首组合偏重），防进场闪一下
+            awaitFrame()
+            progress.animateTo(1f, STRIP_ZOOM_ENTER)
+        }
+    }
+
     // 返回键在这里拦：信息面板开着先收面板，再按才是退出浏览
     BackHandler {
-        if (showDetails) showDetails = false else onDismiss()
+        if (showDetails) showDetails = false else requestClose()
     }
+
+    // 进场飞行的起点：被点那张的瓦片矩形（组合期定格一次，横排滚动不影响进场）
+    val enterOrigin = remember { originBoundsAt(initial.coerceIn(0, total - 1)) }
+    // 飞行的落点：当前活跃页图片 Fit 后的实际矩形（页面量了上报）+ 页面就绪时的图源
+    // （与详情页缩略图同一份请求，飞行图直接复用内存里的位图）
+    //
+    // ★ 图源按**索引**存（pageModels）而不是单槽：退场飞的是「关闭那刻正在看的那张」，
+    //   单槽会被最后一次活跃页的上报覆盖/残留——翻页后退出要飞回的是那张自己的图。
+    //   上报时机见 FanartPage：只有活跃页、且解码成功才报。
+    var targetRect by remember { mutableStateOf<Rect?>(null) }
+    val pageModels = remember { mutableStateMapOf<Int, Any>() }
+    var heroState by remember { mutableStateOf<AsyncImagePainter.State?>(null) }
+    var rootSize by remember { mutableStateOf(IntSize.Zero) }
+    val t = progress.value
+    val heroActive = when {
+        closing -> exitIndex != null
+        else -> enterOrigin != null && (progress.value < 1f || targetRect == null)
+    }
+    /** 飞行图的图源页：进场 = 被点那张；退场 = 关闭那刻正在看的那张（快照定格） */
+    val heroPageIndex = if (closing) exitIndex ?: pager.currentPage else initial.coerceIn(0, total - 1)
+    /** 飞行图的图源请求：由快照页自己解析（活跃时上报进 pageModels）；没上报过 = 没图可飞 */
+    val heroModel = pageModels[heroPageIndex]
 
     Box(
         Modifier
             .fillMaxSize()
-            .background(Color.Black.copy(alpha = 1f - dismissProgress * 0.75f)),
+            .onSizeChanged { rootSize = it },
     ) {
+        // ① 背景压暗：进出都走满全程匀速；拖拽退出的渐隐叠乘在这里
+        Box(
+            Modifier
+                .fillMaxSize()
+                .graphicsLayer {
+                    alpha = progress.value * (1f - dismissProgress * 0.75f)
+                }
+                .background(Color.Black),
+        )
+
+        // ② 内容层（分页 + chrome + 信息面板 + 胶片条）：进场先让图飞（前 55% 不显），
+        //    快到位再淡入；没有锚点格就退化成整层交叉溶解
+        Box(
+            Modifier
+                .fillMaxSize()
+                .graphicsLayer {
+                    alpha = if (enterOrigin == null) {
+                        progress.value
+                    } else {
+                        ((progress.value - 0.55f) / 0.45f).coerceIn(0f, 1f)
+                    }
+                },
+        ) {
         HorizontalPager(state = pager, modifier = Modifier.fillMaxSize()) { page ->
             FanartPage(
                 pickCode = pickCodes.getOrNull(page),
@@ -154,8 +259,25 @@ fun FanartViewer(
                 // 一次滑动就是三张图同时打 downurl（115 最容易频控的接口）
                 active = page == pager.targetPage,
                 onTap = { chromeVisible = !chromeVisible },
-                onDismissRequest = onDismiss,
+                onDismissRequest = requestClose,
                 onDismissProgress = { dismissProgress = it },
+                // 飞行期间当前页自己的图要藏起来（与飞行图叠成双影）；
+                // 进场收尾（p≥0.9）就现身，与 hero 的落地淡出交叠（同图同矩形，读不出来）
+                dimImage = heroActive && page == pager.currentPage &&
+                    (closing || progress.value < 0.9f),
+                onImageBounds = { rect ->
+                    // ★ 闸门必须用 targetPage 不能用 currentPage：翻页结算时上报效果会重跑，
+                    //   旧页的 onImageBounds(null) 可能在 currentPage 还没翻转的快照里被放行
+                    //   （把 targetRect 清空），紧接着新页的 Success 上报（此刻 targetPage 已翻、
+                    //   currentPage 还没）又被拒——之后它的效果不再重跑，targetRect 永远是 null，
+                    //   退场 hero 就没有落点（实测翻页后退出动效整个消失）。targetPage 翻得比
+                    //   currentPage 早，按它判就没有这个时序竞态（画廊同款写法）。
+                    if (page == pager.targetPage) targetRect = rect
+                },
+                onPageModel = { m ->
+                    // 只有活跃页会报（FanartPage 效果里 !active 直接 return），按索引存
+                    if (m != null) pageModels[page] = m
+                },
             )
         }
 
@@ -233,6 +355,56 @@ fun FanartViewer(
                 )
             }
         }
+        }
+
+        // ③ 飞行图：进场 = 被点那张的图，退场 = 关闭时正在看的那张（model 与详情页缩略图/
+        //    页面底图同一份请求，位图直接复用）。落点矩形可能是关闭后才由横排滚动登记的
+        //    （远张）——按住全屏等，登记到了压缩进剩余窗口（与横排的滚动保持同步）。
+        if (heroActive) {
+            val target = targetRect ?: run {
+                val intrinsic = (heroState as? AsyncImagePainter.State.Success)?.painter?.intrinsicSize
+                intrinsic?.takeIf { it.width > 0f && it.height > 0f }
+                    ?.let { fittedRect(it.width / it.height, rootSize) }
+            }
+            val tile = when {
+                !closing -> enterOrigin
+                else -> exitIndex?.let { idx -> originBoundsAt(idx) }
+            }
+            // 落点矩形首次登记到的退场进度：飞行压缩进剩余窗口（与横排滚动同步）
+            val arriveT = remember(tile != null) {
+                if (closing && progress.value < 1f) progress.value else 1f
+            }
+            val rect: Rect? = when {
+                target == null -> null
+                tile != null -> lerpRect(tile, target, (t / arriveT).coerceIn(0f, 1f))
+                closing -> target
+                else -> null
+            }
+            if (rect != null && heroModel != null) {
+                AsyncImage(
+                    model = heroModel,
+                    contentDescription = null,
+                    contentScale = ContentScale.Crop,
+                    onState = { heroState = it },
+                    modifier = Modifier
+                        .graphicsLayer {
+                            // 淡出相位按方向反装：进场落地前 10% 才淡（与页面交叉溶解），
+                            // 退场起飞立即可见、归位才淡出到瓦片上
+                            alpha = if (progress.value < 1f) {
+                                if (closing) (t / 0.1f).coerceIn(0f, 1f)
+                                else ((1f - t) / 0.1f).coerceIn(0f, 1f)
+                            } else 1f
+                        }
+                        .offset {
+                            IntOffset(rect.left.roundToInt(), rect.top.roundToInt())
+                        }
+                        .size(
+                            width = with(LocalDensity.current) { rect.width.toDp() },
+                            height = with(LocalDensity.current) { rect.height.toDp() },
+                        ),
+                )
+            }
+        }
     }
 
     wallpaperCropUri?.let { uri ->
@@ -274,6 +446,12 @@ private fun FanartPage(
     onTap: () -> Unit,
     onDismissRequest: () -> Unit,
     onDismissProgress: (Float) -> Unit,
+    /** 飞行期间当前页自己的图要藏起来（与飞行图叠成双影） */
+    dimImage: Boolean,
+    /** 上报本页图 Fit 后的实际矩形：飞行进出场的目标落点，只在活跃页有效 */
+    onImageBounds: (Rect?) -> Unit,
+    /** 上报本页解析到位的图源请求（飞行图直接复用它，位图同源） */
+    onPageModel: (Any?) -> Unit,
 ) {
     val context = LocalContext.current
     val zoomState = remember(pickCode, localFile) { ZoomState() }
@@ -281,6 +459,9 @@ private fun FanartPage(
         mutableStateOf<Any?>(localFile?.let { localFrameRequest(context, it) })
     }
     var painted by remember(pickCode, localFile) { mutableStateOf(false) }
+    // 飞行落点要用的页面尺寸与图源状态
+    var pageSize by remember { mutableStateOf(IntSize.Zero) }
+    var imgState by remember(pickCode, localFile) { mutableStateOf<coil.compose.AsyncImagePainter.State?>(null) }
 
     // 只有成为当前页才解析：见调用点 active 的注释
     LaunchedEffect(pickCode, localFile, active) {
@@ -289,7 +470,26 @@ private fun FanartPage(
         }
     }
 
-    Box(Modifier.fillMaxSize()) {
+    // 飞行落点/图源上报：活跃页才上报（非活跃清空），成功态才给
+    LaunchedEffect(imgState, pageSize, active, model) {
+        if (!active) {
+            onImageBounds(null)
+            return@LaunchedEffect
+        }
+        val intrinsic = (imgState as? coil.compose.AsyncImagePainter.State.Success)
+            ?.painter?.intrinsicSize
+        onImageBounds(
+            intrinsic?.takeIf { it.width > 0f && it.height > 0f }
+                ?.let { com.open115.pad.ui.components.fittedRect(it.width / it.height, pageSize) },
+        )
+        if (imgState is coil.compose.AsyncImagePainter.State.Success) onPageModel(model)
+    }
+
+    Box(
+        Modifier
+            .fillMaxSize()
+            .onSizeChanged { pageSize = it },
+    ) {
         ZoomableBox(
             state = zoomState,
             modifier = Modifier.fillMaxSize(),
@@ -297,21 +497,27 @@ private fun FanartPage(
             onDismissRequest = onDismissRequest,
             onDismissProgress = onDismissProgress,
         ) {
-            model?.let { m ->
-                AsyncImage(
-                    model = m,
-                    contentDescription = null,
-                    contentScale = ContentScale.Fit,
-                    // 解码完成前保持透明：突然"跳"出一张图比淡入更扎眼
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .graphicsLayer { alpha = if (painted) 1f else 0f },
-                    onSuccess = { s ->
-                        val i = s.painter.intrinsicSize
-                        zoomState.onIntrinsic(i.width.toInt(), i.height.toInt())
-                        painted = true
-                    },
-                )
+            // 飞行期间当前页自己的图要藏起来（与飞行图叠成双影）
+            Box(Modifier.matchParentSize().graphicsLayer { alpha = if (dimImage) 0f else 1f }) {
+                model?.let { m ->
+                    AsyncImage(
+                        model = m,
+                        contentDescription = null,
+                        contentScale = ContentScale.Fit,
+                        // 解码完成前保持透明：突然"跳"出一张图比淡入更扎眼
+                        onState = { s ->
+                            imgState = s
+                            (s as? coil.compose.AsyncImagePainter.State.Success)?.let {
+                                val i = it.painter.intrinsicSize
+                                zoomState.onIntrinsic(i.width.toInt(), i.height.toInt())
+                                painted = true
+                            }
+                        },
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .graphicsLayer { alpha = if (painted) 1f else 0f },
+                    )
+                }
             }
         }
 
@@ -359,12 +565,48 @@ private fun FanartStrip(
     // 否则是本机预览帧当剧照——那本来就在本机，直接当文件加载
     val thumbs: List<Any> = if (pickCodes.isNotEmpty()) pickCodes else localFiles
     val listState = rememberLazyListState()
+    /** 胶片条视口宽度：判断"装得下→居中"用 */
+    var viewportPx by remember { mutableStateOf(-1) }
     LaunchedEffect(current) {
         listState.animateScrollToItem((current - 2).coerceAtLeast(0))
+    }
+    // 单张缩略格：居中分支与滚动分支共用
+    val stripItem: @Composable (Int) -> Unit = { i ->
+        val selected = i == current
+        val shape = RoundedCornerShape(8.dp)
+        Box(
+            Modifier
+                .width(STRIP_ITEM_W)
+                .aspectRatio(16f / 9f)
+                .clip(shape)
+                .background(Color.White.copy(alpha = 0.10f))
+                .border(
+                    width = if (selected) 2.dp else 1.dp,
+                    color = if (selected) {
+                        MaterialTheme.colorScheme.primary
+                    } else {
+                        Color.White.copy(alpha = 0.28f)
+                    },
+                    shape = shape,
+                )
+                .graphicsLayer { alpha = if (selected) 1f else 0.6f }
+                .clickable { onSelect(i) },
+        ) {
+            when (val src = thumbs.getOrNull(i)) {
+                is String -> PickCodeImage(src, Modifier.fillMaxSize())
+                is File -> AsyncImage(
+                    model = localFrameRequest(context, src),
+                    contentDescription = null,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize(),
+                )
+            }
+        }
     }
     Box(
         Modifier
             .fillMaxWidth()
+            .onSizeChanged { viewportPx = it.width }
             // 很轻的一道自下而上的压暗：缩略图本身是不透明的，但底下的画面若很亮，
             // 相邻两张之间的缝与未选中的 0.6 透明度会看不清边界
             .background(
@@ -373,42 +615,25 @@ private fun FanartStrip(
             .padding(top = 24.dp)
             .navigationBarsPadding(),
     ) {
-        LazyRow(
-            state = listState,
-            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            itemsIndexed(thumbs) { i, src ->
-                val selected = i == current
-                val shape = RoundedCornerShape(6.dp)
-                Box(
-                    Modifier
-                        .width(STRIP_ITEM_W)
-                        .aspectRatio(16f / 9f)
-                        .clip(shape)
-                        .background(Color.White.copy(alpha = 0.10f))
-                        .border(
-                            width = if (selected) 2.dp else 1.dp,
-                            color = if (selected) {
-                                MaterialTheme.colorScheme.primary
-                            } else {
-                                Color.White.copy(alpha = 0.28f)
-                            },
-                            shape = shape,
-                        )
-                        .graphicsLayer { alpha = if (selected) 1f else 0.6f }
-                        .clickable { onSelect(i) },
-                ) {
-                    when (src) {
-                        is String -> PickCodeImage(src, Modifier.fillMaxSize())
-                        is File -> AsyncImage(
-                            model = localFrameRequest(context, src),
-                            contentDescription = null,
-                            contentScale = ContentScale.Crop,
-                            modifier = Modifier.fillMaxSize(),
-                        )
-                    }
-                }
+        // 数量少装不满时整组**居中**（普通 Row + Center）；数量多溢出才用 LazyRow 滚动。
+        // ★ 不用 LazyRow 的 spacedBy(alignment)：Lazy 布局只取它的间距、对齐部分不生效。
+        val contentPx = with(LocalDensity.current) {
+            (STRIP_ITEM_W * thumbs.size + 6.dp * ((thumbs.size - 1).coerceAtLeast(0)) + 24.dp).toPx()
+        }
+        if (contentPx <= viewportPx) {
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
+                horizontalArrangement = Arrangement.Center,
+            ) {
+                repeat(thumbs.size) { i -> stripItem(i) }
+            }
+        } else {
+            LazyRow(
+                state = listState,
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                itemsIndexed(thumbs) { i, _ -> stripItem(i) }
             }
         }
     }

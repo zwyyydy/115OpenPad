@@ -163,7 +163,14 @@ fun ManualSignalSyncDialog(
                     onClick = { apply(insp, onlyPending = true) },
                     enabled = insp.pending.isNotEmpty(),
                 ) {
-                    Text(if (insp.pending.isEmpty()) "都已同步" else "同步未同步的 ${insp.pending.size} 个")
+                    Text(
+                        when {
+                            insp.pending.isNotEmpty() -> "同步未同步的 ${insp.pending.size} 个"
+                            insp.allSynced -> "都已同步"
+                            // 全部在库外时 pending 也是空的，但这时候说"都已同步"是假结论
+                            else -> "没有可同步的"
+                        },
+                    )
                 }
             } else if (!applying && readingName == null) {
                 TextButton(onClick = onDismiss) { Text("取消") }
@@ -290,9 +297,22 @@ private fun InspectionView(insp: SignalInspection) {
             )
         } else {
             Text(
-                "未同步的目录在库里还没有条目，点下面的「同步未同步的」把它们排进扫描队列。",
+                if (insp.outsideOnly) {
+                    "这些目录都不在任何媒体库根下 —— 刮削改过目录结构（多一层/少一层）时就会这样。" +
+                        "点下面的「全部重新同步」会按目录名自动补到库里的真实目录；补不上就按提示改库根。"
+                } else {
+                    "未同步的目录在库里还没有条目，点下面的「同步未同步的」把它们排进扫描队列。"
+                },
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        insp.hint?.let { hint ->
+            Spacer(Modifier.height(6.dp))
+            Text(
+                hint,
+                style = MaterialTheme.typography.bodySmall,
+                color = AppColors.AmberFg,
             )
         }
         Spacer(Modifier.height(8.dp))

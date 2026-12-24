@@ -48,6 +48,7 @@ import com.open115.pad.data.RenameTask
 import com.open115.pad.data.listDirPaged
 import com.open115.pad.ui.components.FolderPickerDialog
 import com.open115.pad.ui.files.BatchRenameRequest
+import com.open115.pad.ui.theme.LiquidTopBar
 import com.open115.pad.ui.theme.AdaptiveBody
 import com.open115.pad.ui.theme.AppCard
 import com.open115.pad.ui.theme.AppColors
@@ -89,7 +90,7 @@ fun RenameTasksScreen(
     }
 
     Column(Modifier.fillMaxSize()) {
-        TopAppBar(
+        LiquidTopBar(
             title = { Text("重命名任务") },
             actions = {
                 if (tasks.any { it.finishedAt != null }) {

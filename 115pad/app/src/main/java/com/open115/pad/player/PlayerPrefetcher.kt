@@ -5,9 +5,11 @@ import androidx.media3.common.C
 import androidx.media3.common.Player
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.cache.CacheDataSource
+import androidx.media3.datasource.cache.CacheSpan
 import androidx.media3.datasource.cache.CacheWriter
 import androidx.media3.datasource.cache.ContentMetadata
 import androidx.media3.datasource.cache.SimpleCache
+import androidx.media3.exoplayer.ExoPlayer
 import com.open115.pad.data.HlsSegment
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -20,7 +22,6 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.util.concurrent.atomic.AtomicInteger
@@ -96,6 +97,12 @@ private const val MAX_BYTES_PER_SEC = 16L * 1024 * 1024
 /** 起播时等"时长"到位的最长时间（直链计划换算字节区间要用；超时就从第 0 段开始） */
 private const val WAIT_DURATION_MAX_MS = 30_000L
 
+/** 位置一次跳这么多（前进）判为用户 seek：预下载游标立即重锚到新位置 */
+private const val SEEK_JUMP_FORWARD_MS = 5_000L
+
+/** 后退跳变的阈值：自然播放位置只前进，后退超过它一定是 seek */
+private const val SEEK_JUMP_BACKWARD_MS = 1_500L
+
 /** 直链的默认块大小（拿不到 115 自己的分片参数时用）：25MB，和官方下载通道的切片口径一致 */
 private const val FILE_CHUNK_DEFAULT = 25L * 1024 * 1024
 
@@ -113,12 +120,21 @@ private fun fileChunkBytes(url: String): Long {
 }
 
 /**
- * 开始写一块之前，播放器缓冲里至少要留这么多余量。
+ * 让路门槛的**上限**：缓冲余量低于它就暂停预下载（播放优先，写一块要占几秒的缓存锁）。
  *
- * 低于它就先让路：带宽与缓存 key 锁都是共享的，播放优先 —— 它随时可能回来续缓冲，
- * 而写一块要几秒（8MB ≈ 原盘十几秒的内容），占着锁会让它干等。
+ * 为什么不能直接写死 30 秒：播放器的样本预算按堆算（[PlayerMemory.budgetBytes]，实测 85MB），
+ * 4K 29Mbps 只够缓冲 ~24 秒、100Mbps 只够 ~7 秒 —— 固定 30 秒会让 4K **永远**"缓冲不足"，
+ * 预下载一块都下不了（日志里"让路中：缓冲余量=0s"就是它）。实际门槛按
+ * "播放器真能缓冲多少"折算，见 [bufferHeadroomMs]。
  */
 private const val MIN_BUFFER_AHEAD_MS = 30_000L
+
+/** 让路门槛的下限：再紧的码率也要留这么点余量，别让预下载把播放拖到卡 */
+private const val MIN_BUFFER_AHEAD_FLOOR_MS = 4_000L
+
+/** 播放器缓冲容量的六成作为门槛：留 40% 给它自己续缓冲 */
+private const val BUFFER_HEADROOM_RATIO_NUM = 6L
+private const val BUFFER_HEADROOM_RATIO_DEN = 10L
 
 private const val TAG = "PlayerPreload"
 
@@ -152,6 +168,71 @@ internal fun mergeCachedRanges(startsMs: LongArray, endsMs: LongArray, cached: B
         i = j
     }
     return out
+}
+
+/**
+ * seek 目标往后 [needMs] 是否已全部落在本机数据里（内存缓冲或进度条上的磁盘缓存）。
+ *
+ * 命中时 ExoPlayer 仍会短暂进 BUFFERING（重新装填/寻关键帧），但不需要等网络；
+ * 播放页据此放宽缓冲圈的显示延迟，避免"进度条明明缓存了还转圈"。
+ * 目标落在缓存区间尾部、余量不够时不算命中——那真的可能要等下一段下载。
+ */
+internal fun isSeekCoveredByLocalData(
+    targetMs: Long,
+    durationMs: Long,
+    bufferedMs: Long,
+    cachedRanges: List<LongRange>,
+    needMs: Long = 3_000L,
+): Boolean {
+    if (targetMs < 0L) return false
+    val remain = if (durationMs > 0L) (durationMs - targetMs).coerceAtLeast(0L) else needMs
+    val need = minOf(needMs, remain)
+    if (bufferedMs - targetMs >= need) return true
+    return cachedRanges.any { r -> targetMs >= r.first && targetMs + need <= r.last }
+}
+
+/** 播放器按当前码率最多能缓冲多少毫秒（样本预算见 [PlayerMemory]） */
+internal fun bufferCapacityMs(bitrateBps: Int, budgetBytes: Int): Long {
+    if (bitrateBps <= 0) return 0L
+    val target = PlayerMemory.targetBufferBytes(bitrateBps, budgetBytes)
+    return target.toLong() * 8_000L / bitrateBps
+}
+
+/**
+ * 预下载的让路门槛：播放器缓冲余量低于它就先别写。
+ *
+ * 取"实际缓冲容量 × 0.6"，夹在 [MIN_BUFFER_AHEAD_FLOOR_MS]~[MIN_BUFFER_AHEAD_MS]。
+ * 4K 29Mbps（容量 ~24s）→ ~14s；1080p 6Mbps（容量 ~78s）→ 仍是 30s 上限。
+ * 码率未知时退回老的 30 秒。
+ */
+internal fun bufferHeadroomMs(bitrateBps: Int, budgetBytes: Int): Long {
+    val capacity = bufferCapacityMs(bitrateBps, budgetBytes)
+    if (capacity <= 0L) return MIN_BUFFER_AHEAD_MS
+    val headroom = capacity * BUFFER_HEADROOM_RATIO_NUM / BUFFER_HEADROOM_RATIO_DEN
+    return headroom.coerceIn(MIN_BUFFER_AHEAD_FLOOR_MS, MIN_BUFFER_AHEAD_MS)
+}
+
+/**
+ * 缓存"水位"：占用到这儿就开始滚动腾地方。
+ *
+ * 上限紧的时候不能再用 95%：128MB 上限、50MB 一块时，95% 只剩 6MB，**一整块都写不下**，
+ * 写进去就变成 media3 的"边写边淘汰"（吞吐塌到 ~1MB/s），日志里则表现为反复
+ * "已到水位、暂无可舍弃的旧内容，等播放继续推进"。这里改成为下一块留足整块 + 2MB 余量。
+ */
+internal fun fullAtBytes(maxCacheBytes: Long, chunkBytes: Long): Long {
+    if (chunkBytes <= 0L) return (maxCacheBytes * FULL_RATIO).toLong()
+    return (maxCacheBytes - chunkBytes - 2L * 1024 * 1024)
+        .coerceAtLeast(maxCacheBytes / 2)
+}
+
+/**
+ * 动态挡位的"这部片目标占用"对齐到整块：块 50MB 时 919MB 只能用到 900MB，
+ * 取整后再夹到水位线以内（避免目标比水位还高、永远触发不了滚动）。
+ */
+internal fun alignedKeepBytes(keepBytes: Long, chunkBytes: Long, fullAt: Long): Long {
+    if (keepBytes <= 0L || chunkBytes <= 0L) return keepBytes
+    val aligned = (keepBytes / chunkBytes).coerceAtLeast(1L) * chunkBytes
+    return aligned.coerceAtMost(fullAt.coerceAtLeast(chunkBytes))
 }
 
 /**
@@ -345,14 +426,14 @@ internal class HlsPrefetchPlan(
         return freed
     }
 
-    /** 一片一个 key：只查标记为已缓存的那些；查不到说明已被 LRU 淘汰，标记回落 */
+    /** 一片一个 key：只查标记为已缓存的那些；查不到或只剩部分字节说明已被淘汰，标记回落 */
     override fun reconcileCached(cache: SimpleCache, cached: BooleanArray, sizes: LongArray): Long {
         var total = 0L
         for (i in 0 until minOf(count, cached.size)) {
             if (!cached[i]) continue
             val c = chunkAt(i) ?: continue
             val bytes = cache.getCachedSpans(c.key).sumOf { it.length }
-            if (bytes <= 0L) {
+            if (bytes <= 0L || !isChunkCached(cache, c)) {
                 cached[i] = false
                 sizes[i] = 0L
             } else {
@@ -456,14 +537,42 @@ internal class FilePrefetchPlan(
         return freed
     }
 
-    /** 直链一个 key 管全片：整份取一次；为 0 说明全被淘汰，标记一起清掉 */
+    /**
+     * 直链一个 key 管全片：逐个块核对区间是否还**完整**在缓存里。
+     *
+     * 不能只看总字节 > 0：LRU 可能只淘汰了其中几块，旧标记会把已淘汰区间继续画成「已缓存」，
+     * 快进到那里实际要走网络，看起来就是「明明缓存了还转圈」。
+     * 缓存索引里的 spans 可能把相邻块拆成多段，所以按区间并集判断覆盖。
+     */
     override fun reconcileCached(cache: SimpleCache, cached: BooleanArray, sizes: LongArray): Long {
-        val total = cache.getCachedSpans(PlayerCache.fileKey(pickCode)).sumOf { it.length }
-        if (total <= 0L && cached.isNotEmpty()) {
-            cached.fill(false)
-            sizes.fill(0L)
+        val key = PlayerCache.fileKey(pickCode)
+        val spans = cache.getCachedSpans(key).sortedBy { it.position }
+        val total = spans.sumOf { it.length }
+        for (i in 0 until minOf(count, cached.size)) {
+            if (!cached[i]) continue
+            val c = chunkAt(i) ?: continue
+            val len = c.dataSpec.length
+            if (len == C.LENGTH_UNSET.toLong() || !spansCover(spans, c.dataSpec.position, len)) {
+                cached[i] = false
+                sizes[i] = 0L
+            } else {
+                sizes[i] = len
+            }
         }
         return total
+    }
+
+    /** spans 按 position 升序：它们的并集是否完整覆盖 [from, from + length) */
+    private fun spansCover(spans: List<CacheSpan>, from: Long, length: Long): Boolean {
+        val end = from + length
+        var pos = from
+        for (s in spans) {
+            if (s.position > pos) return false
+            val e = s.position + s.length
+            if (e > pos) pos = e
+            if (pos >= end) return true
+        }
+        return false
     }
 }
 
@@ -548,11 +657,24 @@ internal class PlayerPrefetcher(
             }
         }
         _state.value = PrefetchState(mergeCachedRanges(starts, ends, cached), knownBytes)
+        // 块大小：直链的字节区间是现成的；HLS 分片要下完才知道长度，拿不到就退回按比例算
+        val chunkHint = planChunkBytes()
+        val fullAt = fullAtBytes(maxCacheBytes, chunkHint)
+        val keepBudget = alignedKeepBytes(dynamicKeepBytes, chunkHint, fullAt)
         com.open115.pad.util.AppLog.i(
             TAG,
-            "开始：${plan.describe} 已缓存=${cached.count { it }} 段 上限=${maxCacheBytes / 1024 / 1024}MB",
+            "开始：${plan.describe} 已缓存=${cached.count { it }} 段 上限=${maxCacheBytes / 1024 / 1024}MB" +
+                (if (chunkHint > 0L) " 块=${chunkHint / 1024 / 1024}MB 水位=${fullAt / 1024 / 1024}MB" else ""),
         )
-        val fullAt = (maxCacheBytes * FULL_RATIO).toLong()
+        // 上限连三块都装不下时明确报一句：这种组合下预下载只能备一两分钟，不是"没在跑"
+        if (chunkHint > 0L && maxCacheBytes < chunkHint * 3) {
+            com.open115.pad.util.AppLog.w(
+                TAG,
+                "缓存上限偏小：${maxCacheBytes / 1024 / 1024}MB 只装得下 ${maxCacheBytes / chunkHint} 块" +
+                    "（块 ${chunkHint / 1024 / 1024}MB）—— 预下载最多备一两分钟；" +
+                    "建议上限调到 512MB 以上，或改用「动态」",
+            )
+        }
 
         // 缓存到水位时**先成批清掉最久没用到的旧片**，别等写的时候一块一块淘汰（那样吞吐会塌）。
         // 例外：**重进同一部片不清** —— 判据是"这部片自己占了缓存里的一半以上"（初扫的 knownBytes
@@ -580,15 +702,21 @@ internal class PlayerPrefetcher(
             }
         }
         var cursor = firstCursor(first)
+        // seek 检测基线：上一轮取样到的位置与时刻（墙钟用来挡"循环被网络操作卡了几秒"的假跳变）
+        var lastPosMs = first.posMs
+        var lastRoundAt = 0L
         var refreshes = 0
         var lastRefreshAt = 0L
         val failures = AtomicInteger(0)
         val addedBytes = AtomicLong(0L)
         val rate = RateWindow(MAX_BYTES_PER_SEC)
         val stateLock = Mutex()
-        // 固定 1 条：实测 115 的额外连接拿不到带宽（几十 KB 就停），并发在这里没意义；
-        // 结构保留（信号量 + worker），万一以后规则变了只要把许可数调大
-        val slices = Semaphore(1)
+        // 在途块手动计数（原 Semaphore(1)）：固定 1 条 —— 实测 115 的额外连接拿不到带宽
+        // （几十 KB 就停），并发在这里没意义。不用信号量是因为 seek 后要放行一张"优先票"：
+        // 新位置的块不等被作废的旧块写完就开跑（旧块的 CacheWriter 是阻塞 socket 写，
+        // 取消协程拦不住它，只能让它自己在后台收尾），短暂并发最多 2 条。
+        val inFlight = AtomicInteger(0)
+        var allowPriorityDispatch = false // 主循环协程独占读写；job 的 finally 只是宽松回位
         val doneChunks = AtomicInteger(0)
         // 最后一次"有块下完"的时刻：长时间没进展说明这条连接被饿着（见 NO_PROGRESS_GIVE_UP_MS）
         val lastDoneAt = AtomicLong(android.os.SystemClock.elapsedRealtime())
@@ -653,6 +781,29 @@ internal class PlayerPrefetcher(
                 // 每轮都重算一次读数（内部只查已标记的段，代价很小）：
                 // 播放器自己写的分片、以及被 LRU 淘汰的段都在这里对齐
                 pushState()
+                // —— seek 重锚：用户拖了进度条，预下载立刻跟着新位置走 ——
+                // 旧实现只在"前沿追上来"时把游标往前推（if (at > cursor)），seek 后在途的那一块
+                // 会继续占着唯一的下载槽，游标也回不来 —— 用户看到的就是"seek 到 80 分钟，
+                // 预下载还在 20 分钟傻傻灌"（用户报过）。这里按位置跳变检测 seek：
+                // 只有"位置跳了 && 墙钟没走多少"才算（循环被网络操作卡几秒造成的位置前进不算）。
+                val nowMs = android.os.SystemClock.elapsedRealtime()
+                val delta = s.posMs - lastPosMs
+                if (lastRoundAt > 0L && nowMs - lastRoundAt < 2_000L &&
+                    (delta > SEEK_JUMP_FORWARD_MS || delta < -SEEK_JUMP_BACKWARD_MS)
+                ) {
+                    cursor = firstCursor(s) // 无条件重锚（双向）：正常前进仍由下面的 if (at > cursor) 接管
+                    if (inFlight.get() > 0) {
+                        jobs.forEach { it.cancel() } // 旧块停止记账；阻塞中的写让它自然收尾
+                        allowPriorityDispatch = true // 新位置的块立即开跑，不等旧块
+                    }
+                    com.open115.pad.util.AppLog.i(
+                        TAG,
+                        "seek 重锚：${s.posMs / 1000}s（跳变 ${delta / 1000}s）→ 游标第 $cursor 段，" +
+                            "作废在途 ${inFlight.get()} 块",
+                    )
+                }
+                lastPosMs = s.posMs
+                lastRoundAt = nowMs
                 // 对齐：只在"播放器自己的缓冲前沿追上来"时把游标往前推。
                 // ⚠️ 绝不能反过来在我们走远时把游标拽回来 —— 那等于每轮重置一次，
                 //    预下载永远超不出"前沿 + gap"（实测：前面有几百 MB 已缓存时循环空转、一块不下）。
@@ -663,31 +814,53 @@ internal class PlayerPrefetcher(
                     com.open115.pad.util.AppLog.i(TAG, "停手：已到片尾")
                     break
                 }
-                // 循环缓存：到水位 / 超出这部片的预算时，以**当前进度**为锚点滚动 ——
-                // 舍弃锚点之前（保留 KEEP_BACK_MS 之外）的旧内容、腾出地方继续往前灌，而不是到上限就停手。
-                // 之前播放的不全部舍弃：保留的那一小段给小幅回退，退回来还能立即命中缓存。
-                // 裁剪发生在写路径之外 ⇒ 不会触发"边写边淘汰"那种吞吐塌陷。
+                // 循环缓存（业界通用：高水位触发 + 按价值驱逐 + **绝不等播放头腾位**）：
+                // 到水位 / 超出这部片的预算时，把"播放头之前、保留窗之外"的旧内容舍弃、
+                // 腾出地方继续往前灌，而不是到上限就停手。裁剪发生在写路径之外 ⇒
+                // 不会触发 media3「边写边淘汰」那种吞吐塌陷（25MB/s → ~1MB/s，实测）。
+                //
+                // ★ 保留窗必须自适应收缩：keepBack（长片 120s）× 码率可能**超过整个缓存上限**
+                //   （上限设小了 / 高码率原盘 / 动态预算小于回退窗）——此时"pos-keepBack 之前"
+                //   永远没有可舍弃的内容（锚点比缓存里最旧的 span 还早），旧逻辑在这里死等
+                //   播放推进：预下载停摆，播放器把内存缓冲耗尽卡一下、靠它自己写入路径的
+                //   LRU 驱逐才恢复（用户报的"到了上限就不加载、卡住才再缓冲"就是这个死锁）。
+                //   修法：从完整保留窗逐级减半重试驱逐（最低 ~10s），窗外最旧的内容先走、
+                //   腾到位继续灌。回退能力用保留窗换：窗缩到多小，取决于缓存上限有多紧——
+                //   media3 自己的内存回退缓冲（30s）仍在，小窗只影响更远的回退要重新下载。
                 if (cache.cacheSpace >= fullAt ||
-                    (dynamicKeepBytes > 0L && _state.value.cachedBytes > dynamicKeepBytes)
+                    (keepBudget > 0L && _state.value.cachedBytes > keepBudget)
                 ) {
-                    val keepBack = keepBackMsFor(s.durationMs)
-                    val before = s.posMs - keepBack
-                    val freed = if (before > 0L) plan.releaseBefore(cache, before) else 0L
+                    val fullKeep = keepBackMsFor(s.durationMs)
+                    var keep = fullKeep
+                    var freed = 0L
+                    while (true) {
+                        val anchor = s.posMs - keep
+                        freed = if (anchor > 0L) plan.releaseBefore(cache, anchor) else 0L
+                        if (freed > 0L || keep <= 10_000L) break
+                        keep /= 2
+                    }
                     if (freed > 0L) {
+                        val anchor = s.posMs - keep
                         stateLock.withLock {
                             for (i in 0 until n) {
-                                if (cached[i] && ends[i] <= before) cached[i] = false
+                                if (cached[i] && ends[i] <= anchor) cached[i] = false
                             }
                         }
                         pushState()
+                        if (keep < fullKeep) {
+                            com.open115.pad.util.AppLog.i(
+                                TAG,
+                                "循环缓存：保留窗按缓存余量收缩 ${fullKeep / 1000}s → ${keep / 1000}s 后腾位 " +
+                                    "${freed / 1024 / 1024}MB（上限太紧，回退窗相应让位）",
+                            )
+                        }
                         com.open115.pad.util.AppLog.i(
                             TAG,
-                            "循环缓存：舍弃进度之前的 ${freed / 1024 / 1024}MB（保留回退 ${keepBack / 1000}s）" +
+                            "循环缓存：舍弃进度之前的 ${freed / 1024 / 1024}MB（保留回退 ${keep / 1000}s）" +
                                 "（现 ${cache.cacheSpace / 1024 / 1024}MB / 上限 ${maxCacheBytes / 1024 / 1024}MB）",
                         )
                     } else {
-                        // 锚点之前还没有可舍弃的（刚起播 / 还没播出回退余量之外），或者这部片
-                        // 自己已经没有旧内容了：如果水位是**别的片**占着的（开播时没到 95%，
+                        // 保护窗缩到 10s 还是腾不出 → 水位只能是**别的片**占着的（开播时没到 95%，
                         // 之后被其他片和播放器自己灌满），就成批清一次旧片 —— 否则会一直等，
                         // 播放器继续写又会回到 media3「边写边淘汰」（吞吐从 25MB/s 掉到 ~1MB/s）。
                         val now = android.os.SystemClock.elapsedRealtime()
@@ -705,14 +878,15 @@ internal class PlayerPrefetcher(
                                 )
                             }
                         }
-                        // 等播放器往前走，很快就有旧内容可以滚出去。这期间不是连接被饿，
+                        // 到这里还腾不出才真正等播放推进（水位全是本片保护窗内的内容，
+                        // 且上限 ≥ 保护窗——随播放推进锚点自然前移）。这期间不是连接被饿，
                         // 别触发无进展收手
                         lastDoneAt.set(now)
                         waitTicks++
                         if (waitTicks % 120 == 1) {
                             com.open115.pad.util.AppLog.i(
                                 TAG,
-                                "循环缓存：已到水位、进度之前暂无可舍弃的旧内容，等播放继续推进" +
+                                "循环缓存：已到水位、暂无可舍弃的旧内容，等播放继续推进" +
                                     "（已灌 ${addedBytes.get() / 1024 / 1024}MB / 进度 ${s.posMs / 1000}s）",
                             )
                         }
@@ -730,14 +904,17 @@ internal class PlayerPrefetcher(
                     )
                     break
                 }
-                // 让路两条（播放优先）：正在缓冲，或缓冲余量不够
-                if (s.buffering || s.bufferedEndMs - s.posMs < MIN_BUFFER_AHEAD_MS) {
+                // 让路两条（播放优先）：正在缓冲，或缓冲余量不够。
+                // 门槛按播放器**实际能缓冲多少**折算（见 bufferHeadroomMs）：写死 30 秒会让
+                // 4K（85MB 预算只够 7~24 秒）永远"余量不足"，预下载一块都下不了。
+                val headroomMs = bufferHeadroomMs(s.bitrateBps, PlayerMemory.budgetBytes())
+                if (s.buffering || s.bufferedEndMs - s.posMs < headroomMs) {
                     yieldTicks++
                     if (yieldTicks % 60 == 1) {
                         com.open115.pad.util.AppLog.i(
                             TAG,
-                            "让路中（第 $yieldTicks 次）：缓冲余量=${(s.bufferedEndMs - s.posMs) / 1000}s " +
-                                "buffering=${s.buffering}",
+                            "让路中（第 $yieldTicks 次）：缓冲余量=${(s.bufferedEndMs - s.posMs) / 1000}s" +
+                                "（门槛 ${headroomMs / 1000}s）buffering=${s.buffering}",
                         )
                     }
                     delay(YIELD_WHILE_BUFFERING_MS)
@@ -762,22 +939,26 @@ internal class PlayerPrefetcher(
                         break
                     }
                 }
-                // 速率软上限 / 并行槽
+                // 速率软上限 / 在途闸门：平时 1 条；seek 后的第一次派发临时放宽到 2
+                // （优先块 + 收尾中的旧块并行），旧块一收完立刻回到 1。
                 if (rate.exceeded()) {
                     delay(SCHEDULE_POLL_MS)
                     continue
                 }
-                if (!slices.tryAcquire()) {
+                val maxInFlight = if (allowPriorityDispatch) 2 else 1
+                if (inFlight.get() >= maxInFlight) {
                     delay(SCHEDULE_POLL_MS)
                     continue
                 }
                 val idx = cursor
                 val chunk = plan.chunkAt(idx)
                 if (chunk == null || cached[idx]) {
-                    slices.release()
                     cursor++
                     continue
                 }
+                // 优先票在"确实与旧块并行"时才消耗（inFlight==0 时派发走的是正常通道）
+                if (inFlight.get() >= 1) allowPriorityDispatch = false
+                inFlight.incrementAndGet()
                 cursor++
                 jobs += launch {
                     try {
@@ -804,7 +985,8 @@ internal class PlayerPrefetcher(
                             failures.incrementAndGet()
                         }
                     } finally {
-                        slices.release()
+                        // 归还下载槽；在途清零时优先票也一并作废（此时已经不需要超发了）
+                        if (inFlight.decrementAndGet() == 0) allowPriorityDispatch = false
                     }
                 }
                 // 错开启动：别在同一毫秒把几条连接一起开出去
@@ -857,12 +1039,39 @@ internal class PlayerPrefetcher(
         return if (known != C.LENGTH_UNSET.toLong()) known else 0L
     }
 
-    /** 一次主线程取样：位置 / 是否在缓冲 / 时长 / 播放器自己缓冲到的位置 */
+    /** 当前选中视频的码率（bps）；拿不到真实值就按分辨率估，再不行返回 0（退回 30s 门槛） */
+    private fun videoBitrateOf(player: Player): Int {
+        val f = (player as? ExoPlayer)?.videoFormat ?: return 0
+        if (f.bitrate > 0) return f.bitrate
+        return PlayerMemory.estimateBitrate(f.width, f.height, f.frameRate)
+    }
+
+    /**
+     * 计划里的块大小（只看前几块）：直链的字节区间是现成的；HLS 分片没有固定长度，
+     * 下完之前拿不到 → 返回 0，调用方退回"按比例算水位"的老逻辑。
+     */
+    private fun planChunkBytes(): Long {
+        val n = plan.count.coerceAtMost(8)
+        for (i in 0 until n) {
+            val c = plan.chunkAt(i) ?: continue
+            val len = c.dataSpec.length
+            if (len != C.LENGTH_UNSET.toLong() && len > 0L) return len
+        }
+        return 0L
+    }
+
+    /**
+     * 一次主线程取样：位置 / 是否在缓冲 / 时长 / 播放器自己缓冲到的位置 / 当前视频码率。
+     *
+     * 码率也在这里读：`ExoPlayer.getVideoFormat()` 有线程约束，只能在应用线程（main）调，
+     * 拿到 IO 线程上读会直接 `IllegalStateException: Player is accessed on the wrong thread`。
+     */
     private data class Sample(
         val posMs: Long,
         val buffering: Boolean,
         val durationMs: Long,
         val bufferedEndMs: Long,
+        val bitrateBps: Int,
     )
 
     /**
@@ -878,11 +1087,12 @@ internal class PlayerPrefetcher(
                 buffering = player.playbackState == Player.STATE_BUFFERING,
                 durationMs = player.duration,
                 bufferedEndMs = player.bufferedPosition,
+                bitrateBps = videoBitrateOf(player),
             )
         }
     } catch (e: kotlinx.coroutines.CancellationException) {
         throw e // 取消要照常向上传，否则预下载循环会在协程已取消后多跑一轮（见 MediaScanner 的同款纪律）
     } catch (e: Exception) {
-        Sample(0L, false, 0L, 0L)
+        Sample(0L, false, 0L, 0L, 0)
     }
 }

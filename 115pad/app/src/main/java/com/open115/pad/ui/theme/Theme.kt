@@ -1,5 +1,6 @@
 package com.open115.pad.ui.theme
 
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
@@ -69,10 +70,9 @@ fun Open115Theme(
     wallpaper: Boolean = false,
     /** 遮罩强度 0..1：决定可读性——壁纸上的白色蒙版 + 页面底色浓度都随它联动 */
     wallpaperMask: Float = 0f,
-    /** 列表行玻璃卡参数（设置 → 壁纸里可调） */
+    /** 列表行玻璃卡参数（设置 → 壁纸里可调，圆角统一标准 16dp） */
     glassCardAlpha: Float = 0.78f,
     glassGapDp: Int = 8,
-    glassRadiusDp: Int = 14,
     content: @Composable () -> Unit,
 ) {
     // 壁纸激活（仅明亮模式）：页面底色**垫底**——列表行/设置行这类直接压在底色上的文字靠它可读。
@@ -86,15 +86,18 @@ fun Open115Theme(
     }
     CompositionLocalProvider(
         LocalAppPalette provides palette,
+        // 根容器是透明的，Surface 不会替我们推导内容色；不显式给的话默认是黑色，
+        // 黑暗模式下所有没写 color 的 Text/Icon 都会变黑字
+        LocalContentColor provides palette.textPrimary,
         LocalWallpaperGlass provides WallpaperGlassStyle(
             active = wallpaper,
             cardAlpha = glassCardAlpha,
             gapDp = glassGapDp,
-            radiusDp = glassRadiusDp,
         ),
     ) {
         MaterialTheme(
             colorScheme = if (dark) DarkColors else lightColors(wallpaper, glassCardAlpha),
+            typography = AppTypography,
             shapes = AppShapes,
             content = content,
         )
@@ -150,8 +153,9 @@ private val DarkColors = darkColorScheme(
 fun Open115DarkTheme(content: @Composable () -> Unit) {
     CompositionLocalProvider(
         LocalAppPalette provides DarkAppPalette,
-        LocalWallpaperGlass provides WallpaperGlassStyle(active = false, cardAlpha = 1f, gapDp = 8, radiusDp = 14),
+        LocalContentColor provides DarkAppPalette.textPrimary,
+        LocalWallpaperGlass provides WallpaperGlassStyle(active = false, cardAlpha = 1f, gapDp = 8),
     ) {
-        MaterialTheme(colorScheme = DarkColors, shapes = AppShapes, content = content)
+        MaterialTheme(colorScheme = DarkColors, typography = AppTypography, shapes = AppShapes, content = content)
     }
 }

@@ -1,11 +1,18 @@
 package com.open115.pad.data
 
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
+import java.util.Collections
 import java.util.UUID
 
 /**
@@ -47,11 +54,31 @@ class VideoPreviewStripTest {
         assertEquals(10, stripFractions(99).size)
     }
 
+    // ---- 帧 ↔ 时间戳：双击跳进度与放大浮层都吃这一份换算（显示侧与生成侧同源）----
+
+    @Test
+    fun `帧对应的时间戳按生成时的比例换算`() {
+        // 10 分钟的片 → 2 帧（比例 0.25/0.75）→ 150s / 450s
+        assertEquals(150_000L, stripFrameStartMs(0, 2, 600))
+        assertEquals(450_000L, stripFrameStartMs(1, 2, 600))
+        // 50 分钟 → 10 帧：index 2 = 0.25 → 750s
+        assertEquals(750_000L, stripFrameStartMs(2, 10, 3000))
+        // 本机张数比"片长该有的"少（尾部几帧抓挂了）：已落盘的帧仍按生成时的比例对位，
+        // 不是按本机张数重新均分（那样时间戳就错位了）
+        // 25 分钟的片该有 5 帧，只落了 2 张 → index 1 = 0.3 → 450s（不是 0.75）
+        assertEquals(450_000L, stripFrameStartMs(1, 2, 1500))
+        // 片长未知：跳不了（返回 null）；比例退回按实际张数均分
+        assertNull(stripFrameStartMs(0, 2, 0))
+        assertEquals(0.25, stripFrameFraction(0, 2, 0), 1e-9)
+        // 越界兜底不越时长：比例夹在 0~1
+        assertTrue(stripFrameFraction(9, 3, 600) in 0.0..1.0)
+    }
+
     // ---- 按分片去重：短视频取 10 帧只该落在少数几个分片上 ----
 
     @Test
     fun `短视频取多帧会反复落在同几个分片上`() {
-        // 25 秒的片子（10 + 10 + 5），要 10 帧 → 取样点必然重压在同三个分片上
+        // 25 秒的片子（10 + 10 + 5），要 10 帧 → 取样点必然重压在同三个分片上        // 25 秒的片子（10 + 10 + 5），要 10 帧 → 取样点必然重压在同三个分片上
         val p = parseHlsPlaylist(MEDIA_25S, "https://c/x/video-1080p.m3u8")
         val idx = stripFractions(10).map { segmentIndexOf(p.segments, it) }
         assertTrue(idx.all { it != null && it in 0..2 })
@@ -83,12 +110,12 @@ class VideoPreviewStripTest {
         assertFalse(store.stripFileFor(pc, 4).exists())
 
         // 重新抓：帧数变少（换了更短的源），第 4 张不能留成尾巴
-        val v = store.version.value
-        assertEquals(2, store.putStrip(pc, List(2) { bytes(50) }))
+        assertNotified(store, pc) {
+            assertEquals(2, store.putStrip(pc, List(2) { bytes(50) }))
+        }
         assertEquals(2, store.stripCount(pc))
         assertFalse(store.stripFileFor(pc, 2).exists())
         assertFalse(store.stripFileFor(pc, 3).exists())
-        assertTrue(store.version.value > v)
     }
 
     @Test
@@ -187,12 +214,12 @@ class VideoPreviewStripTest {
         assertEquals(3, store.stripCount("pc-a"))
         assertEquals(2, store.stripCount("pc-b"))
 
-        val v = store.version.value
         // 封面 + 3 张条 = 4 个文件
-        assertEquals(4, store.deleteFor(listOf("pc-a")))
+        assertNotified(store, "pc-a") {
+            assertEquals(4, store.deleteFor(listOf("pc-a")))
+        }
         assertFalse(store.has("pc-a"))
         assertEquals(0, store.stripCount("pc-a"))             // 索引要重算（不是还报着 3）
-        assertTrue(store.version.value > v)                   // 列表要能感知到"这行该重抓了"
 
         // 没点名的片原封不动
         assertTrue(store.has("pc-b"))
@@ -224,7 +251,95 @@ class VideoPreviewStripTest {
         assertEquals(300L, store.sizeBytes())
     }
 
+    // ---- 选帧 v2 的缓存格式：文件名带实际分片起始毫秒，旧命名仍可读 ----
+
+    @Test
+    fun `v2 预览条落盘起始毫秒，旧缓存不算 v2`() {
+        val store = VideoPreviewStore(newTempDir())
+        val pc = "pick-code-v2"
+        // 旧命名（不传 startsMs）→ 能读出帧数，但没有起始毫秒、不算 v2
+        assertEquals(2, store.putStrip(pc, List(2) { bytes(100) }))
+        assertEquals(2, store.stripCount(pc))
+        assertFalse(store.isStripV2(pc))
+        assertNull(store.stripStartMs(pc, 0))
+
+        // 同一部片重写为 v2：旧命名的两张必须被清掉，不能新旧混在一起
+        assertEquals(3, store.putStrip(pc, List(3) { bytes(120) }, listOf(12_000L, 48_000L, 95_000L)))
+        assertEquals(3, store.stripCount(pc))
+        assertTrue(store.isStripV2(pc))
+        assertEquals(listOf(12_000L, 48_000L, 95_000L), (0 until 3).map { store.stripStartMs(pc, it) })
+        assertTrue(store.stripFileFor(pc, 1).name.contains("_48000.jpg"))
+        assertTrue(store.stripFileFor(pc, 1).isFile)
+        val hash = pc.hashCode()
+        assertFalse(File(store.stripDir(), "vs_${hash}_0.jpg").exists())
+        assertEquals(3, store.stripFiles(pc).size)
+    }
+
+    @Test
+    fun `旧缓存被 v2 重写时删掉旧文件，空位也不留残影`() {
+        val store = VideoPreviewStore(newTempDir())
+        val pc = "pick-code-rewrite"
+        store.putStrip(pc, List(4) { bytes(100) }, listOf(10_000L, 30_000L, 64_000L, 85_000L))
+        assertEquals(4, store.stripCount(pc))
+        // 换成两帧（新的起始毫秒）：旧的 4 个文件全清掉，索引只剩 2
+        assertEquals(2, store.putStrip(pc, List(2) { bytes(90) }, listOf(15_000L, 70_000L)))
+        assertEquals(2, store.stripCount(pc))
+        assertEquals(listOf(15_000L, 70_000L), (0 until 2).map { store.stripStartMs(pc, it) })
+        assertFalse(store.stripFileFor(pc, 2).exists())
+        assertEquals(2, store.stripFiles(pc).size)
+
+        // 中间空位：listOf(bytes, null, bytes) 在 v2 下也允许，空位不残留旧图
+        assertEquals(2, store.putStrip(pc, listOf(bytes(20), null, bytes(30)), listOf(5_000L, 55_000L, 90_000L)))
+        assertEquals(3, store.stripCount(pc))
+        assertEquals(2, store.stripFiles(pc).size)
+        assertNull(store.stripStartMs(pc, 1))
+    }
+
+    @Test
+    fun `放大浮层取样比例按落盘起始毫秒算，没有起始毫秒退回旧比例`() {
+        val store = VideoPreviewStore(newTempDir())
+        val pc = "pick-code-frac"
+        store.putStrip(pc, List(2) { bytes(100) }, listOf(30_000L, 150_000L))
+        // 600 秒的片：30s → (30000+1)/600000，加 1ms 避开分片边界浮点误差
+        assertEquals(30_001.0 / 600_000.0, store.stripFractionFor(pc, 0, 2, 600), 1e-12)
+        assertEquals(150_001.0 / 600_000.0, store.stripFractionFor(pc, 1, 2, 600), 1e-12)
+        // 片长未知：退回 v1 比例（2 帧 → index 0 = 0.25）
+        assertEquals(0.25, store.stripFractionFor(pc, 0, 2, 0), 1e-9)
+        // 旧缓存（没有起始毫秒）：同样退回 v1 比例
+        val legacy = "pick-code-legacy-frac"
+        store.putStrip(legacy, List(2) { bytes(100) })
+        assertEquals(0.25, store.stripFractionFor(legacy, 0, 2, 600), 1e-9)
+    }
+
     private fun bytes(n: Int) = ByteArray(n) { 7 }
+
+    /**
+     * 断言这次写入通知到了"关心它的那一行"。
+     *
+     * 写入侧现在走 [VideoPreviewStore.touched]（pick_code 哈希的 SharedFlow），
+     * `version` 只表达"清空/淘汰这种说不清是哪一张"的整体失效 —— 列表页据此只重算自己那一行，
+     * 批量生成时不再把整列表唤醒 N 轮。所以这里要验的是 touched，不是 version。
+     */
+    private fun assertNotified(store: VideoPreviewStore, pickCode: String, block: () -> Unit) {
+        runBlocking {
+            val got = Collections.synchronizedList(mutableListOf<Int>())
+            // UNDISPATCHED：launch 立刻跑到 collect 的挂起点，订阅先建立再触发写入，
+            // 否则 SharedFlow（replay=0）会把这次发射丢掉
+            val job = launch(Dispatchers.Default, start = CoroutineStart.UNDISPATCHED) {
+                store.touched.collect { got += it }
+            }
+            try {
+                block()
+                withTimeout(2_000) {
+                    while (!got.contains(pickCode.hashCode())) delay(5)
+                }
+            } finally {
+                job.cancel()
+            }
+            assertTrue("没收到 $pickCode 的变更通知", got.contains(pickCode.hashCode()))
+        }
+    }
+
     private fun newTempDir(): File =
         File(System.getProperty("java.io.tmpdir"), "vstrip-test-" + UUID.randomUUID()).apply {
             mkdirs()

@@ -15,7 +15,10 @@ import androidx.compose.animation.shrinkHorizontally
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.shape.RoundedCornerShape
+import com.open115.pad.ui.components.pressScale
+import com.open115.pad.ui.theme.liquidGlass
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
@@ -61,6 +64,8 @@ import androidx.compose.material3.Checkbox
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
@@ -83,15 +88,18 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
@@ -110,6 +118,9 @@ import com.open115.pad.data.BtTask
 import com.open115.pad.data.CloudTorrent
 import com.open115.pad.data.FileItem
 import com.open115.pad.data.FilesPrefs
+import com.open115.pad.data.SortRule
+import com.open115.pad.data.resolveDirSort
+import com.open115.pad.data.LIST_PAGE_SIZE
 import com.open115.pad.data.JsonObject
 import com.open115.pad.data.JsonPrimitive
 import com.open115.pad.data.ImageMediaItem
@@ -127,6 +138,7 @@ import com.open115.pad.data.PlaylistEntry
 import com.open115.pad.data.RecycleItem
 import com.open115.pad.data.SearchFilters
 import com.open115.pad.data.Uploader
+import com.open115.pad.data.WebTools
 import com.open115.pad.data.VideoPreviewStore
 import com.open115.pad.cast.CastPickerOverlay
 import com.open115.pad.cast.startCastFrom
@@ -137,6 +149,7 @@ import com.open115.pad.data.parseFilesResponse
 import com.open115.pad.data.parseRecycleList
 import com.open115.pad.data.parseSearchResponse
 import com.open115.pad.data.media.scrape.ScrapePlan
+import com.open115.pad.data.media.fileBasePrefix
 import androidx.compose.material3.OutlinedTextField
 import com.open115.pad.data.media.ChangedDir
 import com.open115.pad.data.media.CloudEdits
@@ -147,17 +160,23 @@ import com.open115.pad.data.envMsg
 import com.open115.pad.data.envOk
 import com.open115.pad.data.toImageMediaItem
 import com.open115.pad.data.isTextFile
+import com.open115.pad.data.isArchiveName
+import com.open115.pad.mainUiVisible
+import com.open115.pad.ui.components.ArchivePasswordDialog
 import com.open115.pad.ui.components.ConfirmDialog
 import com.open115.pad.ui.components.DownloadDialog
 import com.open115.pad.ui.components.FolderPickerDialog
+import com.open115.pad.ui.components.GalleryOriginBounds
 import com.open115.pad.ui.components.ImageGalleryDialog
 import com.open115.pad.ui.components.MagnetShotPreview
 import com.open115.pad.ui.components.SidePaneWidth
 import com.open115.pad.ui.components.TextEntryDialog
 import com.open115.pad.ui.components.TextFileEditorDialog
+import com.open115.pad.ui.components.WebSessionDialog
 import com.open115.pad.ui.components.isAudioItem
 import com.open115.pad.ui.components.isImageItem
 import com.open115.pad.ui.offline.BtFileSelectDialog
+import com.open115.pad.ui.offline.CloudJumpTarget
 import com.open115.pad.ui.media.MediaScrapeDialog
 import com.open115.pad.ui.media.ScrapeBatchPanel
 import androidx.compose.ui.window.Dialog
@@ -167,20 +186,28 @@ import com.open115.pad.util.Downloader
 import com.open115.pad.util.Format
 import com.open115.pad.util.Torrent
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
@@ -190,6 +217,22 @@ import java.util.Date
 import java.util.Locale
 import com.open115.pad.ui.components.FadeAlertDialog
 import com.open115.pad.ui.components.FadeDialog
+import okhttp3.OkHttpClient
+
+/**
+ * 按 [fileItemKey] 去重，保留第一份。
+ *
+ * 为什么需要：分页与缓存刷新都是「新一页 + 已有条目」拼出来的。两次请求之间目录里
+ * 有增删（新文件插到前面、中间删了一个）时，后一页会从错位的位置开始、把已经拿到的
+ * 条目再返回一次；缓存过期刷新的接缝同理。重复条目的 key 撞上 LazyColumn 会直接崩
+ * 页面（实测：点进这样的目录、打开「整理例外」都必崩）。拼完立刻去重，列表与缓存
+ * 一起干净。
+ */
+private fun List<FileItem>.distinctByFileKey(): List<FileItem> {
+    if (size < 2) return this
+    val seen = HashSet<String>(size)
+    return filter { seen.add(fileItemKey(it)) }
+}
 
 class FilesViewModel(
     val api: OpenApi,
@@ -251,6 +294,12 @@ class FilesViewModel(
     private val videoPreviews: VideoPreviewStore? = null,
     /** 搜索历史（未注入时搜索照常、只是不记） */
     private val searchHistory: com.open115.pad.data.SearchHistory? = null,
+    /** 垃圾文件清扫器（未注入时标记/浏览清理都不出现，行为与从前一致） */
+    private val garbageSweeper: com.open115.pad.data.GarbageSweeper? = null,
+    /** 新入库红点标记的状态存储（未注入时不做对比/消点，行为与从前一致） */
+    private val newMarkStore: com.open115.pad.data.NewMarkStore? = null,
+    /** 通用网络客户端（替换时拉 nfo 原文；未注入则跳过 nfo 标签写入） */
+    private val okHttp: OkHttpClient? = null,
 ) : ViewModel() {
 
     /** 目录栈的一层：目录 cid + 显示名（面包屑与"全部文件"用得上） */
@@ -264,6 +313,8 @@ class FilesViewModel(
         val display: List<FileItem> = emptyList(),
         /** 当前生效的过滤方案（含就近继承解析结果）；null = 该目录不执行过滤 */
         val activeFilter: FilterRules.FilterScheme? = null,
+        /** 当前目录解析出的方案（不受右上角总开关影响；规则选择器用它标"当前应用"） */
+        val resolvedScheme: FilterRules.FilterScheme? = null,
         /** 已置顶文件夹的 fid（有序）；display 里的置顶条目按这个顺序排在最前 */
         val pinnedIds: List<String> = emptyList(),
         val count: Long = 0,
@@ -275,6 +326,20 @@ class FilesViewModel(
         val viewMode: Int = 1,
         val order: String = "file_name",
         val asc: Int = 1,
+        /**
+         * 文件夹优先：目录永远排在文件前面（两组内部保持当前服务端排序）。
+         * 只是显示重排（派生 display 时做），不改变请求参数；搜索态不重排（按相关度）。
+         */
+        val folderFirst: Boolean = true,
+        /**
+         * 当前生效的排序规则来自哪个目录的单独设置：
+         * null = 默认规则；等于当前目录 cid = 本目录单独设置；其他 cid = 继承上级目录的设置。
+         */
+        val sortOwnerCid: String? = null,
+        /** 新入库红点标记开关（设置里开；关时列表不给任何条目标红点） */
+        val newMarkEnabled: Boolean = false,
+        /** 当前目录亮红点的文件名集合（新入库且尚未打开/复制/移动的） */
+        val newMarks: Set<String> = emptySet(),
         val typeFilter: Int? = null,
         val starOnly: Boolean = false,
         val searching: Boolean = false,
@@ -297,6 +362,11 @@ class FilesViewModel(
          * 换目录 / 进搜索时清掉 —— 它是跟着"这一次跳转"来的一次性提示。
          */
         val highlight: String? = null,
+        /**
+         * 与 [highlight] 配套的产物 file_id：云端产物可能被改名（云下载任务名 ≠ 目录里的现名），
+         * 按 id 认最准；有 id 时优先按它匹配，name 作为兜底。
+         */
+        val highlightFid: String? = null,
         /**
          * 每次"带高亮的跳转"都 +1。值本身没有意义，只用来让**同一条记录再点一次**也被当成
          * 一次新请求（不然 highlight 没变，界面收不到通知，点了就像没反应、也不会重新滚回去）。
@@ -343,6 +413,25 @@ class FilesViewModel(
 
     private var searchReturn: SearchReturn? = null
 
+    /**
+     * 目录 → 单独排序规则。没有条目的目录继承父目录，整条链都没有才用 [defaultSortRule]。
+     * ViewModel 内维护内存副本供切目录时**同步**解析（切目录后立刻要按新规则发请求，等不了 DataStore 流）。
+     */
+    private var sortOverrides: Map<String, SortRule> = emptyMap()
+    private val defaultSortRule = SortRule()
+
+    /** 按给定目录链重新解析排序并写回状态；调用方只管改 stack，排序字段统一从这里出 */
+    private fun withStoredSort(state: UiState, stack: List<DirEntry> = state.stack): UiState {
+        val rs = resolveDirSort(stack.map { it.cid }, sortOverrides, defaultSortRule)
+        return state.copy(
+            stack = stack,
+            order = rs.rule.order,
+            asc = rs.rule.asc,
+            folderFirst = rs.rule.folderFirst,
+            sortOwnerCid = rs.ownerCid,
+        )
+    }
+
     /** 高亮请求序号：每次点操作记录自增（用途见 [UiState.highlightSeq]） */
     private var highlightSeq = 0L
 
@@ -356,6 +445,13 @@ class FilesViewModel(
     private var highlightClearJob: Job? = null
 
     /**
+     * 当前正在跑的那次列表加载。切目录/改搜索词/退出搜索时先取消它，避免旧响应覆盖新视角。
+     * 代际号兜底：即使旧协程在某个异常被 `runCatching` 吞掉的 await 之后又醒过来，也不能再写 `_ui`。
+     */
+    private var loadJob: Job? = null
+    private var loadGeneration = 0L
+
+    /**
      * "可见列表"重算的输入指纹：其中任一项变化都必须重排。
      * 刻意不含 display 自身——重算结果写回 UiState 后指纹不变，
      * distinctUntilChanged 会吃掉这次回声，不会形成重算死循环。
@@ -366,6 +462,8 @@ class FilesViewModel(
         val filterOn: Boolean,
         val scheme: FilterRules.FilterScheme?,
         val pins: List<String>,
+        /** 文件夹优先：开关变化要触发"可见列表"重排 */
+        val folderFirst: Boolean,
         /** 数据视角（见 UiState.dataKey）：items 换目录时它一起变，派生结果把 displayKey 带出去 */
         val dataKey: String?,
     )
@@ -377,8 +475,24 @@ class FilesViewModel(
     val searchHistoryFlow: kotlinx.coroutines.flow.Flow<List<String>> =
         searchHistory?.files ?: kotlinx.coroutines.flow.flowOf(emptyList())
 
+    /**
+     * 一次性提示（Snackbar）：目前用于"浏览时自动清理删掉了 N 条垃圾广告"。
+     * 文件删完就从列表消失了，不给一句反馈用户根本不知道后台动过手。
+     */
+    private val _messages = MutableSharedFlow<String>(extraBufferCapacity = 8)
+    val messages: SharedFlow<String> = _messages.asSharedFlow()
+
     // ---- 高级过滤状态 ----
     private val _schemes = MutableStateFlow(emptyList<FilterRules.FilterScheme>())
+    private val _assignments = MutableStateFlow<Map<String, String>>(emptyMap())
+
+    /** 目录 → 方案的快捷指派（漏斗选择器用；key = 目录 cid） */
+    val dirAssignments: StateFlow<Map<String, String>> = _assignments.asStateFlow()
+
+    /** 已启用的**隐藏类**方案：漏斗选择器只列这些（删除类不进漏斗——指派是显示概念，删除面必须显式落规则页的目录绑定） */
+    val enabledSchemes: StateFlow<List<FilterRules.FilterScheme>> =
+        _schemes.map { list -> list.filter { it.enabled && it.mode == FilterRules.SchemeMode.HIDE } }
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
     /** 文件页右上角的过滤总开关（跨重启保留） */
     val filterOn: kotlinx.coroutines.flow.StateFlow<Boolean> =
@@ -387,6 +501,26 @@ class FilesViewModel(
 
     fun setFilterOn(v: Boolean) {
         viewModelScope.launch { filterPrefs?.setToggle(v) }
+    }
+
+    /**
+     * 把一条显示规则指派给当前目录（[schemeId] = FilterRules.ASSIGN_OFF 表示本目录不应用）。
+     *
+     * 指派只作用于"当前目录及其未单独指派的子目录"，**不改方案本身的绑定目录**；
+     * 选中具体方案时顺手打开总开关，否则用户选完看不到任何变化。
+     */
+    fun applySchemeToCurrentDir(schemeId: String) {
+        val dir = _ui.value.stack.lastOrNull() ?: return
+        viewModelScope.launch {
+            filterPrefs?.assignDir(dir.cid, schemeId)
+            if (schemeId != FilterRules.ASSIGN_OFF) filterPrefs?.setToggle(true)
+        }
+    }
+
+    /** 取消当前目录的显式指派，恢复"就近继承父级 / 全局默认"。 */
+    fun clearCurrentDirAssignment() {
+        val dir = _ui.value.stack.lastOrNull() ?: return
+        viewModelScope.launch { filterPrefs?.clearDirAssignment(dir.cid) }
     }
 
     /** 是否存在已启用的方案：决定漏斗是"开关"还是"去创建"。避免开关关闭后漏斗变成死按钮 */
@@ -444,15 +578,18 @@ class FilesViewModel(
         // 先恢复持久化的排序/视图/筛选状态，再加载列表
         viewModelScope.launch {
             prefs?.let { p ->
+                // 旧版全局排序迁成根目录（"0"）覆盖：首次升级后各目录默认继承它
+                p.migrateSortToRoot()
+                sortOverrides = p.sortByDir.first()
                 _ui.update { s ->
                     s.copy(
-                        order = p.order.first(),
-                        asc = p.asc.first(),
                         viewMode = p.viewMode.first(),
                         typeFilter = p.typeFilter.first().takeIf { t -> t >= 0 },
                         starOnly = p.starOnly.first(),
                     )
                 }
+                // 排序字段统一按当前目录链解析（withStoredSort 用刚读出的 sortOverrides）
+                _ui.update { withStoredSort(it) }
             }
             // ViewModel 重建时（进程还活着）缓存可能还是热的，能省掉一次请求
             loadCurrent()
@@ -464,6 +601,8 @@ class FilesViewModel(
         // 过滤计算放 Default 线程，千级列表无感。
         // 未注入 FilterPrefs / PinnedPrefs 时 display == items，UI 行为与从前完全一致。
         viewModelScope.launch { filterPrefs?.schemes?.collect { _schemes.value = it } }
+        // 目录 → 方案的快捷指派（漏斗里选的那条）
+        viewModelScope.launch { filterPrefs?.assignments?.collect { _assignments.value = it } }
 
         // 置顶关系（有序 fid）同步进 UiState：既给下面重排用，也给 UI 判断"选中项是否已置顶"
         viewModelScope.launch {
@@ -472,17 +611,50 @@ class FilesViewModel(
             }
         }
 
+        // ---- 新入库红点标记：开关进状态；红点集合随登记表/当前目录联动 ----
+        prefs?.let { p ->
+            viewModelScope.launch {
+                var wasEnabled = false
+                p.newMarkEnabled.collect { on ->
+                    _ui.update { it.copy(newMarkEnabled = on, newMarks = if (on) it.newMarks else emptySet()) }
+                    // 刚打开开关：以当前已显示的列表建基线。否则用户打开开关后新加的文件
+                    // 会在第一次列目录时被当成"已存在"写进基线，红点永远不亮。
+                    if (on && !wasEnabled) {
+                        val s = _ui.value
+                        if (s.items.isNotEmpty()) {
+                            newMarkStore?.syncDir(s.stack.last().cid, s.items, computeArrivals = false)
+                        }
+                    }
+                    wasEnabled = on
+                }
+            }
+        }
+        newMarkStore?.let { store ->
+            // 🚨 必须有末端操作符：只 onEach 构造流不 collect，红点集合永远不会进 UiState。
+            // 目录切换也重新取一次，否则进新目录还亮着上一个目录的红点。
+            combine(
+                _ui.map { it.stack.last().cid }.distinctUntilChanged(),
+                store.marks,
+            ) { cid, all -> all[cid] ?: emptySet() }
+                .distinctUntilChanged()
+                .onEach { marks -> _ui.update { it.copy(newMarks = marks) } }
+                .launchIn(viewModelScope)
+        }
+
         viewModelScope.launch {
-            combine(_ui, filterOn, _schemes) { ui, on, schemes ->
+            combine(_ui, filterOn, _schemes, _assignments) { ui, on, schemes, assignments ->
                 RenderKey(
                     items = ui.items,
                     searching = ui.searching,
                     filterOn = on,
                     pins = ui.pinnedIds,
                     scheme = FilterRules.resolveScheme(
-                        schemes,
+                        // 删除类方案不参与显示解析：显示/漏斗只认隐藏类，删除走浏览管线
+                        schemes.filter { it.mode == FilterRules.SchemeMode.HIDE },
                         ui.stack.map { FilterRules.DirRef(it.cid, it.name) },
+                        assignments,
                     ),
+                    folderFirst = ui.folderFirst,
                     dataKey = ui.dataKey,
                 )
             }
@@ -495,10 +667,20 @@ class FilesViewModel(
                     // 视频预览图：隐藏 `<视频名>预览图.jpg`、把它的缩略图借给视频条目（见 VideoPreview.kt）。
                     // **搜索态跳过** —— 搜索结果跨目录，同名预览图会配到别的目录的视频上。
                     val withPreviews = if (k.searching) filtered else applyVideoPreviews(filtered)
+                    // 文件夹优先：目录全部排到文件前面（两组内部保持服务端排序；稳定分区）。
+                    // **搜索态不重排** —— 结果按相关度排，插队会把"最相关"冲掉。
+                    // 置顶在分区之后再应用（置顶项都是文件夹，自然压在普通文件夹前面）。
+                    val ordered = if (k.folderFirst && !k.searching) {
+                        val (dirs, files) = withPreviews.partition { it.isDir }
+                        dirs + files
+                    } else {
+                        withPreviews
+                    }
                     _ui.update {
                         it.copy(
-                            display = applyPins(withPreviews, k.pins, k.searching),
+                            display = applyPins(ordered, k.pins, k.searching),
                             activeFilter = if (k.filterOn) k.scheme else null,
+                            resolvedScheme = k.scheme,
                             displayKey = k.dataKey,
                         )
                     }
@@ -571,7 +753,12 @@ class FilesViewModel(
     }
 
     private fun load(offset: Int, more: Boolean, force: Boolean = false) {
-        viewModelScope.launch {
+        // 每次加载都是"换了一份视角"，旧请求的晚到结果不能写回新视角；直接取消，省请求也省得
+        // 两个请求各自清 loading（旧请求先结束会把新请求的转圈提前关掉）。
+        loadJob?.cancel()
+        val generation = ++loadGeneration
+        loadJob = viewModelScope.launch {
+            fun isCurrent(): Boolean = generation == loadGeneration
             // 只读一次快照：缓存 key 与请求参数都取自它，保证两者永远指向同一个目录/同一组条件。
             // （旧实现是在设置 loading 之后再读一次 _ui，中途切目录时两处会错位。）
             val s = _ui.value
@@ -589,17 +776,36 @@ class FilesViewModel(
             if (key != null && !more && !force) {
                 val hit = cache?.get(key)
                 if (hit != null) {
-                    base = hit.items
+                    if (!isCurrent()) return@launch
+                    // 老缓存是修复前写下的，可能带着重复条目（见 distinctByFileKey），读出来先清一遍
+                    base = hit.items.distinctByFileKey()
                     _ui.update {
-                        it.copy(items = hit.items, count = hit.count, loading = false, error = null, dataKey = s.stack.last().cid)
+                        it.copy(items = base, count = hit.count, loading = false, error = null, dataKey = s.stack.last().cid)
                     }
+                    rescheduleHighlightIfFound(base, s)
+                    // 新入库红点：缓存回填只更新基线（真实请求落地后才算新入库）
+                    if (s.newMarkEnabled) {
+                        newMarkStore?.syncDir(s.stack.last().cid, base, computeArrivals = false)
+                    }
+                    if (!isCurrent()) return@launch
                     // 命中缓存也要补路径：否则"60 秒内跳回同一个目录"只有两级，表现时好时坏
                     adoptRealPath(hit.path, fromCache = true)
+                    // adoptRealPath 在继承到的排序规则变化时会立刻发起新一次 load，自己已不是当前请求
+                    if (!isCurrent()) return@launch
+                    // 缓存里的老文件也可能命中后加的垃圾规则：就地清一次（规则为空时零开销）
+                    cleanBrowseLater(
+                        base,
+                        s.stack.last().cid,
+                        s.stack.last().name,
+                        s.stack.map { FilterRules.DirRef(it.cid, it.name) },
+                    )
                     // 还在新鲜期内：连后台请求都省掉——"来回进出一个目录"因此在 TTL 内零请求
                     if (cache?.isFresh(hit) == true) return@launch
                     servedFromCache = true
                 }
             }
+
+            if (!isCurrent()) return@launch
 
             // ---- ② 真实请求 ----
             // 已有缓存兜底时不再显示全屏转圈：列表就在屏幕上，再转圈是倒退。
@@ -626,10 +832,12 @@ class FilesViewModel(
                             lteDay = days?.second,
                         )
                     )
+                    // 搜索同样要验代际：旧关键词的晚到结果不能覆盖新关键词/目录列表
+                    if (!isCurrent()) return@launch
                     val mapped = page.data.map { it.toItem() }
                     _ui.update {
                         it.copy(
-                            items = if (more) it.items + mapped else mapped,
+                            items = if (more) (it.items + mapped).distinctByFileKey() else mapped,
                             count = page.count,
                             // 不同筛选条件下的结果是不同的一份列表，滚动记忆要分开记
                             dataKey = searchDataKey(s),
@@ -640,6 +848,12 @@ class FilesViewModel(
                         api.files(
                             cid = s.stack.last().cid,
                             offset = offset,
+                            // 带定位的跳转（云下载产物 / 操作记录）一次多取些，目标在几百项之后也不用翻好几页
+                            limit = if ((s.highlight != null || s.highlightFid != null) && s.scrollToHighlight) {
+                                LIST_PAGE_SIZE
+                            } else {
+                                200
+                            },
                             order = s.order,
                             asc = s.asc,
                             type = s.typeFilter,
@@ -648,18 +862,34 @@ class FilesViewModel(
                     )
                     // 请求期间用户切走了：这份结果属于旧目录，直接丢掉。
                     // 否则会拿它覆盖当前目录的列表、并写进旧目录的缓存键里（切目录/连点排序都会踩）。
-                    if (cacheKey(_ui.value) != key) return@launch
+                    if (!isCurrent() || cacheKey(_ui.value) != key) return@launch
 
                     val next = when {
-                        more -> base + page.items
+                        // 拼接处都过一遍去重：两次请求之间目录有增删时，后一页会从错位的位置
+                        // 开始、把已有条目再返回一次（见 distinctByFileKey）
+                        more -> (base + page.items).distinctByFileKey()
                         // 过期缓存的后台刷新：**只换第一页、保留已加载的后续页**。
                         // 整表替换会把"已滚到第 400 条"的列表打回 200 条、滚动位置当场跳掉——
                         // 那正是缓存要修的问题，不能自己再造一遍。
                         servedFromCache && base.size > page.items.size ->
-                            page.items + base.drop(page.items.size)
+                            (page.items + base.drop(page.items.size)).distinctByFileKey()
                         else -> page.items
                     }
-                    _ui.update { it.copy(items = next, count = page.count, dataKey = s.stack.last().cid) }
+                    // 合并后没长进 = 这一页全是已加载过的旧条目（目录刚被批量改过、offset 错位）。
+                    // 不把 count 收成实际条数的话，loadMore 会反复重取同一段。
+                    val exhausted = more && next.size <= base.size
+                    _ui.update {
+                        it.copy(
+                            items = next,
+                            count = if (exhausted) next.size.toLong() else page.count,
+                            dataKey = s.stack.last().cid,
+                        )
+                    }
+                    rescheduleHighlightIfFound(next, s)
+                    // 新入库红点：目录列表落地就对比一次基线（开关开才动；分页只补基线）
+                    if (s.newMarkEnabled) {
+                        newMarkStore?.syncDir(s.stack.last().cid, next, computeArrivals = !more)
+                    }
                     // 写回缓存。分页必须把新页并到已有条目后面，否则下次进目录只剩第一页、
                     // 滚动位置也跟着对不上；缓存与视图共用同一份 next，保证两边永远一致。
                     if (key != null) {
@@ -670,11 +900,24 @@ class FilesViewModel(
                     }
                     // 按 cid 跳转的那一次：用响应里的 path[] 把面包屑补成真实层级
                     adoptRealPath(page.path)
+                    // adoptRealPath 可能为继承排序规则发起新一次 load；旧请求到此为止
+                    if (!isCurrent()) return@launch
+                    // 本次列到的条目里若有标记过的垃圾文件，后台移入回收站（删完经 dirRemovals 移除条目）
+                    cleanBrowseLater(
+                        page.items,
+                        s.stack.last().cid,
+                        s.stack.last().name,
+                        s.stack.map { FilterRules.DirRef(it.cid, it.name) },
+                    )
                 }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                // 被新请求取消是正常控制流，不能当网络错误写进 UI，也不能清掉新请求的 loading
+                throw e
             } catch (e: Exception) {
-                _ui.update { it.copy(error = e.message ?: e.toString()) }
+                if (isCurrent()) _ui.update { it.copy(error = e.message ?: e.toString()) }
             } finally {
-                _ui.update { it.copy(loading = false, loadingMore = false) }
+                // 只清理本代请求的 loading：旧请求结束得晚，不能把新请求的转圈关掉
+                if (isCurrent()) _ui.update { it.copy(loading = false, loadingMore = false) }
             }
         }
     }
@@ -709,6 +952,8 @@ class FilesViewModel(
         // 手动进目录：栈是自己一级级压出来的，不需要（也不该）再用 path[] 覆盖
         pendingPathAdopt = null
         val s = _ui.value
+        // 进入文件夹 = "打开"：这个文件夹自己的红点消掉（新文件夹内部不再逐个标记）
+        viewModelScope.launch { newMarkStore?.clear(s.stack.last().cid, item.fn) }
         if (s.searching) {
             // 从搜索结果点进子目录：先记下"回去的路"（见 [SearchReturn]）。搜索状态本身仍要退出：
             // 否则 load() 里 s.searching 仍为 true，"进入"后加载的还是搜索结果而不是目录内容。
@@ -728,13 +973,16 @@ class FilesViewModel(
             dropSearchReturnIfOffPath()
         }
         _ui.update {
-            it.copy(
-                stack = it.stack + DirEntry(fid, item.fn),
-                selection = emptySet(),
-                searching = false,
-                searchQuery = "",
-                // 换了一层，之前"指认某个文件"的高亮不再属于这一屏
-                highlight = null,
+            withStoredSort(
+                it.copy(
+                    stack = it.stack + DirEntry(fid, item.fn),
+                    selection = emptySet(),
+                    searching = false,
+                    searchQuery = "",
+                    // 换了一层，之前"指认某个文件"的高亮不再属于这一屏
+                    highlight = null,
+                    highlightFid = null,
+                ),
             )
         }
         loadCurrent()
@@ -754,12 +1002,15 @@ class FilesViewModel(
             highlightSeq++
             scheduleHighlightClear(highlightSeq)
             _ui.update {
-                it.copy(
-                    stack = it.stack.dropLast(1),
-                    selection = emptySet(),
-                    highlight = s.stack.last().name,
-                    highlightSeq = highlightSeq,
-                    scrollToHighlight = false,
+                withStoredSort(
+                    it.copy(
+                        stack = it.stack.dropLast(1),
+                        selection = emptySet(),
+                        highlight = s.stack.last().name,
+                        highlightFid = null,
+                        highlightSeq = highlightSeq,
+                        scrollToHighlight = false,
+                    ),
                 )
             }
             // 绕出这一支之后，"回搜索"的路作废：用户已经在别的地方看东西了，
@@ -788,19 +1039,22 @@ class FilesViewModel(
             typeFilter = r.typeFilter,
         )
         _ui.update {
-            it.copy(
-                stack = r.stack,
-                selection = emptySet(),
-                searching = true,
-                searchQuery = r.query,
-                typeFilter = r.typeFilter,
-                searchInCurrent = r.inCurrent,
-                searchDays = r.days,
-                items = r.items,
-                count = r.count,
-                error = null,
-                highlight = null,
-                dataKey = restoredKey,
+            withStoredSort(
+                it.copy(
+                    stack = r.stack,
+                    selection = emptySet(),
+                    searching = true,
+                    searchQuery = r.query,
+                    typeFilter = r.typeFilter,
+                    searchInCurrent = r.inCurrent,
+                    searchDays = r.days,
+                    items = r.items,
+                    count = r.count,
+                    error = null,
+                    highlight = null,
+                    highlightFid = null,
+                    dataKey = restoredKey,
+                ),
             )
         }
         return true
@@ -811,7 +1065,9 @@ class FilesViewModel(
         if (index >= _ui.value.stack.lastIndex) return
         pendingPathAdopt = null
         _ui.update {
-            it.copy(stack = it.stack.subList(0, index + 1), selection = emptySet(), highlight = null)
+            withStoredSort(
+                it.copy(stack = it.stack.subList(0, index + 1), selection = emptySet(), highlight = null, highlightFid = null),
+            )
         }
         dropSearchReturnIfOffPath()
         loadCurrent()
@@ -823,12 +1079,23 @@ class FilesViewModel(
      *
      * [highlight] 非空 = 顺带指认这个文件（界面上会高亮它，见 [UiState.highlight]）。
      */
-    fun openByCid(cid: String, name: String, highlight: String? = null) {
-        // 带高亮（点操作记录）的跳转每次都算一次新请求：seq 自增，界面据此重新指认并滚过去；
+    fun openByCid(
+        cid: String,
+        name: String,
+        highlight: String? = null,
+        highlightFid: String? = null,
+    ) {
+        // 带高亮（点操作记录 / 云下载定位）的跳转每次都算一次新请求：seq 自增，界面据此重新指认并滚过去；
         // 顺手排一个"闪完就收"的定时器 —— 提醒过了就不该继续占着底色
-        if (highlight != null) {
+        val hasTarget = highlight != null || highlightFid != null
+        if (hasTarget) {
             highlightSeq++
-            scheduleHighlightClear(highlightSeq)
+            // 目标可能在本目录后面的分页里：先按定位超时保留高亮，列表真正找到它后再切成闪完即清
+            val foundNow = cid == currentCid() && _ui.value.items.any { matchesHighlight(it, highlight, highlightFid) }
+            scheduleHighlightClear(
+                highlightSeq,
+                if (foundNow) HIGHLIGHT_CLEAR_MS else HIGHLIGHT_LOCATE_TIMEOUT_MS,
+            )
         } else if (cid == currentCid()) {
             // 没有指认目标、又已经站在这个目录里：与从前一致，什么都不做
             return
@@ -837,7 +1104,14 @@ class FilesViewModel(
         if (cid == currentCid()) {
             // 已经在这个目录里（从侧面点了一条本目录的记录）：不重新加载，只更新"就是它"的标记，
             // 界面据此高亮并滚过去。从前这里直接 return，点了等于没反应 —— 同一个目录点记录是常见动作
-            _ui.update { it.copy(highlight = highlight, highlightSeq = highlightSeq, scrollToHighlight = true) }
+            _ui.update {
+                it.copy(
+                    highlight = highlight,
+                    highlightFid = highlightFid,
+                    highlightSeq = highlightSeq,
+                    scrollToHighlight = true,
+                )
+            }
             // 顺手把真实路径补上（这次不重新列目录，所以只能吃缓存里那份 path）
             pendingPathAdopt = cid
             cacheKey(_ui.value)?.let { k -> adoptRealPath(cache?.get(k)?.path.orEmpty()) }
@@ -846,14 +1120,17 @@ class FilesViewModel(
         // 先按"两级面包屑"摆好（界面立刻有反应），等列目录的结果回来再用响应里的 path[] 补成真实链
         pendingPathAdopt = cid
         _ui.update {
-            it.copy(
-                stack = listOf(DirEntry(ROOT_CID, ROOT_NAME), DirEntry(cid, name)),
-                selection = emptySet(),
-                searching = false,
-                searchQuery = "",
-                highlight = highlight,
-                highlightSeq = highlightSeq,
-                scrollToHighlight = true,
+            withStoredSort(
+                it.copy(
+                    stack = listOf(DirEntry(ROOT_CID, ROOT_NAME), DirEntry(cid, name)),
+                    selection = emptySet(),
+                    searching = false,
+                    searchQuery = "",
+                    highlight = highlight,
+                    highlightFid = highlightFid,
+                    highlightSeq = highlightSeq,
+                    scrollToHighlight = true,
+                ),
             )
         }
         // 换了一条完全不同的路：即便 stack 深度凑巧和"从搜索进来的那层"一样，也不能再回那份结果
@@ -881,15 +1158,41 @@ class FilesViewModel(
         if (cur.cid != target) return
         val chain = normalizePathChain(path, cur.cid, cur.name)
         if (chain.size <= _ui.value.stack.size) return
-        _ui.update { it.copy(stack = chain) }
+        val before = _ui.value
+        val after = withStoredSort(before, chain)
+        _ui.update { after }
         // 日志里带上来源：排查"为什么这次只有两级"时，一眼能看出是走了缓存的旧条目还是真没 path
         Log.i(TAG, "补全目录路径（${if (fromCache) "缓存" else "网络"}）：" + chain.joinToString(" / ") { it.name })
+        // 补出来的祖先链里若有人单独设过排序，当前目录继承到的规则会变：列表按新规则重拉
+        // （folderFirst 只是显示重排，RenderKey 会自己更新，不需要重拉）
+        if (after.order != before.order || after.asc != before.asc) loadCurrent()
     }
 
+    /**
+     * 给当前目录设排序规则：写入本目录的单独设置（下级默认继承），不再改全局。
+     * 升/降序与文件夹优先同属一套规则，改任一项都按当前生效值一起落盘。
+     */
     fun setSort(order: String, asc: Int) {
-        _ui.update { it.copy(order = order, asc = asc) }
-        persistState()
+        val s = _ui.value
+        val cid = s.stack.last().cid
+        val rule = SortRule(order = order, asc = asc.coerceIn(0, 1), folderFirst = s.folderFirst)
+        sortOverrides = sortOverrides + (cid to rule)
+        _ui.update { it.copy(order = rule.order, asc = rule.asc, sortOwnerCid = cid) }
+        viewModelScope.launch { prefs?.setSortRule(cid, rule) }
         loadCurrent()
+    }
+
+    /**
+     * 文件夹优先开关：纯显示重排（派生 display 时做），不用重新请求；
+     * 同样按目录落成单独规则（下级继承），只写偏好即可。
+     */
+    fun setFolderFirst(v: Boolean) {
+        val s = _ui.value
+        val cid = s.stack.last().cid
+        val rule = SortRule(order = s.order, asc = s.asc, folderFirst = v)
+        sortOverrides = sortOverrides + (cid to rule)
+        _ui.update { it.copy(folderFirst = v, sortOwnerCid = cid) }
+        viewModelScope.launch { prefs?.setSortRule(cid, rule) }
     }
 
     fun setType(type: Int?) {
@@ -909,12 +1212,11 @@ class FilesViewModel(
         persistState()
     }
 
-    /** 排序/视图/筛选持久化 */
+    /** 视图/筛选持久化（排序按目录单独落库，见 setSort / setFolderFirst） */
     private fun persistState() {
         val p = prefs ?: return
         val s = _ui.value
         viewModelScope.launch {
-            p.setSort(s.order, s.asc)
             p.setViewMode(s.viewMode)
             p.setTypeFilter(s.typeFilter)
             p.setStarOnly(s.starOnly)
@@ -923,13 +1225,16 @@ class FilesViewModel(
 
     fun search(query: String) {
         _ui.update {
-            it.copy(
+            val next = it.copy(
                 searching = query.isNotBlank(),
                 searchQuery = query.trim(),
                 // 搜索结果是内容完全不同的另一份列表，之前"指认某个文件"的高亮留在上面只会认错行；
                 // 把关键词清空（回到目录浏览）时保留它
                 highlight = if (query.isNotBlank()) null else it.highlight,
+                highlightFid = if (query.isNotBlank()) null else it.highlightFid,
             )
+            // 清空关键词 = 退出搜索回到目录浏览：排序恢复成当前目录链解析出的规则
+            if (!next.searching) withStoredSort(next) else next
         }
         if (query.isNotBlank()) {
             viewModelScope.launch { searchHistory?.add(com.open115.pad.data.SearchHistory.Scope.FILES, query) }
@@ -944,7 +1249,7 @@ class FilesViewModel(
     }
 
     fun exitSearch() {
-        _ui.update { it.copy(searching = false, searchQuery = "") }
+        _ui.update { withStoredSort(it.copy(searching = false, searchQuery = "")) }
         // 这一次搜索到此为止：连带清掉"回结果"的路 —— 用户已经主动退出搜索了，
         // 之后某次返回再冒出一份旧结果只会莫名其妙
         setSearchReturn(null)
@@ -979,6 +1284,13 @@ class FilesViewModel(
     fun currentTargetCid(): String = currentCid()
 
     // ---------- 操作 ----------
+
+    /** 打开/复制/移动后消点：红点立刻消失（持久化在 NewMarkStore，跨会话不再亮） */
+    fun clearNewMark(fn: String) {
+        if (_ui.value.newMarks.isEmpty()) return
+        _ui.update { it.copy(newMarks = it.newMarks - fn) }
+        viewModelScope.launch { newMarkStore?.clear(currentCid(), fn) }
+    }
 
     suspend fun addFolder(name: String): String? = runOp {
         val resp = api.addFolder(currentCid(), name)
@@ -1079,7 +1391,11 @@ class FilesViewModel(
      * 删除选中的条目。[alsoPurge] = 彻底删除：`ufile/delete` 只是进回收站（开放平台没有
      * "直接删干净"的口子），进站之后再按名字把刚删的那批找出来 `rb/del` 掉（见 [purgeFromRecycle]）。
      */
-    suspend fun deleteSelected(alsoPurge: Boolean = false): String? {
+    suspend fun deleteSelected(
+        alsoPurge: Boolean = false,
+        /** 同时把选中的文件标记为广告垃圾（之后同名/同哈希文件自动移入回收站） */
+        markAsGarbage: Boolean = false,
+    ): String? {
         val ids = _ui.value.selection.toList()
         if (ids.isEmpty()) return null
         val fromCid = currentCid()
@@ -1087,7 +1403,31 @@ class FilesViewModel(
         // 删掉的是哪些条目：目录型的要在媒体库里**按路径整棵清**（见 CloudEdits.removedDirPaths）
         val curPath = currentCloudPath()
         val items = _ui.value.items.filter { it.fid in ids }
-        return runOp(onSuccess = if (alsoPurge) "已彻底删除 ${ids.size} 项" else null) {
+        // 目录不能当"广告文件"标记，只标记选中的文件
+        val markItems = if (markAsGarbage) items.filter { !it.isDir } else emptyList()
+        val onSuccess = when {
+            markItems.isNotEmpty() -> {
+                val base = if (alsoPurge) "已彻底删除 ${ids.size} 项" else "已删除 ${ids.size} 项"
+                "$base，并标记 ${markItems.size} 个为垃圾"
+            }
+            alsoPurge -> "已彻底删除 ${ids.size} 项"
+            else -> null
+        }
+        return runOp(onSuccess = onSuccess) {
+            // 先写规则再删：即使删除失败，"以后同名/同哈希自动清理"的意图也保留
+            if (markItems.isNotEmpty()) {
+                runCatching {
+                    garbageSweeper?.rules?.addRules(
+                        markItems.map {
+                            com.open115.pad.data.GarbageRule(
+                                name = it.fn,
+                                sha1 = it.sha1?.takeIf(String::isNotBlank),
+                                at = System.currentTimeMillis(),
+                            )
+                        },
+                    )
+                }
+            }
             val resp = api.deleteFiles(ids.joinToString(","), parentId = fromCid)
             val ok = resp.envOk()
             if (ok) {
@@ -1125,6 +1465,66 @@ class FilesViewModel(
                 refresh()
             }
             ok to (resp.envMsg() ?: "删除失败")
+        }
+    }
+
+    /**
+     * 列表里出现标记过的垃圾文件时就地清理（后台执行，不拖慢列表显示）。
+     *
+     * 只处理本次列目录拿到的条目；搜索模式不调用（搜索结果跨目录，删除的 parentId 判定
+     * 与误伤面都不是一个量级）。规则为空或「浏览时自动清理」关掉时直接返回，零请求。
+     */
+    /**
+     * 浏览管线「先删后标」（列目录落地 / 缓存回填两个挂钩共用，搜索态不调用）：
+     *
+     * ① **删除类方案**（FilterScheme 条件树）：`resolveDeleteSchemes` 按目录链解析出
+     *    本目录生效的 DELETE 方案（绑定目录含父层继承），命中的文件移入回收站。
+     *    删除判据与显示**同一棵条件树**：方案定义"谁该留下"，`evaluate()==false`
+     *    的就是"该方案会隐藏的文件"——DELETE 模式下直接删掉它（进回收站可还原）。
+     * ② 原有**标记规则**（精确匹配文件名/sha1）`cleanBrowse` 照旧。
+     *
+     * 两步在同一协程串行：① 删掉的不会再进 ②，也不对同一条目重复发请求；
+     * ② 用的剩余列表已经刨掉 ① 的命中，标记规则的"命中徽章/撤销"链路不受影响。
+     */
+    private fun cleanBrowseLater(
+        items: List<FileItem>,
+        cid: String,
+        name: String?,
+        stack: List<FilterRules.DirRef>,
+    ) {
+        val sweeper = garbageSweeper ?: return
+        if (items.isEmpty() || cid.isBlank()) return
+        // 主线程零成本闸门：两步都无事可做（标记规则空/关 且 没有启用中的删除方案）就不起协程
+        val hasDelete = _schemes.value.any {
+            it.enabled && it.mode == FilterRules.SchemeMode.DELETE
+        }
+        if (!hasDelete && !sweeper.browseCleanEnabled()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            var rest = items
+            // ① 删除类方案：条件树求值在 IO 线程做（方案用 VM 的内存快照 _schemes，不读 DataStore）
+            val del = FilterRules.resolveDeleteSchemes(_schemes.value, stack)
+            if (del.isNotEmpty()) {
+                val victims = rest.filter { item ->
+                    !item.isDir && !item.fid.isNullOrBlank() &&
+                        del.any { s -> FilterRules.isGarbageHit(item, s.group) }
+                }
+                if (victims.isNotEmpty()) {
+                    val label = "删除规则「" + del.joinToString("」「") { it.name } + "」"
+                    val n = runCatching { sweeper.deleteBatchByFilter(cid, name, victims, label) }
+                        .onFailure { Log.w("Garbage", "删除规则清理失败（目录 $cid）", it) }
+                        .getOrNull() ?: 0
+                    // 删掉的是广告/垃圾文件：列表里不会留下任何痕迹，给一句提示让用户知道发生了什么
+                    if (n > 0) _messages.tryEmit("$label 已清理 $n 个文件")
+                    // ① 的命中从 ② 的输入里刨掉（按 fid 认，防止 115 异步删除窗口期重复请求）
+                    val gone = victims.mapNotNull { it.fid }.toHashSet()
+                    rest = rest.filter { it.isDir || it.fid == null || it.fid !in gone }
+                }
+            }
+            // ② 标记规则照旧（「浏览时自动清理」开关/规则空的闸门在 sweeper 内部）
+            val n2 = runCatching { sweeper.cleanBrowse(rest, cid, name) }
+                .onFailure { Log.w("Garbage", "浏览清理失败（目录 $cid）", it) }
+                .getOrNull() ?: 0
+            if (n2 > 0) _messages.tryEmit("已删除 $n2 条垃圾广告")
         }
     }
 
@@ -1199,6 +1599,13 @@ class FilesViewModel(
                 // 跳转去目标目录：文件现在在那
                 opLog?.log(OpType.MOVE, selectionNames(ids), "移动到「$toName」", toCid, toName)
                 clearSelection()
+                // 打开/复制/移动后红点消失：被移动的条目按已处理消点（移入目标目录的
+                // 新条目由目标目录的基线机制自己标）
+                ids.forEach { fid ->
+                    _ui.value.items.firstOrNull { it.fid == fid }?.fn?.let { fn ->
+                        newMarkStore?.clear(fromCid, fn)
+                    }
+                }
                 // 目标目录的缓存脏了（多出这几条），但它不在当前视图里，只能显式失效。
                 // 先失效再 refresh：万一 toCid 就是当前目录，后面那次重取会把新数据重新写回去。
                 cache?.invalidateDir(toCid)
@@ -1227,6 +1634,296 @@ class FilesViewModel(
         }
     }
 
+    /**
+     * 列完一个目录：115 一页上限 [LIST_PAGE_SIZE]（1150，传更大也会被静默裁掉），超出按 offset 翻页。
+     *
+     * 替换流程用它做两件事：
+     * - 定位目录里**真实的** nfo（DB 的 nfoPickCode/nfoFid 是某次扫描留下的，可能为空或过期）；
+     * - 确认删除/改名已经在云端生效（115 的删除是异步的，接口返回成功不代表列表里已经没了）。
+     */
+    private suspend fun listAllFiles(cid: String): List<FileItem> {
+        val out = ArrayList<FileItem>()
+        var offset = 0
+        repeat(8) {
+            val page = parseFilesResponse(api.files(cid = cid, limit = LIST_PAGE_SIZE, offset = offset))
+            out += page.items
+            if (page.items.size < LIST_PAGE_SIZE) return out
+            offset += page.items.size
+        }
+        return out
+    }
+
+    /**
+     * 目标目录里有没有 nfo —— 只作为**诊断/将来用**，不再决定标签区显不显示。
+     *
+     * 只看 DB 的 nfoPickCode 不够：老库迁移、外部改名后没重扫都会让它为空。
+     */
+    suspend fun hasNfoInDir(dirCid: String): Boolean = runCatching {
+        listAllFiles(dirCid).any {
+            !it.isDir && it.fn.endsWith(".nfo", ignoreCase = true) && !isTvLevelNfo(it.fn)
+        }
+    }.getOrDefault(false)
+
+    /** nfo 写入过程的日志（`adb logcat -s NfoWrite` 能看到每一步到底走到哪） */
+    private fun nfoLog(msg: String) {
+        com.open115.pad.util.AppLog.i("NfoWrite", msg)
+    }
+
+    /** 没写成：打日志并返回给用户看的备注（调用方会拼在成功话术后面） */
+    private fun nfoFail(msg: String): String {
+        com.open115.pad.util.AppLog.w("NfoWrite", "未写入：$msg")
+        return "；$msg"
+    }
+
+    /** 等某个名字的 nfo 从目录里消失（115 删除异步）；超时返回 false */
+    private suspend fun awaitNfoGone(cid: String, name: String, timeoutMs: Long = 10_000L): Boolean {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline) {
+            val items = runCatching { listAllFiles(cid) }.getOrNull()
+            if (items != null && items.none { !it.isDir && it.fn.equals(name, ignoreCase = true) }) return true
+            delay(500)
+        }
+        return false
+    }
+
+    /** 等改名后的 nfo 出现在目录里（fid 对得上；列表没给 fid 时按名字算） */
+    private suspend fun awaitNfoNamed(
+        cid: String,
+        name: String,
+        fid: String,
+        timeoutMs: Long = 10_000L,
+    ): Boolean {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline) {
+            val items = runCatching { listAllFiles(cid) }.getOrNull()
+            val hit = items?.any {
+                !it.isDir && it.fn.equals(name, ignoreCase = true) && (it.fid == fid || it.fid.isNullOrBlank())
+            } == true
+            if (hit) return true
+            delay(500)
+        }
+        return false
+    }
+
+    /** 剧级 nfo（tvshow/seasonNN/specials）：替换的是单片，这些不该被当成"影片自己的 nfo"写标签 */
+    private fun isTvLevelNfo(name: String): Boolean {
+        val base = fileBasePrefix(name) ?: name.substringBeforeLast('.')
+        return base.equals("tvshow", ignoreCase = true) ||
+            base.startsWith("season", ignoreCase = true) ||
+            base.equals("specials", ignoreCase = true)
+    }
+
+    /**
+     * 视频替换的 nfo 标签写入。返回要追加在成功话术后面的备注（空 = 一切正常）。
+     *
+     * 与刮削写回最大的差别：这里**不能信 DB 快照**。nfoPickCode / nfoFid 是某次扫描留下的，
+     * 老库迁移、外部改名、目录里换过 nfo 都会让它过期；而替换是一次性动作，错一次用户看到的
+     * 就是「标签没写进去」。所以全程以**当场列目录**为准：
+     *
+     * ① 定位：pick_code 命中 → file_id 命中 → 原片/新源同前缀 → 目录里唯一那个 nfo；
+     * ② 先上传临时名：上传失败就什么都不动，旧 nfo 安然无恙；
+     * ③ 删旧 nfo → **等它从列表里消失** → 改名归位 → 再确认新文件真的在。
+     *
+     * 第 ③ 步的等待是必须的：115 删除异步，删完立刻改名会撞上还没删净的旧文件，115 会把新文件
+     * 改成「xxx (1).nfo」—— 前缀对不上视频，重扫时 nfo 簇接不上，表现就是"写了但详情页没变"。
+     */
+    private suspend fun writeReplaceNfoTags(plan: VideoReplacePlan): String {
+        val dirCid = plan.dirCid
+        nfoLog(
+            "开始 dir=$dirCid tags=${plan.tags} nfoPc=${plan.nfoPickCode} nfoFid=${plan.nfoFid} " +
+                "orig=${plan.originalName} new=${plan.newFile.fn}",
+        )
+        val client = okHttp ?: return nfoFail("缺少网络客户端，nfo 标签未写入")
+        val listing = runCatching { listAllFiles(dirCid) }.getOrElse {
+            return nfoFail("列目录失败（${it.message}），nfo 标签未写入")
+        }
+        val nfos = listing.filter { !it.isDir && it.fn.endsWith(".nfo", ignoreCase = true) }
+        nfoLog("目录里的 nfo=${nfos.map { "${it.fn}(pc=${it.pc},fid=${it.fid})" }}" + "，共 ${listing.size} 项")
+        val stems = listOfNotNull(plan.originalName, plan.newFile.fn)
+            .mapNotNull { fileBasePrefix(it) }
+            .distinct()
+        val nfo = nfos.firstOrNull { it.pc != null && it.pc == plan.nfoPickCode }
+            ?: nfos.firstOrNull { it.fid != null && it.fid == plan.nfoFid }
+            ?: nfos.firstOrNull { f -> stems.any { it.equals(fileBasePrefix(f.fn), ignoreCase = true) } }
+            // 兜底：目录里只有一个"影片自己的 nfo"（tvshow/season 是剧级描述，不算）
+            ?: nfos.filter { !isTvLevelNfo(it.fn) }.singleOrNull()
+            ?: return nfoFail("目标目录里没有可写的 nfo（目录里只有 ${nfos.size} 个 nfo：${nfos.map { it.fn }}）")
+        nfoLog("定位到 nfo=${nfo.fn} pc=${nfo.pc} fid=${nfo.fid}")
+
+        val oldFid = nfo.fid?.takeIf { it.isNotBlank() }
+            ?: plan.nfoFid?.takeIf { it.isNotBlank() }
+            ?: return nfoFail("拿不到旧 nfo 的文件 id，为避免目录里出现两个 nfo，未写入")
+        val pc = nfo.pc?.takeIf { it.isNotBlank() } ?: return nfoFail("nfo 缺少提取码，无法读取")
+        val url = getDownloadUrl(pc).getOrNull() ?: return nfoFail("解析 nfo 下载地址失败")
+        val xml = runCatching { String(CloudTorrent.readBytes(client, url), Charsets.UTF_8) }
+            .getOrElse { return nfoFail("读取 nfo 失败（${it.message}）") }
+        val modified = insertNfoTags(xml, plan.tags)
+            ?: return nfoFail("nfo 里没有 <movie>/<tvshow>/<episodedetails> 根元素")
+        nfoLog("原文 ${xml.length} 字符，改后 ${modified.length}（有变化=${modified != xml}）")
+        if (modified == xml) return "" // 标签已是最新，不用重传
+
+        val nfoName = nfo.fn
+        val tempName = nfoName.substringBeforeLast('.') + ".repl.nfo"
+        // 上一轮失败可能留下同名临时文件：直接再传会变成「(1)」，先清掉（进回收站，可还原）
+        listing.filter { !it.isDir && it.fn.equals(tempName, ignoreCase = true) }.forEach { f ->
+            f.fid?.takeIf { it.isNotBlank() }?.let { fid ->
+                nfoLog("清理残留临时文件 ${f.fn} fid=$fid")
+                runCatching { api.deleteFiles(fid, parentId = dirCid) }
+            }
+        }
+        val uploaded = runCatching {
+            Uploader.uploadSmall(
+                api, tempName, modified.toByteArray(Charsets.UTF_8),
+                target = "U_1_$dirCid",
+            )
+        }.getOrElse { return nfoFail("新 nfo 上传失败（${it.message}）") }
+        val newFid = uploaded.fileId.takeIf { it.isNotBlank() }
+            ?: return nfoFail("新 nfo 已上传但没拿到文件 id（临时名 $tempName），请手动改名")
+        nfoLog("已上传 $tempName fid=$newFid pc=${uploaded.pickCode}")
+
+        // 旧 nfo 进回收站（可还原）。用列表里的真实 fid：DB 的 nfoFid 可能为空/过期
+        runCatching { api.deleteFiles(oldFid, parentId = dirCid) }
+        if (!awaitNfoGone(dirCid, nfoName)) {
+            return nfoFail("旧 nfo 还没从目录里消失，新内容暂存为 $tempName（请稍后手动改名）")
+        }
+        nfoLog("旧 nfo 已从目录消失")
+
+        if (tempName != nfoName) {
+            var renamed = false
+            for (attempt in 0..1) {
+                val r = runCatching { api.updateFile(newFid, nfoName) }.getOrNull()
+                if (r != null && r.envOk()) {
+                    renamed = true
+                    break
+                }
+                nfoLog("改名第 ${attempt + 1} 次失败：${r?.toString()?.take(200)}")
+                if (attempt == 0) delay(1200)
+            }
+            if (!renamed) return nfoFail("新 nfo 改名失败（临时名 $tempName），请手动改名")
+            if (!awaitNfoNamed(dirCid, nfoName, newFid)) {
+                return nfoFail("新 nfo 改名后没在目录里出现（$nfoName），请检查")
+            }
+            nfoLog("改名完成：$tempName → $nfoName")
+        }
+        nfoLog("写入成功 tags=${plan.tags}")
+        return ""
+    }
+
+    /**
+     * 视频替换（实验室开关）：把选中的新源文件换进媒体库对应影片的目录。
+     *
+     * 顺序有意为之：**先移动、再删原片、最后改名** ——
+     * ① 移动时新源还叫自己的名字，与目录里任何文件都不重名（115 同名移入会自动变成「（1）」，
+     *    改名步骤再把它纠正回来）；
+     * ② 删完原片目标名才空出来；
+     * ③ 改名把新源改成「原片基础名 + 新源后缀」（115 改名对后缀变更静默忽略，见 BatchRenamePanel）。
+     *
+     * 不走 [runOp]：成功话术要看执行结果（改名成败 / 无原片模式），而 runOp 的 onSuccess
+     * 在 block 开跑前就得定好。错误口径与 runOp 一致（异常转「网络错误：…」，失败返回原因）。
+     */
+    suspend fun replaceVideo(plan: VideoReplacePlan): String? {
+        return try {
+            val file = plan.newFile
+            val fid = file.fid ?: return "新源文件缺少文件 id，无法替换"
+            if (plan.originalFid != null && plan.originalFid == fid) {
+                return "选中的就是这部片当前的片源，无需替换"
+            }
+
+            // ① 新源不在这部片的目录里 → 先移过去（此时它还叫自己的名字，不会与谁重名）
+            if (file.pid != plan.dirCid) {
+                val r = api.moveFiles(fid, plan.dirCid)
+                if (!r.envOk()) return (r.envMsg() ?: "移动新源失败")
+            }
+
+            // ② 原片进回收站（可还原；115 的删除是异步的，回收站里稍等片刻才出现）
+            var renameNote = ""
+            if (plan.originalFid != null) {
+                val r = api.deleteFiles(plan.originalFid, parentId = plan.dirCid)
+                if (!r.envOk()) {
+                    return if (file.pid != plan.dirCid) {
+                        "原片删除失败：${r.envMsg() ?: "接口报错"}。新源已移入目标目录，请手动处理"
+                    } else {
+                        "原片删除失败：${r.envMsg() ?: "接口报错"}"
+                    }
+                }
+                opLog?.log(OpType.DELETE, plan.originalName ?: "原片", "视频替换·移入回收站", plan.dirCid, plan.dirPath)
+            }
+
+            // ③ 智能改名（见 replaceRenameTarget）：身份对齐到原片、画质尾巴保留新源的；
+            //    返回 null = 身份一致不改名（画质标记留在文件名里，徽标才对）。
+            //    改名失败不回滚 —— 文件已就位，重扫时同目录 nfo 簇与视频簇的孤儿合并还能接上。
+            plan.originalName?.let { orig ->
+                val targetName = replaceRenameTarget(orig, file.fn)
+                if (targetName != null && targetName != file.fn) {
+                    val r = api.updateFile(fid, targetName)
+                    if (!r.envOk()) renameNote = "；改名失败，新源保持原名"
+                }
+            }
+
+            // ④ nfo 标签（可选）：定位/上传/删旧/改名全在 writeReplaceNfoTags 里。
+            //    ★ 缓存不用手动清：nfo 缓存 key 带 upt（nfo|v<版本>|<pc>|<upt>），上传后 upt 变、
+            //      缓存键自然换新；重扫的增量判据（nfoUpt 变了）也会重新下载解析，标签进 DB。
+            val tagNote = if (plan.tags.isNotEmpty()) writeReplaceNfoTags(plan) else ""
+
+            // 原片的预览图与播放缓存跟着清（口径同 deleteSelected：非视频的 pc 对不上任何缓存、自然跳过）
+            plan.originalPickCode?.takeIf(String::isNotBlank)?.let { pc ->
+                withContext(Dispatchers.IO) {
+                    videoPreviews?.deleteFor(listOf(pc))
+                    PlayerCache.purge(listOf(pc))
+                }
+            }
+
+            // 列表缓存：目标目录 + 新源原来的目录都脏了；当前目录涉及就立刻重拉
+            cache?.invalidateDir(plan.dirCid)
+            // 媒体库的快速扫描按目录 upt 剪枝，而 115 的 upt 不随改名变（见 invalidateMediaDir 注释）。
+            // nfo 是"删旧 + 上传 + 改名"造出来的，不显式作废的话这一轮扫描会把目录当成"没变"跳过，
+            // 详情页/标签检索就一直是旧的 —— 那正是"nfo 写了却没生效"的另一种表现。
+            invalidateMediaDir(plan.dirCid)
+            file.pid?.takeIf { it.isNotBlank() && it != plan.dirCid }?.let { cache?.invalidateDir(it) }
+            val cur = currentCid()
+            if (cur == plan.dirCid || cur == file.pid) refresh()
+
+            // 新源红点消点（口径同 moveSelected）
+            file.pid?.let { newMarkStore?.clear(it, file.fn) }
+
+            // 媒体库收尾（口径同 moveSelected）：目标目录报一层（新 fid/新名字重新入库），
+            // 新源原来的目录也报一层（若它也在库里，少掉的这一行得清掉）。深层归属由媒体库侧自己认。
+            onCloudEdits(
+                CloudEdits(
+                    dirs = buildList {
+                        add(ChangedDir(plan.dirCid, plan.dirPath, deep = false))
+                        file.pid?.takeIf { it.isNotBlank() && it != plan.dirCid }?.let {
+                            add(ChangedDir(it, null, deep = false))
+                        }
+                    },
+                ),
+            )
+
+            clearSelection()
+
+            opLog?.log(
+                OpType.REPLACE,
+                file.fn,
+                if (plan.originalFid == null) {
+                    "替换《${plan.targetTitle}》：原目录无片源，仅移入新源"
+                } else {
+                    "替换《${plan.targetTitle}》：原片进回收站，新源就位" +
+                        (if (renameNote.isNotEmpty()) "（$renameNote）" else "") +
+                        (if (plan.tags.isNotEmpty()) "，nfo 标签 ${plan.tags.joinToString("/")}" else "") +
+                        // 失败原因也落进操作记录：提示一闪而过，事后排查要能翻到
+                        (if (tagNote.isNotEmpty()) "（nfo 未写入：${tagNote.trimStart('；')}）" else "")
+                },
+                plan.dirCid,
+                plan.dirPath,
+            )
+
+            val head = if (plan.originalFid == null) "已把新源移入《${plan.targetTitle}》" else "已替换《${plan.targetTitle}》"
+            head + renameNote + tagNote
+        } catch (e: Exception) {
+            "网络错误：${e.message}"
+        }
+    }
+
     suspend fun copySelected(toCid: String, toName: String): String? {
         val ids = _ui.value.selection.toList()
         if (ids.isEmpty()) return null
@@ -1239,6 +1936,13 @@ class FilesViewModel(
                 // 跳转去目标目录：副本在那
                 opLog?.log(OpType.COPY, selectionNames(ids), "复制到「$toName」", toCid, toName)
                 clearSelection()
+                // 打开/复制/移动后红点消失：复制完源条目按已处理消点（副本在新目录里
+                // 按新入库基线自己标）
+                ids.forEach { fid ->
+                    _ui.value.items.firstOrNull { it.fid == fid }?.fn?.let { fn ->
+                        newMarkStore?.clear(fromCid, fn)
+                    }
+                }
                 cache?.invalidateDir(toCid)
                 // 媒体库联动：只有**目标**要重扫（复制不动源目录）。路径同上交给媒体库侧认。
                 // ★ 这里只能整个目标 deep=true，与移动不一样：复制出来的条目是**新 fid**，
@@ -1338,18 +2042,35 @@ class FilesViewModel(
      * 这里稍晚一点把状态清掉：状态留着虽然看不出底色，但这一行被滚出屏幕再滚回来时
      * 组合会重建、动画会重放，等于又闪一遍 —— 用户要的是"提醒一下"，不是反复提醒。
      */
-    private fun scheduleHighlightClear(seq: Long) {
+    private fun scheduleHighlightClear(seq: Long, delayMs: Long = HIGHLIGHT_CLEAR_MS) {
         highlightClearJob?.cancel()
         highlightClearJob = viewModelScope.launch {
-            delay(HIGHLIGHT_CLEAR_MS)
+            delay(delayMs)
             // 这期间又点了别的记录（seq 变了）就不清，新的那次自己带着计时器
-            if (_ui.value.highlightSeq == seq) _ui.update { it.copy(highlight = null) }
+            if (_ui.value.highlightSeq == seq) _ui.update { it.copy(highlight = null, highlightFid = null) }
+        }
+    }
+
+    /** 匹配跳转目标：优先按 file_id，其次按文件名 */
+    private fun matchesHighlight(item: FileItem, name: String?, fid: String?): Boolean =
+        (fid != null && item.fid == fid) || (name != null && item.fn == name)
+
+    /** 列表里真的出现跳转目标后再按正常节奏（闪完即清）收高亮；找不到则让定位超时兜底 */
+    private fun rescheduleHighlightIfFound(items: List<FileItem>, s: UiState) {
+        val cur = _ui.value
+        if (cur.highlight == null && cur.highlightFid == null) return
+        if (cur.highlightSeq != s.highlightSeq) return
+        if (items.any { matchesHighlight(it, cur.highlight, cur.highlightFid) }) {
+            scheduleHighlightClear(cur.highlightSeq)
         }
     }
 
     companion object {
         /** 高亮状态清掉的时刻（略晚于界面的 3 下闪烁 ≈1.8s） */
         private const val HIGHLIGHT_CLEAR_MS = 2_200L
+
+        /** 跳转目标还没出现在已加载列表里时的高亮保留时间（等分页加载找到它） */
+        private const val HIGHLIGHT_LOCATE_TIMEOUT_MS = 8_000L
 
         /** 目录栈里"根"那一层：115 的根 cid 就是 "0" */
         internal const val ROOT_CID = "0"
@@ -1421,15 +2142,34 @@ val filterTypes: List<Pair<String, Int?>> = listOf(
     "书籍" to 7,
 )
 
+/** 网页增强任务（云解压 / 导出目录树）的进度快照：percent < 0 表示还没有百分比 */
+private data class WebTaskState(
+    val title: String,
+    val status: String,
+    val percent: Int = -1,
+)
+
+/**
+ * 等用户回答"这个压缩包的解压密码"。持一个 [CompletableDeferred] 把界面那头接回
+ * 正在跑解压的协程（密码是在 transferScope 里用的，界面只是它的输入源）。
+ */
+private class ArchivePasswordAsk(
+    val fileName: String,
+    val wrong: Boolean,
+    val answer: CompletableDeferred<String?>,
+)
+
 @Composable
 fun FilesScreen(
     vm: FilesViewModel,
     expanded: Boolean,
     snackbarHostState: SnackbarHostState,
-    onPlayVideo: (item: FileItem, playlist: List<PlaylistEntry>, index: Int, opLogCid: String?, opLogPath: String?) -> Unit,
+    onPlayVideo: (item: FileItem, playlist: List<PlaylistEntry>, index: Int, opLogCid: String?, opLogPath: String?, startMs: Long) -> Unit,
+    /** 预览条单击某帧：放大浮层在根层级渲染（同大图画廊），这里只把请求上交 */
+    onStripZoom: (com.open115.pad.ui.components.StripZoomRequest) -> Unit = { _ -> },
     /** 点音频文件：把当前目录里的音频作为一个队列交给简易音乐播放器 */
     onPlayMusic: (tracks: List<com.open115.pad.player.MusicTrack>, index: Int) -> Unit = { _, _ -> },
-    onOpenGallery: (items: List<ImageMediaItem>, index: Int, sourcePath: String) -> Unit,
+    onOpenGallery: (items: List<ImageMediaItem>, index: Int, sourcePath: String, originBounds: Rect?) -> Unit,
     onPreviewText: (item: FileItem) -> Unit,
     /** 多选时进批量重命名面板；入参里带上了整个目录的列表，面板可一键扩到全目录 */
     onBatchRename: (BatchRenameRequest) -> Unit,
@@ -1438,18 +2178,23 @@ fun FilesScreen(
     /** 批量生成视频预览图：与查重同层渲染面板，只读（不动云端） */
     onGeneratePreviews: (PreviewRequest) -> Unit = {},
     onOpenFilterRules: () -> Unit,
-    /** 云下载页点任务跳过来的待打开目录 (cid, name)：进页即 openByCid，然后回调置空 */
-    pendingJump: Pair<String, String>? = null,
+    /** 云下载页点任务跳过来的目标：进页即 openByCid（带产物名时滚动定位），然后回调置空 */
+    pendingJump: CloudJumpTarget? = null,
     onJumpConsumed: () -> Unit = {},
 ) {
     val ui by vm.ui.collectAsState()
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
 
-    // 跨页跳转（云下载 → 文件）：进页即打开目标目录，消费掉待处理槽位
+    // 跨页跳转（云下载 → 文件）：进页即打开目标目录，有产物名或 file_id 就指认并滚到对应文件/文件夹
     LaunchedEffect(pendingJump) {
-        pendingJump?.let { (cid, name) ->
-            vm.openByCid(cid, name)
+        pendingJump?.let { target ->
+            vm.openByCid(
+                target.cid,
+                target.name,
+                highlight = target.locate,
+                highlightFid = target.locateFid,
+            )
             onJumpConsumed()
         }
     }
@@ -1458,9 +2203,13 @@ fun FilesScreen(
     var showCreateFile by remember { mutableStateOf(false) }
     var renameTarget by remember { mutableStateOf<FileItem?>(null) }
     var showDeleteConfirm by remember { mutableStateOf(false) }
+    // 广告垃圾文件：规则管理浮层
+    var showGarbageRules by remember { mutableStateOf(false) }
     var moveMode by remember { mutableStateOf<String?>(null) }
     /** 长按选中一个视频文件后从多选栏点「投屏」：先选设备（浮层在下面），选中即投 */
     var castTarget by remember { mutableStateOf<FileItem?>(null) }
+    /** 视频替换（实验室开关）：「替换」键选中的新源文件，非空时渲染 VideoReplaceDialog */
+    var replaceTarget by remember { mutableStateOf<FileItem?>(null) }
     var downloadTarget by remember { mutableStateOf<FileItem?>(null) }
     // ---- 云盘上的 .torrent：读回种子 → 显示内容 → 转磁力推进云下载 ----
     var torrentInfo by remember { mutableStateOf<Torrent.TorrentInfo?>(null) }
@@ -1502,6 +2251,10 @@ fun FilesScreen(
     }
     /** 视频行下面的宽幅预览条（设置 → 界面可关）：实时跟随，关掉立即收起 */
     val showVideoStrip by appContainer.filesPrefs.videoStrip.collectAsState(initial = true)
+    /** 视频替换（实验室开关）：关时多选栏没有「替换」键 */
+    val videoReplaceEnabled by appContainer.filesPrefs.videoReplaceEnabled.collectAsState(initial = false)
+    /** 替换时写入 nfo 的自定义标签（设置 → 实验室配置，逗号/顿号/换行分隔） */
+    val videoReplaceTagsRaw by appContainer.filesPrefs.videoReplaceTags.collectAsState(initial = "")
 
     // 顶栏「查找重复 / 生成视频预览图」按键上的"任务在跑"红点：面板关掉之后任务照跑
     // （两个引擎都挂在 transferScope 上），红点是"那边还在干"的唯一指示。
@@ -1515,6 +2268,39 @@ fun FilesScreen(
     val previewRunning by remember { appContainer.previewBuilder.progress.map { it.running } }
         .collectAsState(initial = false)
 
+    // ---- 网页会话（cookie）：云解压 / 导出目录树 ----
+    // 独立于主登录态：没连也能用全套主功能，只有这两项会先弹扫码。
+    val webCookies by appContainer.session.webSessionFlow.collectAsState(initial = null)
+    var showWebSession by remember { mutableStateOf(false) }
+    // 点了增强功能但还没连：扫码成功后自动续跑用户刚才那一下
+    var pendingWebAction by remember { mutableStateOf<(() -> Unit)?>(null) }
+    var webTask by remember { mutableStateOf<WebTaskState?>(null) }
+    // 点了「隐藏」（或点了弹窗外面）：任务照跑、进度照更新，但弹窗不许再弹回来。
+    // 只把 webTask 置空是不够的 —— 进度回调下一拍就又把它赋回来，
+    // 于是"隐藏"完没多久弹窗自己冒出来（这正是"隐藏后又弹出来"的成因）。
+    var webTaskHidden by remember { mutableStateOf(false) }
+    // 收起期间顶栏下方那条细横幅的文案（null=不显示）。点它把弹窗叫回来。
+    val hiddenWebTaskLabel = webTask?.takeIf { webTaskHidden }?.let { t ->
+        if (t.percent >= 0) "${t.title}：${t.percent}%" else "${t.title}：进行中"
+    }
+
+    // ---- 云解压的目标目录（持久化）----
+    // 设过一次就一直用它（"解压到：xxx（固定）"），没设过则每次解到当前所在目录。
+    val unzipToCid by appContainer.filesPrefs.unzipToCid.collectAsState(initial = "")
+    val unzipToName by appContainer.filesPrefs.unzipToName.collectAsState(initial = "")
+    /** 选目录的浮层（从"解压到"那行点开；选完即存，下次直接用） */
+    var unzipDirPicker by remember { mutableStateOf(false) }
+    val unzipTargetDesc = unzipToName.takeIf { unzipToCid.isNotBlank() }
+        ?.let { "$it（固定）" }
+        ?: "当前目录"
+    // 记住的解压密码：只用来"带着试一次"，失败就回来问（不回填输入框，见 ArchivePasswordDialog）
+    val unzipSecret by appContainer.filesPrefs.unzipSecret.collectAsState(initial = "")
+    /**
+     * 正在等用户输入解压密码的压缩包。answer 是界面那头接回 transferScope 协程的通道：
+     * 确认给密码、取消给 null、超时也按取消算（免得把后面的解压排一直堵着）。
+     */
+    var passwordAsk by remember { mutableStateOf<ArchivePasswordAsk?>(null) }
+
     // 右栏是第二个完整的 FilesViewModel 实例：移动/复制/操作记录/缓存全走同一套。
     // key 区分于主 vm；退出双栏不销毁（挂在导航条目上），再进来两栏还停在原目录
     val vmB: FilesViewModel = viewModel(key = "dualPaneB", initializer = {
@@ -1526,6 +2312,7 @@ fun FilesScreen(
             appContainer.pinnedPrefs,
             appContainer.dirCache,
             appContainer.opLog,
+            newMarkStore = appContainer.newMarkStore,
             invalidateMediaDir = { cid ->
                 appContainer.mediaDatabase.mediaDao().invalidateScanState(cid)
             },
@@ -1542,8 +2329,11 @@ fun FilesScreen(
             dirRemovals = appContainer.dirRemovals,
             // 删除的文件：预览图缓存跟着清（同主栏那份）
             videoPreviews = appContainer.videoPreviews,
-            // 搜索历史（与主栏共享同一份）
+            // 搜索历史（搜索框下方 chips）
             searchHistory = appContainer.searchHistory,
+            // 广告垃圾文件：标记 + 浏览目录时自动清理
+            garbageSweeper = appContainer.garbageSweeper,
+            okHttp = appContainer.okHttpClient,
         )
     })
     // 右栏的 UI 状态：返回键分级处理在双栏时要拿它判断"活动栏"的层级深度/多选
@@ -1565,6 +2355,155 @@ fun FilesScreen(
 
     fun notify(msg: String?) {
         if (msg != null) scope.launch { snackbarHostState.showSnackbar(msg) }
+    }
+
+    // 浏览时自动清理掉垃圾广告：删完给一句 Snackbar（主栏/右栏各自的 VM 都收）
+    LaunchedEffect(vm) {
+        vm.messages.collect { notify(it) }
+    }
+    LaunchedEffect(vmB) {
+        vmB.messages.collect { notify(it) }
+    }
+
+    /** 增强功能的前置检查：没连网页会话就先扫码，连上后由对话框回调续跑 */
+    fun requireWebSession(then: () -> Unit) {
+        if (webCookies != null) {
+            then()
+        } else {
+            pendingWebAction = then
+            showWebSession = true
+        }
+    }
+
+    /**
+     * 任务收尾时既发 Snackbar，也在主界面不可见时补一条系统通知 ——
+     * 云解压/目录树可能跑很久，用户中途切走时不该悄悄结束。
+     */
+    fun notifyDone(text: String) {
+        notify(text)
+        if (!context.mainUiVisible) {
+            com.open115.pad.data.TaskDoneNotifier.notifyDone(context, text)
+        }
+    }
+
+    /**
+     * 弹密码框并等用户答复。等的是 transferScope 里那个正在跑解压的协程（密码要交给它用），
+     * 界面只是输入源，靠 [ArchivePasswordAsk.answer] 这一根管子接回去。
+     *
+     * 上限 2 分钟：压缩包是串行解的，一次 unanswered 不能让后面所有包无限期排队。
+     * 返回 null = 取消/超时，调用方把这只包算作跳过。
+     */
+    suspend fun askArchivePassword(fileName: String, wrong: Boolean): String? {
+        val answer = CompletableDeferred<String?>()
+        val ask = ArchivePasswordAsk(fileName, wrong, answer)
+        passwordAsk = ask
+        val entered = withTimeoutOrNull(2 * 60_000L) { answer.await() }
+        // 用户答复时回调已经清过一遍；这里是超时/界面没了的情况，别把旧问句留着
+        if (passwordAsk === ask) passwordAsk = null
+        return entered
+    }
+
+    /**
+     * 云解压选中的压缩包。
+     *
+     * 115 的"解压到"任务**不可并发**，所以多个包串行提交。
+     *
+     * 目标目录三级优先：**用户固定下来的目录**（设置页那次选的，一直复用）→ 压缩包自己的父目录
+     * （搜索/筛选视图里选中的包可能不在当前目录，解到"当前目录"会让人意外）→ 当前目录。
+     *
+     * 跑在 [AppContainer.transferScope]：点「隐藏」或临时切页都不该把轮询掐掉
+     * （云端任务照跑，但本机不轮询就永远收不到"完成"）。
+     */
+    fun startUnzip(vmX: FilesViewModel, items: List<FileItem>) {
+        val archives = items.filter { !it.isDir && isArchiveName(it.fn) && !it.pc.isNullOrBlank() }
+        if (archives.isEmpty()) {
+            notify("选中的文件里没有可解压的压缩包")
+            return
+        }
+        requireWebSession {
+            appContainer.transferScope.launch {
+                // 新一次任务：把上一次的「隐藏」状态清掉，否则第二次解压连弹窗都不出来了
+                webTaskHidden = false
+                val pinnedCid = unzipToCid.takeIf { it.isNotBlank() }
+                val pinnedName = unzipToName.takeIf { pinnedCid != null }
+                var ok = 0
+                var failed = 0
+                var lastError: String? = null
+                for (a in archives) {
+                    webTask = WebTaskState("云解压", "准备「${a.fn}」…", -1)
+                    try {
+                        val toPid = pinnedCid
+                            ?: a.pid?.takeIf { it.isNotBlank() }
+                            ?: vmX.currentCid()
+                        // 加密包：读不到内容清单时弹密码框，拿到密码再重试同一只包。
+                        // 先用「记住的密码」试一次（有的话），省掉一次往返与一次弹框。
+                        var secret = unzipSecret
+                        var skipped: String? = null
+                        while (true) {
+                            try {
+                                appContainer.webTools.unzip(a, toPid, secret) { p, msg ->
+                                    webTask = WebTaskState("云解压", "${a.fn}：$msg", p)
+                                }
+                                ok++
+                                break
+                            } catch (e: WebTools.ArchivePasswordNeeded) {
+                                val entered = askArchivePassword(a.fn, e.wrong)
+                                if (entered == null) {
+                                    skipped = "「${a.fn}」需要密码，已跳过"
+                                    break
+                                }
+                                secret = entered
+                            }
+                        }
+                        if (skipped != null) {
+                            failed++
+                            lastError = skipped
+                        }
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        failed++
+                        lastError = e.message
+                    }
+                }
+                webTask = null
+                vmX.refresh()
+                // 目标目录写进结果里：固定目标可能跟当前目录差很远，不报出来用户会找不到东西
+                val destNote = pinnedName?.let { "（到「$it」）" }.orEmpty()
+                notifyDone(
+                    when {
+                        failed == 0 -> "已解压 $ok 个压缩包$destNote"
+                        ok == 0 -> "解压失败：${lastError ?: "未知错误"}"
+                        else -> "解压完成 $ok 个、失败 $failed 个：${lastError ?: ""}"
+                    },
+                )
+            }
+        }
+    }
+
+    /** 导出当前目录树：服务端生成 txt → 本机下载 → 落到系统「下载/115OpenPad」 */
+    fun startExportTree(vmX: FilesViewModel) {
+        val cid = vmX.currentCid()
+        val name = vmX.ui.value.stack.last().name
+        requireWebSession {
+            appContainer.transferScope.launch {
+                // 同上：新任务重新显形
+                webTaskHidden = false
+                webTask = WebTaskState("导出目录树", "提交「$name」…", -1)
+                try {
+                    val saved = appContainer.webTools.exportTree(cid) { p, msg ->
+                        webTask = WebTaskState("导出目录树", "$name：$msg", p)
+                    }
+                    notifyDone("目录树已保存到「${saved.location}」")
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    notifyDone("导出失败：${e.message}")
+                } finally {
+                    webTask = null
+                }
+            }
+        }
     }
 
     /**
@@ -1900,13 +2839,18 @@ fun FilesScreen(
      * 激活一个条目（点文件行/网格卡的本体）。双栏模式两栏各挂一个 [FilesViewModel]，
      * 右栏的条目也要能播放/看图/读文本，所以参数化成 [activateIn]；单面板等价于
      * activateIn(vm, …)。操作记录记的是"该条目所在的那一栏"的目录（vmX 的当前目录）。
+     *
+     * [startMs] 非零 = 从指定位置起播（预览条双击某帧/放大浮层「从此处播放」），
+     * 播放器会跳过续播逻辑直接落到这个位置；0 = 照旧（有观看记录就续播）。
      */
-    fun activateIn(vmX: FilesViewModel, item: FileItem) {
+    fun activateIn(vmX: FilesViewModel, item: FileItem, startMs: Long = 0L) {
         val uiX = vmX.ui.value
         if (uiX.selectMode) {
             vmX.toggleSelect(item.fid)
             return
         }
+        // 打开文件 = 已处理：红点消失（进文件夹走 openDir 里那一次消点）
+        if (!item.isDir) vmX.clearNewMark(item.fn)
         if (item.isDir) {
             // 从搜索结果进入子目录时同步收起搜索栏（搜索状态已在 openDir 里退出）
             if (uiX.searching) searchMode = false
@@ -1931,7 +2875,7 @@ fun FilesScreen(
             }
             // cid/path 除了写操作记录，还要带给播放器：播放器内切集时补的记录
             // 用同一对值，文件页「最近浏览」的时间才会跟着切集走
-            onPlayVideo(item, entries, index, vmX.currentTargetCid(), uiX.stack.last().name)
+            onPlayVideo(item, entries, index, vmX.currentTargetCid(), uiX.stack.last().name, startMs)
         } else if (isAudioItem(item)) {
             // 音频：当前视图里的音频按列表顺序组成队列，交给简易音乐播放器。
             // 没有 pick_code 的文件退回下载对话框（拿不到直链就播不了）
@@ -1955,8 +2899,16 @@ fun FilesScreen(
                     uiX.stack.last().name,
                 )
             }
-            // 第三个参数 = 当前目录路径（面包屑写法）：画廊详情面板的"所在目录"用它
-            onOpenGallery(gallery, if (idx >= 0) idx else 0, uiX.stack.joinToString(" / ") { it.name })
+            // 第三个参数 = 当前目录路径（面包屑写法）：画廊详情面板的"所在目录"用它；
+            // 第四个 = 被点瓦片在窗口里的矩形（Items.kt 的 Thumb 按 pick_code 登记的），
+            // 画廊飞行进出场"从这一格飞出来"用——没有就退化成普通淡入
+            val originBounds = item.pc?.let { GalleryOriginBounds.get(it) }
+            onOpenGallery(
+                gallery,
+                if (idx >= 0) idx else 0,
+                uiX.stack.joinToString(" / ") { it.name },
+                originBounds,
+            )
         } else if (isTextFile(item.fn)) {
             // 文本类（txt/py/md/js…）：直接进预览，内容与分页在应用根层级渲染
             scope.launch {
@@ -1985,8 +2937,7 @@ fun FilesScreen(
                 exit = shrinkHorizontally(),
             ) {
                 Column(Modifier.width(SidePaneWidth).fillMaxSize()) {
-                    UserInfoCard(Modifier.padding(16.dp))
-                    HorizontalDivider()
+                    UserInfoCard(Modifier.padding(start = 12.dp, end = 12.dp, top = 12.dp))
                     FilesSidePane(vm, ui, Modifier.weight(1f), quickDirDrag)
                 }
             }
@@ -2003,6 +2954,11 @@ fun FilesScreen(
                     notify = ::notify,
                     onActivate = { v, item -> activateIn(v, item) },
                     onPaneOperate = { dualActiveLeft = it },
+                    onUnzip = { fromLeft, items -> startUnzip(if (fromLeft) vm else vmB, items) },
+                    onExportTree = { fromLeft -> startExportTree(if (fromLeft) vm else vmB) },
+                    // 双栏下同样要给"任务还在跑"的入口（弹窗收起来之后）
+                    hiddenWebTask = hiddenWebTaskLabel,
+                    onShowWebTask = { webTaskHidden = false },
                 )
             } else FilesBrowserPane(
                 vm = vm,
@@ -2014,9 +2970,12 @@ fun FilesScreen(
                     if (!searchMode) vm.exitSearch()
                 },
                 onActivate = ::onItemActivate,
+                onActivateAt = { item, ms -> activateIn(vm, item, ms) },
+                onStripZoom = onStripZoom,
                 onMove = { moveMode = "move" },
                 onCopy = { moveMode = "copy" },
                 onDelete = { showDeleteConfirm = true },
+                onOpenGarbageRules = { showGarbageRules = true },
                 onRename = { renameTarget = it },
                 onBatchRename = {
                     val targets = vm.selectedInDisplayOrder()
@@ -2038,6 +2997,8 @@ fun FilesScreen(
                 onScrape = { startScrape(it) },
                 onScrapeMany = { startScrapeMany(it) },
                 onCast = { castTarget = it },
+                onReplace = { replaceTarget = it },
+                videoReplaceEnabled = videoReplaceEnabled,
                 onPin = { scope.launch { notify(vm.togglePins(it)) } },
                 onDownload = {
                     val files = ui.items.filter { it.fid in ui.selection && !it.isDir }
@@ -2054,6 +3015,11 @@ fun FilesScreen(
                         notify(if (queued > 0) "已加入 $queued 个下载任务" else "所选文件均无法下载")
                     }
                 },
+                onUnzip = { startUnzip(vm, it) },
+                onExportTree = { startExportTree(vm) },
+                // 云任务被收起后顶栏下方的细横幅 + 点它重新显示弹窗
+                hiddenWebTask = hiddenWebTaskLabel,
+                onShowWebTask = { webTaskHidden = false },
                 onUpload = { uploadPicker.launch(arrayOf("*/*")) },
                 onUploadFolder = { folderPicker.launch(null) },
                 onOpenFilterRules = onOpenFilterRules,
@@ -2103,9 +3069,12 @@ fun FilesScreen(
                     if (!searchMode) vm.exitSearch()
                 },
                 onActivate = ::onItemActivate,
+                onActivateAt = { item, ms -> activateIn(vm, item, ms) },
+                onStripZoom = onStripZoom,
                 onMove = { moveMode = "move" },
                 onCopy = { moveMode = "copy" },
                 onDelete = { showDeleteConfirm = true },
+                onOpenGarbageRules = { showGarbageRules = true },
                 onRename = { renameTarget = it },
                 onBatchRename = {
                     val targets = vm.selectedInDisplayOrder()
@@ -2127,6 +3096,8 @@ fun FilesScreen(
                 onScrape = { startScrape(it) },
                 onScrapeMany = { startScrapeMany(it) },
                 onCast = { castTarget = it },
+                onReplace = { replaceTarget = it },
+                videoReplaceEnabled = videoReplaceEnabled,
                 onPin = { scope.launch { notify(vm.togglePins(it)) } },
                 onDownload = {
                     val files = ui.items.filter { it.fid in ui.selection && !it.isDir }
@@ -2143,6 +3114,11 @@ fun FilesScreen(
                         notify(if (queued > 0) "已加入 $queued 个下载任务" else "所选文件均无法下载")
                     }
                 },
+                onUnzip = { startUnzip(vm, it) },
+                onExportTree = { startExportTree(vm) },
+                // 云任务被收起后顶栏下方的细横幅 + 点它重新显示弹窗
+                hiddenWebTask = hiddenWebTaskLabel,
+                onShowWebTask = { webTaskHidden = false },
                 onUpload = { uploadPicker.launch(arrayOf("*/*")) },
                 onUploadFolder = { folderPicker.launch(null) },
                 onOpenFilterRules = onOpenFilterRules,
@@ -2199,6 +3175,53 @@ fun FilesScreen(
             },
         )
     }
+    // ---- 网页会话：扫码/断开 + 增强任务的进度 ----
+    if (showWebSession) {
+        WebSessionDialog(
+            container = appContainer,
+            onDismiss = {
+                showWebSession = false
+                pendingWebAction = null
+            },
+            onConnected = {
+                val action = pendingWebAction
+                pendingWebAction = null
+                action?.invoke()
+            },
+        )
+    }
+    // 弹窗可见性＝有任务 && 没被隐藏。隐藏只影响这一个面板：
+    // 任务在 transferScope 里继续跑，进度照写 webTask，完成后照样发 Snackbar/通知。
+    val webTaskShown = webTask?.takeIf { !webTaskHidden }
+    webTaskShown?.let { task ->
+        FadeAlertDialog(
+            // 点外面/返回键也当"隐藏"：这个弹窗没有"取消任务"的能力，
+            // 关掉它不该把正在跑的任务也丢掉（更不该下一拍又冒出来）
+            onDismissRequest = { webTaskHidden = true },
+            title = { Text(task.title) },
+            text = {
+                Column {
+                    Text(task.status, style = MaterialTheme.typography.bodyMedium)
+                    Spacer(Modifier.height(10.dp))
+                    if (task.percent >= 0) {
+                        LinearProgressIndicator(
+                            progress = { (task.percent / 100f).coerceIn(0f, 1f) },
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    } else {
+                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        "任务在 115 服务端执行；点「隐藏」不会中断，完成后会弹提示。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            },
+            confirmButton = { TextButton(onClick = { webTaskHidden = true }) { Text("隐藏") } },
+        )
+    }
     if (showOrganizeConfirm) {
         OrganizeConfirmDialog(
             dirName = ui.stack.last().name,
@@ -2224,10 +3247,20 @@ fun FilesScreen(
         )
     }
     renameTarget?.let { target ->
-        TextEntryDialog("重命名", "新名称", initial = target.fn, onConfirm = {
-            renameTarget = null
-            scope.launch { notify(vm.rename(target, it)) }
-        }, onDismiss = { renameTarget = null })
+        // 115 重命名接口不支持改后缀：输入框只编辑主体名，后缀作为固定尾巴展示并在提交时拼回
+        val (base, ext) = if (target.isDir) target.fn to "" else splitExt(target.fn)
+        TextEntryDialog(
+            title = "重命名",
+            label = "新名称",
+            initial = base,
+            suffix = ext,
+            onConfirm = { input ->
+                val newName = withFixedExt(input, ext)
+                renameTarget = null
+                scope.launch { notify(vm.rename(target, newName)) }
+            },
+            onDismiss = { renameTarget = null },
+        )
     }
     // 批量刮削复核面板：文件页多选发起的会话也走它（全屏覆盖）。
     // 返回/X 只是收起面板——任务没跑完就留它在后台继续（红点跟进度、跑完弹提示）；跑完才清会话。
@@ -2254,6 +3287,9 @@ fun FilesScreen(
             aiClient = appContainer.aiQueryClient,
             mediaPrefs = appContainer.mediaPrefs,
             registry = appContainer.scrapeSourceRegistry,
+            // 实验室「视频替换」的预制标签 + 全库常用标签：手动编辑的类型字段一键点选
+            presetTags = videoReplaceTagsRaw.split(',', '，', '、', '\n').map { it.trim() }.filter { it.isNotEmpty() },
+            libraryTagProvider = { appContainer.mediaDatabase.mediaDao().tagCloudCounts().map { it.name } },
             onDismiss = { scrapePlan = null },
             onWritten = { _ ->
                 scrapePlan = null
@@ -2324,34 +3360,66 @@ fun FilesScreen(
         )
     }
     if (showDeleteConfirm) {
-        // 勾选状态跟着弹窗走：弹窗关掉（确认或取消）就重置，下次打开默认是普通删除
+        // 勾选状态跟着弹窗走：关掉（确认或取消）就重置，下次打开默认普通删除、不标记
         var deletePurge by remember(showDeleteConfirm) { mutableStateOf(false) }
+        var markGarbage by remember(showDeleteConfirm) { mutableStateOf(false) }
+        val fileCount = ui.items.count { it.fid in ui.selection && !it.isDir }
         ConfirmDialog(
             title = "删除 ${ui.selection.size} 项",
             text = "文件将被移入回收站，可在回收站中还原。",
             confirmText = if (deletePurge) "彻底删除" else "删除",
             onConfirm = {
                 showDeleteConfirm = false
-                scope.launch { notify(vm.deleteSelected(deletePurge)) }
+                scope.launch { notify(vm.deleteSelected(deletePurge, markAsGarbage = markGarbage)) }
             },
             onDismiss = { showDeleteConfirm = false },
             extra = {
-                Row(
-                    Modifier
-                        .fillMaxWidth()
-                        .clickable { deletePurge = !deletePurge }
-                        .padding(vertical = 2.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Checkbox(checked = deletePurge, onCheckedChange = { deletePurge = it })
-                    Text(
-                        "同时彻底删除（并清掉回收站里对应的项，不可恢复）",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
+                Column {
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .clickable { deletePurge = !deletePurge }
+                            .padding(vertical = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Checkbox(checked = deletePurge, onCheckedChange = { deletePurge = it })
+                        Text(
+                            "同时彻底删除（并清掉回收站里对应的项，不可恢复）",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .clickable(enabled = fileCount > 0) { markGarbage = !markGarbage }
+                            .padding(vertical = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Checkbox(
+                            checked = markGarbage,
+                            onCheckedChange = { markGarbage = it },
+                            enabled = fileCount > 0,
+                        )
+                        Text(
+                            if (fileCount > 0) {
+                                "标记为垃圾（以后同名/同哈希文件会自动移入回收站）"
+                            } else {
+                                "标记为垃圾（选中的是目录，不能标记）"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
                 }
             },
         )
+    }
+    if (showGarbageRules) {
+        // 规则管理是全屏页，「文件规则」页和这里共用同一份实现。
+        // 旧版这里还有一份弹窗副本，开关/文案已经和全屏页漂移，统一入口时删掉。
+        androidx.activity.compose.BackHandler { showGarbageRules = false }
+        com.open115.pad.ui.filter.GarbageRulesManager(appContainer) { showGarbageRules = false }
     }
     moveMode?.let { mode ->
         FolderPickerDialog(
@@ -2390,6 +3458,65 @@ fun FilesScreen(
                         notify(err ?: "已投屏到 ${device.name} · 平板可退出（控制面板在播放页与通知里）")
                     }
                 }
+            },
+        )
+    }
+    // 视频替换（实验室开关）：匹配 → 选目标影片 → 执行（移动/删除/改名/媒体库收尾都在 VM 里）
+    replaceTarget?.let { target ->
+        VideoReplaceDialog(
+            file = target,
+            dao = appContainer.mediaDatabase.mediaDao(),
+            api = appContainer.openApi,
+            customTags = videoReplaceTagsRaw
+                .split(',', '，', '、', '\n')
+                .map { it.trim() }
+                .filter { it.isNotEmpty() },
+            onDismiss = { replaceTarget = null },
+            onConfirm = { plan ->
+                replaceTarget = null
+                scope.launch { notify(vm.replaceVideo(plan)) }
+            },
+        )
+    }
+    // 加密压缩包：密码输入框（解压那边在等这只包的答复）
+    passwordAsk?.let { ask ->
+        ArchivePasswordDialog(
+            fileName = ask.fileName,
+            wrong = ask.wrong,
+            hasRemembered = unzipSecret.isNotBlank(),
+            onForget = {
+                scope.launch { appContainer.filesPrefs.clearUnzipSecret() }
+                notify("已忘掉记住的解压密码")
+            },
+            onConfirm = { pwd, remember ->
+                // 勾了「记住」才落盘；不勾就只给这一次用（见 FilesPrefs.unzipSecret 的注释）
+                if (remember) scope.launch { appContainer.filesPrefs.setUnzipSecret(pwd) }
+                passwordAsk = null
+                ask.answer.complete(pwd)
+            },
+            onDismiss = {
+                passwordAsk = null
+                ask.answer.complete(null)
+            },
+        )
+    }
+    // 云解压的目标目录选择：从**当前所在目录**起步（面包屑整条带过去，随时能退回根目录），
+    // 选完就存下来给以后的云解压复用；左下角那个"用当前目录"＝清掉固定目标。
+    if (unzipDirPicker) {
+        FolderPickerDialog(
+            api = vm.api,
+            title = "解压到哪个目录",
+            initialStack = ui.stack.map { it.cid to it.name },
+            extraAction = "用当前目录" to {
+                scope.launch { appContainer.filesPrefs.clearUnzipTarget() }
+                notify("云解压已改回「解压到当前所在目录」")
+                unzipDirPicker = false
+            },
+            onDismiss = { unzipDirPicker = false },
+            onPick = { cid, name ->
+                scope.launch { appContainer.filesPrefs.setUnzipTarget(cid, name) }
+                notify("云解压目标已设为「$name」")
+                unzipDirPicker = false
             },
         )
     }
@@ -2458,26 +3585,46 @@ fun FilesScreen(
 
     downloadTarget?.let { item ->
         val isTorrent = item.fn.endsWith(".torrent", ignoreCase = true)
+        // 压缩包：这个确认框上多给一个「云解压」入口（多选那条操作条里另有批量解压）。
+        // 解压目标读持久化设置；点下面那行文字可以去改（也可以清掉恢复成"当前目录"）
+        val isArchive = !item.isDir && isArchiveName(item.fn)
         val info = torrentInfo
         DownloadDialog(
             name = item.fn,
             sizeText = "大小：${Format.size(item.fs)}",
-            extraLabel = if (isTorrent) (if (btBusy) "准备中…" else "云下载") else null,
-            extraEnabled = isTorrent && info != null && !torrentReading && !btBusy && !torrentSubmitting,
-            extraNote = if (!isTorrent) null else when {
-                torrentReading -> "正在读取种子…"
-                btError != null -> btError
-                torrentNote != null -> torrentNote
-                // 推之前先看内容：文件数/总大小直接来自种子，不经过任何第三方
-                info != null -> "含 ${info.fileCount} 个文件 · ${Format.size(info.totalSize)}" +
-                    if (info.trackers.isEmpty()) "（种子没带 tracker，只能靠 115 的 DHT 找源）"
-                    else "（带 ${info.trackers.size} 个 tracker）"
+            extraLabel = when {
+                isTorrent -> if (btBusy) "准备中…" else "云下载"
+                isArchive -> "云解压"
                 else -> null
             },
+            extraEnabled = when {
+                isTorrent -> info != null && !torrentReading && !btBusy && !torrentSubmitting
+                isArchive -> true
+                else -> false
+            },
+            extraNote = when {
+                isTorrent -> when {
+                    torrentReading -> "正在读取种子…"
+                    btError != null -> btError
+                    torrentNote != null -> torrentNote
+                    // 推之前先看内容：文件数/总大小直接来自种子，不经过任何第三方
+                    info != null -> "含 ${info.fileCount} 个文件 · ${Format.size(info.totalSize)}" +
+                        if (info.trackers.isEmpty()) "（种子没带 tracker，只能靠 115 的 DHT 找源）"
+                        else "（带 ${info.trackers.size} 个 tracker）"
+                    else -> null
+                }
+                isArchive -> "解压到：$unzipTargetDesc"
+                else -> null
+            },
+            extraNoteClick = if (isArchive) ({ unzipDirPicker = true }) else null,
             onExtra = {
                 val pc = item.pc
-                val bytes = torrentBytes
-                if (!pc.isNullOrBlank() && info != null && !btBusy) {
+                if (isArchive) {
+                    // 这个"下载到本机"确认框先收起来：解压自己有进度弹窗，叠着两个框只会互相挡
+                    downloadTarget = null
+                    startUnzip(vm, listOf(item))
+                } else if (!pc.isNullOrBlank() && info != null && !btBusy) {
+                    val bytes = torrentBytes
                     btBusy = true
                     btError = null
                     scope.launch {
@@ -2734,20 +3881,34 @@ private fun OrganizeExclusionDialog(
 /** 侧栏收起/展开把手：贴边的细条，点一下切换 */
 @Composable
 private fun SidePaneHandle(collapsed: Boolean, onToggle: () -> Unit) {
+    val interaction = remember { MutableInteractionSource() }
+    // 外层保留整列点击热区，但不再画通高灰条：只在垂直中线放一枚液态玻璃小胶囊，
+    // 把侧栏折叠入口从「一道割裂的竖条」降为不抢眼的悬浮把手。
     Box(
         Modifier
             .width(20.dp)
             .fillMaxHeight()
-            .background(MaterialTheme.colorScheme.surfaceVariant)
-            .clickable(onClick = onToggle),
+            .clickable(
+                interactionSource = interaction,
+                indication = null,
+                onClick = onToggle,
+            ),
         contentAlignment = Alignment.Center,
     ) {
-        Icon(
-            if (collapsed) Icons.Outlined.ChevronRight else Icons.Outlined.ChevronLeft,
-            contentDescription = if (collapsed) "展开侧栏" else "收起侧栏",
-            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.size(16.dp),
-        )
+        Box(
+            Modifier
+                .pressScale(interaction, pressedScale = 0.92f)
+                .size(width = 16.dp, height = 56.dp)
+                .liquidGlass(RoundedCornerShape(12.dp), elevation = 4.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                if (collapsed) Icons.Outlined.ChevronRight else Icons.Outlined.ChevronLeft,
+                contentDescription = if (collapsed) "展开侧栏" else "收起侧栏",
+                tint = com.open115.pad.ui.theme.AppColors.TextSecondary,
+                modifier = Modifier.size(14.dp),
+            )
+        }
     }
 }
 
@@ -2758,18 +3919,33 @@ private const val SIDE_PANE_OP_COUNT = 30
  * 拖动幻影：Windows 式的缩略卡堆叠（最多 3 张 + 数量角标），动画编排全在这里——
  *
  * - 拾起：从被抓住那行的中心长出来（scale 0.6→1 回弹 + 淡入），不是凭空弹在指尖旁；
- * - 跟随：逐帧指数趋近手指（每帧必走一步），快扫也基本贴住指尖；中心悬在指尖上方
- *   一段免得被手指压住，悬停到目标上再弹大一档。**故意不用** Animatable+collectLatest
+ * - 跟随：逐帧指数趋近手指（每帧必走一步），快扫也基本贴住指尖；中心只比指尖高
+ *   很小一段（避免完全被手指压住），悬停到目标上再弹大一档。**故意不用** Animatable+collectLatest
  *   按事件重启 spring：指针事件频率常高于帧率，动画帧被反复打断，拖快了幻影会大幅
  *   滞后、停下手指才追上来（"不跟手"的真因）；
  * - 离场：命中 → 飞向目标行中心收缩淡出（"收进去"），落空/取消 → 原地淡出；
  * - 丝滑的另一半在开销：位置/缩放/透明度全走 offset{} / graphicsLayer{} 的延迟读取，
  *   拖动全程只有这一层重布局重绘制，不惊动 FilesScreen 的重组。
  */
+/** View 左上角在屏幕坐标系里的位置（用来换算主窗口 root 坐标与 Popup 独立窗口坐标） */
+private fun android.view.View.screenOrigin(): Offset {
+    val out = IntArray(2)
+    getLocationOnScreen(out)
+    return Offset(out[0].toFloat(), out[1].toFloat())
+}
+
 @Composable
 private fun QuickDirDragGhost(host: QuickDirDragHost) {
-    val half = with(LocalDensity.current) { 34.dp.toPx() } // 堆叠的视觉半径：52dp 卡 + 16dp 错位
-    val lift = with(LocalDensity.current) { 52.dp.toPx() } // 幻影中心相对指尖的上浮距离
+    val density = LocalDensity.current
+    val hostView = LocalView.current
+    val hostOriginOnScreen = remember(hostView) { hostView.screenOrigin() }
+    // 堆叠卡片的视觉包围盒中心：卡片 52dp，每多一层右下错位 8dp。
+    // 按实际层数算 half，单张/两张/三张时幻影中心都落在目标位置，不会随层数偏移。
+    val stackCount = host.items.size.coerceIn(1, 3)
+    val half = with(density) { (52 + 8 * (stackCount - 1)).dp.toPx() / 2f }
+    // 幻影中心只比指尖高 12dp 即可避开手指；之前抬 52dp 再叠加堆叠偏移，
+    // 实际中心高出约 60dp（接近一整行），长按拖拽会明显错位到上一行。
+    val lift = with(density) { 12.dp.toPx() }
     val haptics = LocalHapticFeedback.current
 
     // 三个动画量全部手动逐帧驱动（两个 LaunchedEffect 循环），不经过 Animatable：
@@ -2853,11 +4029,24 @@ private fun QuickDirDragGhost(host: QuickDirDragHost) {
         // 之前"52dp 小窗 + 内容远远挪出去"会把幻影整个画在表面外裁没
         // （拖得动、落点高亮都正常，就是不见随指的图标）。铺满后手指在哪都能画，
         // offset{} 仍是布局期读取，每帧只重排幻影这一层。
-        Box(Modifier.fillMaxSize()) {
+        //
+        // ★ Popup 是独立窗口，原点跟着调用处父布局走（本页在左侧导航栏/状态栏之后，
+        //   原点不在屏幕左上角）。手势侧给的是主窗口 root 坐标，直接画会整体向右下偏；
+        //   这里实时取两个窗口屏幕原点之差，把 root 坐标换算到 Popup 本地坐标。
+        val popupView = LocalView.current
+        var popupOffset by remember(popupView) { mutableStateOf(Offset.Zero) }
+        Box(
+            Modifier
+                .fillMaxSize()
+                .onGloballyPositioned { coords ->
+                    popupOffset = popupView.screenOrigin() - hostOriginOnScreen + coords.positionInRoot()
+                },
+        ) {
             Box(
                 Modifier
                     .offset {
-                        IntOffset((posState.value.x - half).roundToInt(), (posState.value.y - half).roundToInt())
+                        val p = posState.value - popupOffset
+                        IntOffset((p.x - half).roundToInt(), (p.y - half).roundToInt())
                     }
                     .graphicsLayer {
                         this.alpha = alphaState.value
@@ -2919,6 +4108,12 @@ private fun FilesSidePane(
     var restoreTarget by remember { mutableStateOf<OpEntry?>(null) }
     Column(modifier.verticalScroll(rememberScrollState()).padding(12.dp)) {
         // ── 快捷目录：收藏常用目录，点击直达（跳转与操作记录同款 openByCid）──
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .liquidGlass(RoundedCornerShape(16.dp), elevation = 6.dp)
+                .padding(12.dp),
+        ) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Text("快捷目录", style = MaterialTheme.typography.labelLarge, modifier = Modifier.weight(1f))
             Icon(
@@ -2975,7 +4170,7 @@ private fun FilesSidePane(
                     Modifier
                         .onGloballyPositioned { quickDirDrag.registerTarget(d.cid, d.name, it.boundsInRoot()) }
                         .fillMaxWidth()
-                        .background(hoverBg, RoundedCornerShape(10.dp))
+                        .background(hoverBg, RoundedCornerShape(12.dp))
                         .clickable { vm.openByCid(d.cid, d.name) }
                         .padding(vertical = 6.dp, horizontal = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
@@ -3017,10 +4212,15 @@ private fun FilesSidePane(
                 }
             }
         }
-        Spacer(Modifier.height(12.dp))
-        HorizontalDivider()
+        }
         Spacer(Modifier.height(12.dp))
         // ── 操作记录（原有区块）──
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .liquidGlass(RoundedCornerShape(16.dp), elevation = 6.dp)
+                .padding(12.dp),
+        ) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Text("操作记录", style = MaterialTheme.typography.labelLarge, modifier = Modifier.weight(1f))
             if (ops.isNotEmpty()) {
@@ -3109,6 +4309,7 @@ private fun FilesSidePane(
                     overflow = TextOverflow.Ellipsis,
                 )
             }
+        }
         }
     }
     // 移除快捷目录要过一次确认：× 挨着点击跳转的行，误触代价不该是"书签没了"

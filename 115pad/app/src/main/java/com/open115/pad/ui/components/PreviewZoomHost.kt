@@ -3,6 +3,7 @@ package com.open115.pad.ui.components
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
@@ -14,6 +15,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.PointerEventPass
@@ -97,28 +99,42 @@ fun PreviewZoomHost(
     Box(
         modifier
             .fillMaxSize()
-            .onSizeChanged { size = it }
-            .graphicsLayer {
-                val t = progress.value
-                alpha = (t * 2f).coerceAtMost(1f)
-                val scale = scaleFrom + (1f - scaleFrom) * t
-                scaleX = scale
-                scaleY = scale
-                transformOrigin = if (size.width > 0 && size.height > 0) {
-                    val o = originBounds?.center ?: origin
-                    if (o != null) {
-                        TransformOrigin(
-                            (o.x / size.width).coerceIn(0f, 1f),
-                            (o.y / size.height).coerceIn(0f, 1f),
-                        )
+            .onSizeChanged { size = it },
+    ) {
+        // 背景压暗独立成层：淡入/淡出走满整个时长。此前它与内容同层——内容 alpha 前半程
+        // 就拉满，不透明内容等于"半路突然全黑"，进出场都读成硬切（实测反馈"生硬"）。
+        // 底子匀速变暗/变亮，内容在上面缩放，才是"从缩略图里长出来"的观感
+        Box(
+            Modifier
+                .fillMaxSize()
+                .graphicsLayer { alpha = progress.value }
+                .background(Color.Black),
+        )
+        Box(
+            Modifier
+                .fillMaxSize()
+                .graphicsLayer {
+                    val t = progress.value
+                    alpha = (t * 2f).coerceAtMost(1f)
+                    val scale = scaleFrom + (1f - scaleFrom) * t
+                    scaleX = scale
+                    scaleY = scale
+                    transformOrigin = if (size.width > 0 && size.height > 0) {
+                        val o = originBounds?.center ?: origin
+                        if (o != null) {
+                            TransformOrigin(
+                                (o.x / size.width).coerceIn(0f, 1f),
+                                (o.y / size.height).coerceIn(0f, 1f),
+                            )
+                        } else {
+                            TransformOrigin.Center
+                        }
                     } else {
                         TransformOrigin.Center
                     }
-                } else {
-                    TransformOrigin.Center
-                }
-            },
-    ) {
-        content(requestClose)
+                },
+        ) {
+            content(requestClose)
+        }
     }
 }

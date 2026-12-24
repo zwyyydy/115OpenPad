@@ -14,6 +14,14 @@ import kotlinx.serialization.Serializable
  */
 object FilterRules {
 
+    /**
+     * 目录指派里的"显式不应用"哨兵。
+     *
+     * 文件页的漏斗选中「不应用」时写这个值：当前目录（及未单独指派的子目录）即使有
+     * 全局默认或父级方案也一律不过滤。方案 id 是 UUID，不会与它撞。
+     */
+    const val ASSIGN_OFF = "__off__"
+
     // ---------------- 条件树 ----------------
 
     /** 组内条件的组合方式 */
@@ -81,9 +89,28 @@ object FilterRules {
         val group: RuleGroup = RuleGroup(),
         val scope: Scope = Scope.GLOBAL,
         val dirs: List<BoundDir> = emptyList(),
+        /**
+         * 方案动作：只隐藏（默认，老数据无此字段自动落到这）或自动删除。
+         *
+         * **自动删除**有独立护栏：禁止全局 scope（必须绑定目录）、不进文件页漏斗指派、
+         * 不参与显示解析（[resolveScheme] 只看 HIDE），编辑保存时二次确认；删除走
+         * 「进回收站」，可经操作记录/GarbageRestore 还原。
+         */
+        val mode: SchemeMode = SchemeMode.HIDE,
     )
 
+    /** 方案动作：只隐藏（改 UI 可见性）或自动删除（命中文件移入回收站） */
+    @Serializable
+    enum class SchemeMode(val label: String) {
+        HIDE("隐藏"),
+        DELETE("自动删除"),
+    }
+
     // ---------------- 求值（纯函数） ----------------
+
+    /** 条件树里的叶子条件总数（方案卡 / 规则选择器展示用）。 */
+    fun countConditions(group: RuleGroup): Int =
+        group.conditions.size + group.groups.sumOf { countConditions(it) }
 
     /**
      * 单个文件是否通过方案。
@@ -93,6 +120,19 @@ object FilterRules {
         if (file.isDir) return true
         return evalGroup(file, group)
     }
+
+    /**
+     * **删除类方案**的命中判据（2026-11-20 定案，修正首版的语义错位）：
+     * 条件即"垃圾描述"，**命中即删**——顶层"保留/排除命中"动作不参与判定，
+     * 子组的动作照常生效。首版沿用了显示判据（evaluate()==false 即删），在
+     * "保留命中的"组上等于删补集，把"清理小于 1M 的 .url/.htm"写法直接放大成
+     * "删掉一切不是小 .url 的文件"（>1M 的 mp4 被误删，用户实测踩中）。
+     *
+     * 与 [evaluate]（显示判据，"方案定义谁该留下"）刻意分开成两个函数。
+     * 安全垫继承自 evaluate：目录（fc=0）永不命中、空组永不命中。
+     */
+    fun isGarbageHit(file: FileItem, group: RuleGroup): Boolean =
+        !evaluate(file, group.copy(action = FilterAction.EXCLUDE_MATCHED))
 
     private fun evalGroup(file: FileItem, group: RuleGroup): Boolean {
         // 空组视为"不过滤"。尤其空 OR 组若按"全不命中"处理，会把整个目录筛成空的
@@ -121,7 +161,8 @@ object FilterRules {
             if (c.ignoreCase) Regex(c.text, RegexOption.IGNORE_CASE) else Regex(c.text)
         }.getOrNull()?.containsMatchIn(file.fn) ?: false
         ConditionKind.SIZE_GT -> file.fs > c.bytes
-        ConditionKind.SIZE_LT -> file.fs in 1 until c.bytes
+        // ★ 含 0 字节：几 B / 0 B 的广告文件正是"小于 N"要抓的（旧实现 `1 until bytes` 把 0B 排除在外）
+        ConditionKind.SIZE_LT -> file.fs < c.bytes
         ConditionKind.TYPE_IS -> file.guessType() == c.bytes.toInt()
     }
 
@@ -131,33 +172,77 @@ object FilterRules {
     data class DirRef(val cid: String, val name: String)
 
     /**
-     * 就近继承解析（优先级从高到低）：
-     * ① 当前目录显式绑定 ② 沿祖先链由近及远 ③ 全局默认 ④ 无规则（不过滤）
+     * 就近继承解析（优先级从高到低，**逐层比较**）：
+     * ① 当前目录的指派 > ② 当前目录的方案绑定
+     * ③ 父目录的指派 > ④ 父目录的方案绑定（由近及远）
+     * ⑤ 全局默认方案 ⑥ 无规则（不过滤）
+     *
+     * 指派（[assignments]）是文件页漏斗里的"本目录用哪条规则"快捷选择，key = cid，
+     * value = 方案 id 或 [ASSIGN_OFF]。它不修改方案本身，所以撤销指派就恢复继承。
      *
      * @param stack 根 → 当前 的目录链（FilesViewModel 的 stack 恰好就是这个语义）
      * @return 生效的方案；null 表示该目录不执行过滤
      *
      * 同一目录被多个已启用方案绑定时，取方案列表中靠前的（列表顺序即优先级）。
      */
-    fun resolveScheme(schemes: List<FilterScheme>, stack: List<DirRef>): FilterScheme? {
+    fun resolveScheme(
+        schemes: List<FilterScheme>,
+        stack: List<DirRef>,
+        assignments: Map<String, String> = emptyMap(),
+    ): FilterScheme? {
         val enabled = schemes.filter { it.enabled }
         if (enabled.isEmpty() || stack.isEmpty()) return null
-        val current = stack.last()
 
-        // ① 当前目录专属
-        boundTo(enabled, current.cid)?.let { return it }
-
-        // ② 沿 path[] 由近及远追溯父级（不含当前目录）
-        for (dir in stack.dropLast(1).reversed()) {
+        // 由近及远：每一层先看显式指派（含"不应用"），再看方案自带的绑定目录。
+        // 指派指向已删除/已停用的方案时当作没指派，继续往下继承。
+        for (dir in stack.asReversed()) {
+            when (val assigned = assignments[dir.cid]) {
+                null -> Unit
+                ASSIGN_OFF -> return null
+                else -> enabled.firstOrNull { it.id == assigned }?.let { return it }
+            }
             boundTo(enabled, dir.cid)?.let { return it }
         }
 
-        // ③ 全局默认兜底；④ 没有则返回 null
         return enabled.firstOrNull { it.scope == Scope.GLOBAL }
     }
 
     private fun boundTo(schemes: List<FilterScheme>, cid: String): FilterScheme? =
         schemes.firstOrNull { it.scope == Scope.DIRS && it.dirs.any { d -> d.cid == cid } }
+
+    // ---------------- 删除类方案 ----------------
+
+    /**
+     * 解析**当前目录链上生效的全部删除类方案**（列表顺序即执行顺序）。
+     *
+     * 与显示解析的两点差异：
+     * - **只看方案自带的 dirs 绑定**（含父层：绑定了祖先目录 = 对子目录也生效，就近继承
+     *   与显示规则同心智）；**不走 assignments**——目录指派是文件页漏斗的显示概念，
+     *   删除面必须显式落在规则页的目录绑定上。
+     * - **多方案同时生效**（显示只选一个最优先的），命中任一方案即删。
+     */
+    fun resolveDeleteSchemes(
+        schemes: List<FilterScheme>,
+        stack: List<DirRef>,
+    ): List<FilterScheme> {
+        if (stack.isEmpty()) return emptyList()
+        val cids = stack.mapTo(HashSet()) { it.cid }
+        return schemes.filter {
+            it.enabled && it.mode == SchemeMode.DELETE &&
+                it.scope == Scope.DIRS && it.dirs.any { d -> d.cid in cids }
+        }
+    }
+
+    /**
+     * 删除类方案的保存闸门：返回问题列表（空 = 可以保存）。
+     * 删除面必须显式落目录——全局 scope 是一整个网盘的删除范围，绝不自动放行。
+     */
+    fun deletionIssues(scheme: FilterScheme): List<String> = when {
+        scheme.mode != SchemeMode.DELETE -> emptyList()
+        scheme.scope != Scope.DIRS -> listOf("自动删除规则必须绑定目录（禁止全局）")
+        scheme.dirs.isEmpty() -> listOf("自动删除规则至少绑定一个目录")
+        else -> emptyList()
+    }
 
     // ---------------- 类型推断（TYPE_IS 条件用） ----------------
 

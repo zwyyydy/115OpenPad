@@ -21,7 +21,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         ScanLogEntity::class,
         DanmuCacheEntity::class,
     ],
-    version = 21,
+    version = 23,
     exportSchema = false,
 )
 abstract class MediaDatabase : RoomDatabase() {
@@ -308,6 +308,26 @@ abstract class MediaDatabase : RoomDatabase() {
         }
     }
 
+    /** 目录树扫描（网页 cookie 能力）：scan_state 加名字集合哈希一列。老行空串 = 下轮树扫描补上 */
+    private val MIGRATION_21_22 = object : Migration(21, 22) {
+        override fun migrate(db: SupportSQLiteDatabase) {
+            db.execSQL("ALTER TABLE scan_state ADD COLUMN treeFingerprint TEXT NOT NULL DEFAULT ''")
+        }
+    }
+
+    /**
+     * 媒体库索引性能：扫描/清理按目录键、目录路径、视频 pick_code 查 movies/watch_history join，
+     * scan_state 也按路径清理/列举。这些列之前都没索引，单个目录处理就会全表扫一遍 movies。
+     */
+    private val MIGRATION_22_23 = object : Migration(22, 23) {
+        override fun migrate(db: SupportSQLiteDatabase) {
+            db.execSQL("CREATE INDEX IF NOT EXISTS index_movies_sourceDirKey ON movies (sourceDirKey)")
+            db.execSQL("CREATE INDEX IF NOT EXISTS index_movies_dirPath ON movies (dirPath)")
+            db.execSQL("CREATE INDEX IF NOT EXISTS index_movies_videoPickCode ON movies (videoPickCode)")
+            db.execSQL("CREATE INDEX IF NOT EXISTS index_scan_state_dirPath ON scan_state (dirPath)")
+        }
+    }
+
     fun build(context: Context): MediaDatabase =
         Room.databaseBuilder(context, MediaDatabase::class.java, "media.db")
             .addMigrations(
@@ -316,6 +336,7 @@ abstract class MediaDatabase : RoomDatabase() {
                 MIGRATION_9_10, MIGRATION_10_11, MIGRATION_11_12, MIGRATION_12_13,
                 MIGRATION_13_14, MIGRATION_14_15, MIGRATION_15_16, MIGRATION_16_17,
                 MIGRATION_17_18, MIGRATION_18_19, MIGRATION_19_20, MIGRATION_20_21,
+                MIGRATION_21_22, MIGRATION_22_23,
             )
             .fallbackToDestructiveMigration()
             .build()

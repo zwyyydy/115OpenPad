@@ -6,7 +6,10 @@ package com.open115.pad.data.media
  * 各维度的**选项**都从"当前页面已经拿到的那批作品"里现算（见 [facetsOf]）——
  * 只列这个页面里真的有的年份/类型/标签，勾了必有结果，也不会出现空选项。
  *
- * 维度之间是"与"（年份 2024 **且** 类型含科幻），同一维度内是"或"（2024 或 2023 都算命中）。
+ * **维度之间**的组合关系由 [mode] 决定（默认"与"）：与 = 每个勾了的维度都命中，
+ * 或 = 任一维度命中，非 = 每个勾了的维度都不命中（即排除这些条件）。
+ * **同一维度内**始终是"或"（2024 或 2023 都算命中）—— 同维度改成"与"的话，
+ * 勾两个年份/两个互斥标签就永远没结果，那不是用户想要的"与"。
  */
 data class WorksFilter(
     val years: Set<Int> = emptySet(),
@@ -20,6 +23,8 @@ data class WorksFilter(
     val kinds: Set<String> = emptySet(),
     /** 演员（多选）：命中判据是"这部片有其中任意一位" */
     val actors: Set<String> = emptySet(),
+    /** 多个维度之间怎么组合；默认 [FilterMode.AND] 与原先行为一致 */
+    val mode: FilterMode = FilterMode.AND,
 ) {
     val isEmpty: Boolean get() = years.isEmpty() && kinds.isEmpty() && actors.isEmpty()
 
@@ -33,14 +38,39 @@ data class WorksFilter(
      *   调用方一次查完整批、按 mediaKey 建好映射再传进来（见 [cardFacetsOf]），别在判断里现查。
      */
     fun matches(card: MovieCard, extra: CardFacets): Boolean {
-        if (years.isNotEmpty() && (card.year == null || card.year !in years)) return false
+        // 一个勾了的维度算一个条件；同一维度内仍是"命中任一"（见类注释）。
+        // 先收集再按 mode 归约：三种模式共用同一套条件，避免"非"模式在半路 return false。
+        val conditions = ArrayList<Boolean>(3)
+        if (years.isNotEmpty()) conditions.add(card.year != null && card.year in years)
         if (kinds.isNotEmpty()) {
-            val hit = genreListOf(card.genre).any { it in kinds } || extra.tags.any { it in kinds }
-            if (!hit) return false
+            conditions.add(
+                genreListOf(card.genre).any { it in kinds } || extra.tags.any { it in kinds }
+            )
         }
-        if (actors.isNotEmpty() && extra.actors.none { it in actors }) return false
-        return true
+        if (actors.isNotEmpty()) conditions.add(extra.actors.any { it in actors })
+        if (conditions.isEmpty()) return true
+        return when (mode) {
+            FilterMode.AND -> conditions.all { it }
+            FilterMode.OR -> conditions.any { it }
+            FilterMode.NOT -> conditions.none { it }
+        }
     }
+}
+
+/**
+ * 多个筛选维度之间的组合关系。
+ *
+ * 只控制"勾了多个维度"时的归约方式；单个维度内多选永远是"或"。
+ */
+enum class FilterMode {
+    /** 每个勾了的维度都要命中（默认）：2024 **且** 类型含科幻 */
+    AND,
+
+    /** 任一勾了的维度命中即可：2024 **或** 类型含科幻 */
+    OR,
+
+    /** 每个勾了的维度都不命中：既不是 2024，也不含科幻（排除） */
+    NOT,
 }
 
 /**
@@ -69,20 +99,29 @@ private const val KEY_CHUNK = 500
 
 suspend fun cardFacetsOf(dao: MediaDao, keys: List<String>): Map<String, CardFacets> {
     if (keys.isEmpty()) return emptyMap()
-    val out = HashMap<String, CardFacets>(keys.size)
-    fun merge(rows: List<MovieNameRow>, tag: Boolean) {
-        for (row in rows) {
-            val old = out[row.mediaKey] ?: CardFacets.Empty
-            out[row.mediaKey] = if (tag) old.copy(tags = old.tags + row.name) else old.copy(actors = old.actors + row.name)
-        }
+    // ★ 用可变集合**单次累加**，不要 `old.copy(tags = old.tags + name)`：
+    //   后者每加一个名字就复制一遍已有集合，一部片 20 个标签就是 20 次递增复制；
+    //   几千部片叠起来是平方级开销，而这段在调用方（UI）的协程上跑，标签一多点筛选就卡。
+    val tagAcc = HashMap<String, MutableSet<String>>(keys.size)
+    val actorAcc = HashMap<String, MutableSet<String>>(keys.size)
+    fun merge(rows: List<MovieNameRow>, into: HashMap<String, MutableSet<String>>) {
+        for (row in rows) into.getOrPut(row.mediaKey) { HashSet() }.add(row.name)
     }
     for (chunk in keys.chunked(KEY_CHUNK)) {
         runCatching { dao.tagNamesOf(chunk) }
             .onFailure { com.open115.pad.util.AppLog.w("WorksFilter", "批量查标签失败（${chunk.size} 条）", it) }
-            .getOrDefault(emptyList()).let { merge(it, tag = true) }
+            .getOrDefault(emptyList()).let { merge(it, tagAcc) }
         runCatching { dao.actorNamesOf(chunk) }
             .onFailure { com.open115.pad.util.AppLog.w("WorksFilter", "批量查演员失败（${chunk.size} 条）", it) }
-            .getOrDefault(emptyList()).let { merge(it, tag = false) }
+            .getOrDefault(emptyList()).let { merge(it, actorAcc) }
+    }
+    if (tagAcc.isEmpty() && actorAcc.isEmpty()) return emptyMap()
+    val out = HashMap<String, CardFacets>(maxOf(tagAcc.size, actorAcc.size))
+    for (key in tagAcc.keys + actorAcc.keys) {
+        out[key] = CardFacets(
+            tags = tagAcc[key]?.toSet() ?: emptySet(),
+            actors = actorAcc[key]?.toSet() ?: emptySet(),
+        )
     }
     return out
 }
@@ -99,19 +138,31 @@ fun genreListOf(genre: String?): List<String> =
 /** 这批作品里实际出现的选项 */
 data class FilterFacets(
     val years: List<Int>,
-    /** 类型与标签的并集（去重后按出现次数排） */
+    /**
+     * 类型与标签的**完整列表**（去重后按出现次数排）。
+     *
+     * ★ 数据层不截断：默认只显示前 [MAX_KIND_CHOICES] 个是 UI 的事，用户点「展示全部」要能拿到全部。
+     */
     val kinds: List<String>,
-    /** 演员（按出现次数排） */
+    /** 演员的**完整列表**（按出现次数排），与 kinds 一样不在数据层截断 */
     val actors: List<String>,
+    /** 类型·标签是否超过默认展示数量（UI 据此显示「展示全部」入口） */
+    val kindsTruncated: Boolean = false,
+    /** 演员是否超过默认展示数量（UI 据此显示「展示全部」入口） */
+    val actorsTruncated: Boolean = false,
 ) {
     val isEmpty: Boolean get() = years.isEmpty() && kinds.isEmpty() && actors.isEmpty()
-
-    /** 选项被截断时的提示（演员可能上百个，只列最常见的那些） */
-    val actorsTruncated: Boolean get() = actors.size > MAX_ACTOR_CHOICES
 }
 
-/** 演员选项最多列多少个（按出现次数取前 N）：一部片五个演员，几百部就是一个长长的名单 */
+/**
+ * 演员 / 类型·标签**默认展示**多少个（按出现次数取前 N）。
+ *
+ * ★ 都不是硬上限：完整列表仍在 [FilterFacets.actors] / [FilterFacets.kinds] 里，
+ *   弹窗上点「展示全部」就全放出来。默认只露高频词，是为了别让常用的几个
+ *   埋在几百个冷门词里；chip 用懒加载网格，展开全量也不会一次性组合出成千上万个节点。
+ */
 const val MAX_ACTOR_CHOICES = 60
+const val MAX_KIND_CHOICES = 60
 
 /**
  * 现算选项：年份新的在前；类型/标签按**出现次数多的在前**（同次数按字典序，保证顺序稳定 ——
@@ -125,10 +176,23 @@ fun facetsOf(list: List<MovieCard>, extraOf: (MovieCard) -> CardFacets): FilterF
         .sortedWith(compareByDescending<Map.Entry<String, Int>> { it.value }.thenBy { it.key })
         .map { it.key }
 
+    // 一次遍历摊平两组词，别为了"算截断"再把同一批数据 flatMap 两遍
+    val kindsAll = ArrayList<String>(list.size * 4)
+    val actorsAll = ArrayList<String>(list.size * 3)
+    for (card in list) {
+        val extra = extraOf(card)
+        kindsAll += genreListOf(card.genre)
+        kindsAll += extra.tags
+        actorsAll += extra.actors
+    }
+    // byCount 的 key 天然去重：类型与标签里重复的词只出现一次
+    val kindsCounted = byCount(kindsAll)
+    val actorsCounted = byCount(actorsAll)
     return FilterFacets(
         years = list.mapNotNull { it.year }.distinct().sortedDescending(),
-        // byCount 的 key 天然去重：类型与标签里重复的词只出现一次
-        kinds = byCount(list.flatMap { genreListOf(it.genre) + extraOf(it).tags }),
-        actors = byCount(list.flatMap { extraOf(it).actors }).take(MAX_ACTOR_CHOICES),
+        kinds = kindsCounted,
+        actors = actorsCounted,
+        kindsTruncated = kindsCounted.size > MAX_KIND_CHOICES,
+        actorsTruncated = actorsCounted.size > MAX_ACTOR_CHOICES,
     )
 }

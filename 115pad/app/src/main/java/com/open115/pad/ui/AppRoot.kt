@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
@@ -62,6 +63,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -77,6 +79,12 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
+import com.open115.pad.ui.theme.liquidGlass
+import com.open115.pad.ui.theme.liquidBackdrop
+import com.open115.pad.ui.theme.OverlayBackdropState
+import com.open115.pad.ui.theme.LocalAppPalette
+import com.open115.pad.ui.theme.DarkAppPalette
+import com.open115.pad.ui.theme.LightAppPalette
 import kotlin.math.hypot
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
@@ -114,6 +122,8 @@ import com.open115.pad.ui.components.FadePresence
 import com.open115.pad.ui.components.ImageGalleryDialog
 import com.open115.pad.ui.components.PreviewZoomHost
 import com.open115.pad.ui.components.TextPreviewHost
+import com.open115.pad.ui.components.VideoPlayFlight
+import com.open115.pad.ui.components.VideoPlayFlightOverlay
 import com.open115.pad.ui.components.observeLastTapPoint
 import com.open115.pad.util.Downloader
 import com.open115.pad.util.Format
@@ -125,6 +135,7 @@ import com.open115.pad.ui.files.DuplicatePanel
 import com.open115.pad.ui.files.FilesScreen
 import com.open115.pad.ui.files.FilesViewModel
 import com.open115.pad.ui.login.LoginScreen
+import com.open115.pad.ui.offline.CloudJumpTarget
 import com.open115.pad.ui.offline.OfflineScreen
 import com.open115.pad.ui.offline.OfflineViewModel
 import com.open115.pad.ui.recycle.RecycleScreen
@@ -135,8 +146,10 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import com.open115.pad.ui.components.FadeAlertDialog
 
 private data class Dest(val route: String, val label: String, val icon: ImageVector)
@@ -164,7 +177,7 @@ private const val FINISH_WINDOW_MS = 15_000L
 private val destinations = listOf(
     Dest("files", "文件", Icons.Outlined.Folder),
     Dest(MEDIA_ROUTE, "媒体库", Icons.Outlined.Movie),
-    Dest("filter", "过滤规则", Icons.Outlined.Tune),
+    Dest("filter", "文件规则", Icons.Outlined.Tune),
     Dest("offline", "云下载", Icons.Outlined.CloudDownload),
     Dest("transfer", "传输中心", Icons.Outlined.Download),
     // 改名是 N 次带限频的网络调用，几十秒起步，所以单独一页看进度、也在这里建任务
@@ -176,7 +189,7 @@ private val destinations = listOf(
 /**
  * 手机底部导航栏只放 5 个高频入口：8 个全平铺会把窄屏挤满。
  * 「云下载 / 回收站」收进传输中心（手机模式下是传输中心的内嵌分页），
- * 「过滤规则 / 重命名」收进「更多」，以后手机模式新增的低频功能也进「更多」。
+ * 「文件规则 / 重命名」收进「更多」，以后手机模式新增的低频功能也进「更多」。
  * 平板左侧导航栏保持 [destinations] 全量不变。
  */
 private val phoneTabs = listOf(
@@ -290,6 +303,21 @@ private sealed interface PanelTarget {
  */
 private fun scanNotice(container: AppContainer): TaskDoneNotice? {
     val p = container.mediaScanner.progress.value
+    // 目录树没拿到：本轮根本没扫（Progress.error）。这必须报，而且**不能**报成"扫描完成 ·
+    // 没有新增影片"——后者会让人以为扫过了、只是库里没新片（用户报的"静默退回增量"同款误导）。
+    p.error?.let { headline ->
+        val detail = p.errorDetail?.trim()?.takeIf { it.isNotEmpty() }
+        val body = buildString {
+            append(headline)
+            if (detail != null) append("（").append(detail).append("）")
+            append("，本轮未扫描")
+        }
+        val name = p.libraryName.trim()
+        return TaskDoneNotice(
+            title = "媒体库扫描未执行",
+            text = if (name.isEmpty()) body else "「$name」$body",
+        )
+    }
     if (p.stopped) return null
     // "顺手扫的"（影片迁移搬完的重扫）不报：一部一个任务、用户正对着迁移进度卡，
     // 每搬一部弹一次"新增 1 部"就是纯噪音（见 QueuedScan.silent）
@@ -446,11 +474,10 @@ private fun resumeScanText(p: MediaScanner.ResumeProposal): String {
 @Composable
 fun AppRoot(container: AppContainer, widthClass: WindowWidthSizeClass) {
     val loggedIn by container.session.loggedInFlow.collectAsState(initial = null)
-    // 根 Surface 用 background 而非默认 surface：平时两者都被 Scaffold 盖住看不出差别，
-    // 壁纸激活时 background 是半透明 token（Open115Theme 里改的），壁纸才能从这里透出来
+    // 根 Surface 透明：让 MainActivity 的壁纸或全局液态背景直接透上来
     Surface(
         Modifier.fillMaxSize(),
-        color = MaterialTheme.colorScheme.background,
+        color = Color.Transparent,
     ) {
         when (loggedIn) {
             null -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -490,6 +517,10 @@ private fun MainScaffold(container: AppContainer, widthClass: WindowWidthSizeCla
     val navController = rememberNavController()
     val snackbarHostState = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
+    // 全屏编辑层打开时，整屏（含左侧导航栏下方）统一铺浅色液体背景
+    val overlayBackdrop = OverlayBackdropState.active
+    val overlayBg = OverlayBackdropState.color
+        ?: if (LocalAppPalette.current === DarkAppPalette) DarkAppPalette.bg else LightAppPalette.bg
     val context = LocalContext.current
     val backStack by navController.currentBackStackEntryAsState()
     val currentRoute = backStack?.destination?.route
@@ -599,6 +630,12 @@ private fun MainScaffold(container: AppContainer, widthClass: WindowWidthSizeCla
     val waveRadius = remember { Animatable(0f) }
     val waveAlpha = remember { Animatable(1f) }
     var waveAreaSize by remember { mutableStateOf(IntSize.Zero) }
+    /**
+     * 媒体库首页首屏已就绪（由 [com.open115.pad.ui.media.MediaLibraryScreen] 的 onHomeReady 置位）：
+     * 水波等它再淡出，否则淡出的 320ms 里会露出"空状态 → 生成式封面 → 占位色 → 背景图压黑"，
+     * 也就是进媒体库时"海报黑闪一下"。每次点「媒体库」重新置 false。
+     */
+    var mediaHomeReady by remember { mutableStateOf(false) }
 
     /** 各导航按键的中心（root 坐标）：水波从被点的那个按键扩散出来 */
     val navCenters = remember { mutableMapOf<String, Offset>() }
@@ -608,6 +645,7 @@ private fun MainScaffold(container: AppContainer, widthClass: WindowWidthSizeCla
         if (mediaWave != null) return
         val center = navCenters[dest.route]
         if (dest.route == MEDIA_ROUTE && center != null) {
+            mediaHomeReady = false
             waveBack = false
             mediaWave = center
         } else {
@@ -664,10 +702,31 @@ private fun MainScaffold(container: AppContainer, widthClass: WindowWidthSizeCla
             waveAlpha.snapTo(1f)
             // 等一帧：波面 Box 的实际尺寸（onSizeChanged）先落下来
             withFrameNanos { }
+            // 扩散这 420ms 里，后台先把媒体库首页首屏（库列表 / 封面 / 最近新增 / 继续观看 /
+            // 背景图）备好（见 MediaHomeCache）。页面要到盖严才组合，不先备的话淡出那 320ms
+            // 里就会看到首页一项项冒出来、海报先占位后出图 —— 用户报的"进媒体库黑闪一下"。
+            val prefetch = launch {
+                runCatching { com.open115.pad.ui.media.MediaHomeCache.prefetch(context, container) }
+            }
             // 扩散：暗色铺满全屏
             waveRadius.animateTo(maxR, tween(420, easing = FastOutSlowInEasing))
+            // 预取一般比扩散快；万一慢（库很多/设备慢），最多再等一小会儿，剩下交给页面自己查。
+            // 超时还在跑的预取直接取消并作废旧种子：宁可页面现查，也不拿上一次的旧首帧冒充这次
+            val prefetched = withTimeoutOrNull(MEDIA_PREFETCH_WAIT_MS) {
+                prefetch.join()
+                true
+            } ?: false
+            if (!prefetched) {
+                prefetch.cancel()
+                com.open115.pad.ui.media.MediaHomeCache.clear()
+            }
             // 盖严的瞬间才切路由（导航栏的滑出也发生在纯暗背后，不可见）
             navigateRoute(MEDIA_ROUTE)
+            // 首页首屏真正落定（数据 + 背景图 + 首帧 + 一点解码余量）再淡出：露出来就是成品页面。
+            // 页面异常/极慢时由超时兜底，最多多等 MEDIA_HOME_WAIT_MS
+            withTimeoutOrNull(MEDIA_HOME_WAIT_MS) {
+                snapshotFlow { mediaHomeReady }.first { it }
+            }
             // 淡出：波色就是媒体库深色方案的 background，淡出即溶进页面底色
             waveAlpha.animateTo(0f, tween(320))
             mediaWave = null
@@ -715,22 +774,80 @@ private fun MainScaffold(container: AppContainer, widthClass: WindowWidthSizeCla
         landed = true
     }
 
-    val onPlayVideo: (FileItem, List<PlaylistEntry>, Int, String?, String?) -> Unit =
-        { item, playlist, index, opLogCid, opLogPath ->
+    // ---------------- 大图画廊（应用根层级渲染，才能盖住侧栏） ----------------
+    var imageGallery by remember { mutableStateOf<com.open115.pad.ui.components.GalleryRequest?>(null) }
+    /** 文本预览：与画廊一样在根层级全屏渲染，才能盖住侧栏 */
+    var textPreview by remember { mutableStateOf<FileItem?>(null) }
+    /**
+     * 预览条帧放大：与画廊/文本预览同一层 —— Dialog 铺不进系统栏（上下漏缝）、也盖不住
+     * 左侧导航，挂进应用自己的沉浸窗口才是真全屏；请求里带着「从此处播放」的回调。
+     */
+    var stripZoom by remember { mutableStateOf<com.open115.pad.ui.components.StripZoomRequest?>(null) }
+    /**
+     * 视频播放启动/退场的「瓦片飞行」幕（文件页点视频时由 [onPlayVideo] 置位，见
+     * [VideoPlayFlightOverlay]）：与画廊同一套进出场。播放器是独立 Activity，窗口动画锚不到
+     * 具体瓦片，所以由主界面根层级这层幕接管，播放器窗口本身不配动画。
+     */
+    var videoFlight by remember { mutableStateOf<com.open115.pad.ui.components.VideoPlayFlight?>(null) }
+    /** 批量重命名：面板渲染在内容区之内（左侧导航栏保持可见），状态由文件页触发 */
+    var batchRename by remember { mutableStateOf<BatchRenameRequest?>(null) }
+
+    val onPlayVideo: (FileItem, List<PlaylistEntry>, Int, String?, String?, Long) -> Unit =
+        { item, playlist, index, opLogCid, opLogPath, startMs ->
             val pc = item.pc
             if (pc.isNullOrBlank()) {
                 scope.launch { snackbarHostState.showSnackbar("该文件缺少提取码，无法播放") }
             } else {
+                // 文件页直点（非帧浮层「从此处播放」）：拿到被点那格缩略图的窗口矩形就做
+                // 与画廊同款的瓦片飞行；拿不到（滚出列表/其它入口）退回播放器自己的窗口动画。
+                // 帧浮层开着时不飞：锚点是背后的列表瓦片，而用户眼前是放大帧。
+                val origin = if (stripZoom == null) {
+                    com.open115.pad.ui.components.VideoTileOrigins.get(pc)
+                } else {
+                    null
+                }
+                // 起飞瓦片的图源只取一次：飞行幕拿它起飞，播放器 Intent 带着同一份 ——
+                // 播放页加载海报按同一套参数重建请求，窗口盖上来时与飞行幕最后一帧对得上
+                val hero = if (origin != null) {
+                    com.open115.pad.ui.components.videoHeroSource(context, item)
+                } else {
+                    null
+                }
                 // 记录点在 FilesScreen（只有那里拿得到"当时所在的目录"），这里只负责启动播放；
                 // cid/path 原样进播放器 —— 播放器内切集时补的操作记录要用同一对值
-                context.startActivity(
-                    PlayerActivity.intent(
-                        context, pc, item.fn, playlist, index,
-                        opLogCid = opLogCid, opLogPath = opLogPath,
-                        // 预览图上传目标：当前目录就是视频所在目录（opLogCid 同时充当来源目录）
-                        sourceCid = opLogCid,
+                val launchPlayer: (tileTransition: Boolean) -> Unit = { tileTransition ->
+                    val h = if (tileTransition) hero else null
+                    context.startActivity(
+                        PlayerActivity.intent(
+                            context, pc, item.fn, playlist, index,
+                            // startMs 非零 = 预览条双击某帧指定的起播位置（0 = 照旧续播）
+                            startMs = startMs,
+                            opLogCid = opLogCid, opLogPath = opLogPath,
+                            // 预览图上传目标：当前目录就是视频所在目录（opLogCid 同时充当来源目录）
+                            sourceCid = opLogCid,
+                            // 有飞行幕时不配播放器窗口动画，进出场都交给主界面这层幕
+                            tileTransition = tileTransition,
+                            // 首帧海报的图源（仅飞行幕这条路传）：播放页加载期与等首帧时就画它
+                            heroPreviewPath = h?.previewPath,
+                            heroPreviewMtime = h?.previewMtime ?: 0L,
+                            heroThumbUrl = h?.thumbUrl,
+                        )
                     )
-                )
+                }
+                if (origin != null && hero != null) {
+                    // 先飞再起播：飞行幕到中后段才调 onReveal 启动播放器（overlay 里约 240ms），
+                    // 否则播放器首帧瞬间盖上来，进场飞行只够闪一帧就没了
+                    videoFlight = com.open115.pad.ui.components.VideoPlayFlight(
+                        key = System.nanoTime(),
+                        item = item,
+                        origin = origin,
+                        hero = hero,
+                        onReveal = { launchPlayer(true) },
+                    )
+                } else {
+                    // 拿不到瓦片矩形（滚出列表/帧浮层入口）：照旧直接起播，走窗口动画
+                    launchPlayer(false)
+                }
             }
         }
 
@@ -739,16 +856,10 @@ private fun MainScaffold(container: AppContainer, widthClass: WindowWidthSizeCla
         context.startActivity(MusicPlayerActivity.intent(context, tracks, index))
     }
 
-    // ---------------- 大图画廊（应用根层级渲染，才能盖住侧栏） ----------------
-    var imageGallery by remember { mutableStateOf<Triple<List<ImageMediaItem>, Int, String>?>(null) }
-    /** 文本预览：与画廊一样在根层级全屏渲染，才能盖住侧栏 */
-    var textPreview by remember { mutableStateOf<FileItem?>(null) }
-    /** 批量重命名：面板渲染在内容区之内（左侧导航栏保持可见），状态由文件页触发 */
-    var batchRename by remember { mutableStateOf<BatchRenameRequest?>(null) }
-    /** 云下载页点任务跳转：待打开的目录 (cid, name)，文件页进页时消费（openByCid） */
-    var pendingCloudJump by remember { mutableStateOf<Pair<String, String>?>(null) }
-    val jumpToCloudDir: (String, String) -> Unit = { cid, name ->
-        pendingCloudJump = cid to name
+    /** 云下载页点任务跳转：待打开的文件页目标（目录 + 可选的定位文件名），文件页进页时消费（openByCid） */
+    var pendingCloudJump by remember { mutableStateOf<CloudJumpTarget?>(null) }
+    val jumpToCloudDir: (CloudJumpTarget) -> Unit = { target ->
+        pendingCloudJump = target
         navigateRoute("files")
     }
 
@@ -788,6 +899,10 @@ private fun MainScaffold(container: AppContainer, widthClass: WindowWidthSizeCla
         .collectAsState(initial = false)
     // 需要二次确认的请求（仅剪贴板来源 + 未开静默模式），留在本地状态里等用户点按
     var sheetRequest by remember { mutableStateOf<DownloadRequest?>(null) }
+    // 请求到达那一刻是否在媒体库：在媒体库触发的，点「立即云下载」后留在当前页，不跳云下载。
+    // ★ 必须在请求到达时记下（读 backStack 这个 State），不能等到点按钮时再读 currentRoute ——
+    //   下面的收集块是 LaunchedEffect(Unit)，直接读 currentRoute 只会拿到首次组合时的旧值。
+    var sheetStayHere by remember { mutableStateOf(false) }
     var submittingDownload by remember { mutableStateOf(false) }
     // 外部程序联动云离线：处理结束后询问是否返回原程序（成功、失败都问）
     var returnAsk by remember { mutableStateOf<ReturnAsk?>(null) }
@@ -802,21 +917,38 @@ private fun MainScaffold(container: AppContainer, widthClass: WindowWidthSizeCla
     suspend fun submitDownload(req: DownloadRequest, auto: Boolean, gotoOffline: Boolean) {
         container.downloadLinks.consume() // 立刻消费，保证同一请求不会被处理两次
         submittingDownload = true
-        val err = container.downloadSubmitter.submit(container.openApi, req.url)
+        // 剪贴板一次可能识别多条。提交器接受换行分隔、并逐条返回结果；115 一次最多 115 条，
+        // 超了就分批，错误合并展示（其中已含"部分链接提交失败"的逐条原因）。
+        val urls = req.urls.distinct()
+        var submitError: String? = null
+        for (chunk in urls.chunked(115)) {
+            val e = container.downloadSubmitter.submit(container.openApi, chunk.joinToString("\n"))
+            if (e != null) submitError = if (submitError == null) e else "$submitError；$e"
+        }
+        val err = submitError
         submittingDownload = false
         if (err == null) {
             // 记录云离线操作（URL 只留前 40 字符做摘要，磁力/直链都够辨认）
+            val summary = if (urls.size == 1) {
+                if (req.url.length > 40) req.url.take(40) + "…" else req.url
+            } else "${urls.size} 条链接：${urls.first().take(30)}…"
             scope.launch {
                 container.opLog.log(
                     OpType.OFFLINE,
-                    if (req.url.length > 40) req.url.take(40) + "…" else req.url,
+                    summary,
                     if (req.source == LinkSource.EXTERNAL) "来自外部应用" else "来自剪贴板",
                 )
             }
             // snackbar 是挂起调用（挂住约 4 秒），单独起协程展示，
             // 不拖累后面的页面跳转与"返回原程序"弹窗
             scope.launch {
-                snackbarHostState.showSnackbar(if (auto) "已自动提交云下载任务" else "任务已加入云端离线队列")
+                snackbarHostState.showSnackbar(
+                    when {
+                        urls.size > 1 -> "已提交 ${urls.size} 个云下载任务"
+                        auto -> "已自动提交云下载任务"
+                        else -> "任务已加入云端离线队列"
+                    },
+                )
             }
             if (gotoOffline) {
                 // 手机模式下云下载页收进了传输中心（内嵌分页），带 tab 参数直达云下载分页；
@@ -858,6 +990,7 @@ private fun MainScaffold(container: AppContainer, widthClass: WindowWidthSizeCla
                     // 请求已存进 sheetRequest，这里可以放心消费掉待处理槽位。
                     else -> {
                         sheetRequest = req
+                        sheetStayHere = routeIs(backStack?.destination?.route, MEDIA_ROUTE)
                         container.downloadLinks.consume()
                     }
                 }
@@ -866,10 +999,14 @@ private fun MainScaffold(container: AppContainer, widthClass: WindowWidthSizeCla
     }
 
     Scaffold(
+        containerColor = Color.Transparent,
         // 暗色水波画在 Scaffold 全部内容（含导航栏/底栏）之上：drawWithContent 先画
         // 原内容再补一个圆，波面状态变化只触发重绘、不触发重组；尺寸顺手量给波循环
         modifier = Modifier
             .fillMaxSize()
+            .then(
+                if (overlayBackdrop) Modifier.background(overlayBg).liquidBackdrop() else Modifier,
+            )
             // 预览浮层（图片画廊/文本预览）进场时从点击位置放大 —— 在根部以 Initial pass
             // 只观察不消费地记下每次按压点，对子组件手势零影响
             .observeLastTapPoint()
@@ -900,17 +1037,33 @@ private fun MainScaffold(container: AppContainer, widthClass: WindowWidthSizeCla
                 else fadeIn(tween(250)) + slideInVertically(tween(300)) { it / 2 },
                 exit = ExitTransition.None,
             ) {
-                NavigationBar {
-                    val selected = phoneSelectedTab(currentRoute)
-                    phoneTabs.forEach { dest ->
-                        NavigationBarItem(
-                            selected = selected == dest.route,
-                            onClick = { navigate(dest) },
-                            modifier = Modifier.onGloballyPositioned {
-                                navCenters[dest.route] = it.boundsInRoot().center
-                            },
-                            icon = { BusyDestIcon(dest.icon, dest.label, destBusy(dest.route)) },
-                        )
+                // 手机底部导航：悬浮液态玻璃胶囊
+                val barShape = RoundedCornerShape(16.dp)
+                Box(
+                    Modifier
+                        .fillMaxWidth()
+                        // 与顶栏同宽：顶栏两侧各留 10dp，底栏之前是 16dp，
+                        // 手机上两块玻璃边缘错开一截，看着不齐
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                ) {
+                    NavigationBar(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .liquidGlass(barShape, elevation = 14.dp),
+                        containerColor = Color.Transparent,
+                        tonalElevation = 0.dp,
+                    ) {
+                        val selected = phoneSelectedTab(currentRoute)
+                        phoneTabs.forEach { dest ->
+                            NavigationBarItem(
+                                selected = selected == dest.route,
+                                onClick = { navigate(dest) },
+                                modifier = Modifier.onGloballyPositioned {
+                                    navCenters[dest.route] = it.boundsInRoot().center
+                                },
+                                icon = { BusyDestIcon(dest.icon, dest.label, destBusy(dest.route)) },
+                            )
+                        }
                     }
                 }
             }
@@ -929,16 +1082,21 @@ private fun MainScaffold(container: AppContainer, widthClass: WindowWidthSizeCla
                 else fadeIn(tween(250)) + slideInHorizontally(tween(300)) { -it / 2 } + expandHorizontally(tween(300)),
                 exit = ExitTransition.None,
             ) {
-                // macOS 侧栏：比页面底色低一档的面 + 右侧发丝线。
-                // 壁纸开启时保持透明，让壁纸透上来（主题里其他栏也是这么处理的）
-                val railLine = com.open115.pad.ui.theme.AppColors.Divider
-                val railBg = if (com.open115.pad.ui.theme.LocalWallpaperGlass.current.active) {
-                    Color.Transparent
-                } else {
-                    com.open115.pad.ui.theme.AppColors.GraySoft
-                }
+                // 平板左侧悬浮液态玻璃导航栏（macOS 侧栏的玻璃版本）：
+                // 四周留出缝隙露出背景，圆角面板独立成块
                 Row {
-                NavigationRail(containerColor = railBg) {
+                val railShape = RoundedCornerShape(16.dp)
+                Box(
+                    Modifier
+                        .fillMaxHeight()
+                        .padding(start = 10.dp, top = 10.dp, bottom = 10.dp),
+                ) {
+                NavigationRail(
+                    containerColor = Color.Transparent,
+                    modifier = Modifier
+                        .fillMaxHeight()
+                        .liquidGlass(railShape, elevation = 16.dp),
+                ) {
                     // 整排入口往下挪一点：贴着状态栏冲顶很难看（用户定的），垫一小段空当
                     Spacer(Modifier.height(12.dp))
                     // 常规入口（媒体库不在这里，见下面）
@@ -974,7 +1132,7 @@ private fun MainScaffold(container: AppContainer, widthClass: WindowWidthSizeCla
                             modifier = Modifier
                                 // 底部留出边距：贴到屏幕最下沿时这个圆角色的下半部分会被切掉
                                 .padding(start = 4.dp, end = 4.dp, top = 2.dp, bottom = 14.dp)
-                                .clip(RoundedCornerShape(18.dp))
+                                .clip(RoundedCornerShape(16.dp))
                                 .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.12f))
                                 .onGloballyPositioned {
                                     navCenters[media.route] = it.boundsInRoot().center
@@ -984,7 +1142,7 @@ private fun MainScaffold(container: AppContainer, widthClass: WindowWidthSizeCla
                         )
                     }
                 }
-                Box(Modifier.fillMaxHeight().width(1.dp).background(railLine))
+                }
                 }
             }
             // NavHost 与批量重命名面板同层，面板只盖内容区、不盖导航栏
@@ -1011,6 +1169,7 @@ private fun MainScaffold(container: AppContainer, widthClass: WindowWidthSizeCla
                                 container.pinnedPrefs,
                                 container.dirCache,
                                 container.opLog,
+                                newMarkStore = container.newMarkStore,
                                 // 文件页改名的目录要作废媒体库的扫描状态（理由见 FilesViewModel 的构造参数）
                                 invalidateMediaDir = { cid ->
                                     container.mediaDatabase.mediaDao().invalidateScanState(cid)
@@ -1036,6 +1195,10 @@ private fun MainScaffold(container: AppContainer, widthClass: WindowWidthSizeCla
                                 videoPreviews = container.videoPreviews,
                                 // 搜索历史（搜索框下方 chips）
                                 searchHistory = container.searchHistory,
+                                // 广告垃圾文件：标记 + 浏览目录时自动清理
+                                garbageSweeper = container.garbageSweeper,
+                                // 替换时拉 nfo 原文用的网络客户端（见 FilesViewModel 构造参数）
+                                okHttp = container.okHttpClient,
                             )
                         })
                         FilesScreen(
@@ -1043,8 +1206,16 @@ private fun MainScaffold(container: AppContainer, widthClass: WindowWidthSizeCla
                             expanded,
                             snackbarHostState,
                             onPlayVideo,
+                            onStripZoom = { stripZoom = it },
                             onPlayMusic = onPlayMusic,
-                            onOpenGallery = { items, idx, path -> imageGallery = Triple(items, idx, path) },
+                            onOpenGallery = { items, idx, path, origin ->
+                                imageGallery = com.open115.pad.ui.components.GalleryRequest(
+                                    items = items,
+                                    index = idx,
+                                    sourcePath = path,
+                                    originBounds = origin,
+                                )
+                            },
                             onPreviewText = { item -> textPreview = item },
                             onBatchRename = { batchRename = it },
                             onFindDuplicates = { dupRequest = it },
@@ -1081,7 +1252,10 @@ private fun MainScaffold(container: AppContainer, widthClass: WindowWidthSizeCla
                                 color = androidx.compose.material3.MaterialTheme.colorScheme.background,
                                 modifier = Modifier.fillMaxSize(),
                             ) {
-                                com.open115.pad.ui.media.MediaLibraryScreen(container.openApi)
+                                com.open115.pad.ui.media.MediaLibraryScreen(
+                                    container.openApi,
+                                    onHomeReady = { mediaHomeReady = true },
+                                )
                             }
                         }
                     }
@@ -1137,7 +1311,7 @@ private fun MainScaffold(container: AppContainer, widthClass: WindowWidthSizeCla
                 composable("settings") {
                     SettingsScreen(container)
                 }
-                // 手机模式的「更多」收纳页：低频功能入口（过滤规则/重命名，以后新增也进这里）。
+                // 手机模式的「更多」收纳页：低频功能入口（文件规则/重命名，以后新增也进这里）。
                 // 从这里点进去是普通压栈（不 popUpTo），返回键回到「更多」而不是文件页
                 composable("more") {
                     com.open115.pad.ui.more.MoreScreen(
@@ -1163,6 +1337,7 @@ private fun MainScaffold(container: AppContainer, widthClass: WindowWidthSizeCla
                     BatchRenamePanel(
                         request = req,
                         queue = container.renameQueue,
+                        presets = container.renamePresets,
                         scope = scope,
                         aiClient = container.aiQueryClient,
                         aiTemplates = com.open115.pad.data.media.scrape.AiPromptTemplates.all(aiCustom),
@@ -1207,12 +1382,31 @@ private fun MainScaffold(container: AppContainer, widthClass: WindowWidthSizeCla
                     )
                 }
 
-                // 批量生成视频预览图面板：同一层，只读（抓帧落本机缓存，不动云端）
+                // 批量生成视频预览图面板：同一层，只读（抓帧落本机缓存，不动云端）。
+                // 预览条双击某帧可以试播：单条起播（不带连播队列），目录信息照记操作记录；
+                // 单击放大走根层级的 stripZoom 浮层，「从此处播放」还是这条试播链
                 FadePresence(previewRequest) { req ->
                     PreviewPanel(
                         request = req,
                         builder = container.previewBuilder,
                         store = container.videoPreviews,
+                        onPlay = { item, startMs ->
+                            val pc = item.pc
+                            if (!pc.isNullOrBlank()) {
+                                scope.launch {
+                                    container.opLog.log(OpType.VIDEO_PLAY, item.fn, "预览结果面板试播", req.cid, req.path)
+                                }
+                                context.startActivity(
+                                    PlayerActivity.intent(
+                                        context, pc, item.fn,
+                                        listOf(PlaylistEntry(pc, item.fn, item.fid)), 0,
+                                        startMs = startMs,
+                                        opLogCid = req.cid, opLogPath = req.path, sourceCid = req.cid,
+                                    )
+                                )
+                            }
+                        },
+                        onStripZoom = { stripZoom = it },
                         onDismiss = { previewRequest = null },
                     )
                 }
@@ -1220,17 +1414,17 @@ private fun MainScaffold(container: AppContainer, widthClass: WindowWidthSizeCla
         }
     }
 
-    // 大图画廊：根层级全屏遮罩（Dialog 会被侧栏宽度内缩，盖不住左侧导航）
-    imageGallery?.let { (items, idx, path) ->
-        PreviewZoomHost(onDismissed = { imageGallery = null }) { requestClose ->
-            ImageGalleryDialog(
-                items = items,
-                initialIndex = idx,
-                resolver = container.imageUrlResolver,
-                onDismiss = requestClose,
-                sourcePath = path,
-            )
-        }
+    // 大图画廊：根层级全屏遮罩（Dialog 会被侧栏宽度内缩，盖不住左侧导航）。
+    // 进出场自带"图片飞行"（视频预览浮层同款，锚定被点的那格瓦片），不用 PreviewZoomHost 的整屏缩放
+    imageGallery?.let { req ->
+        ImageGalleryDialog(
+            items = req.items,
+            initialIndex = req.index,
+            resolver = container.imageUrlResolver,
+            onDismiss = { imageGallery = null },
+            sourcePath = req.sourcePath,
+            originBounds = req.originBounds,
+        )
     }
 
     // 文本预览：同一套根层级全屏遮罩；缺提取码的文件直接提示并关闭
@@ -1259,21 +1453,47 @@ private fun MainScaffold(container: AppContainer, widthClass: WindowWidthSizeCla
         }
     }
 
+    // 预览条帧放大：与画廊/文本预览同一套根层级全屏遮罩（Dialog 上下漏系统栏的缝、
+    // 也盖不住左侧导航——见画廊那行注释）；进出场自带（海报→详情同款的"图片飞行"，
+    // 锚定被点的那格帧），不用 PreviewZoomHost 的整屏缩放
+    stripZoom?.let { req ->
+        com.open115.pad.ui.components.StripZoomOverlay(
+            request = req,
+            store = container.videoPreviews,
+            grabber = container.videoFrames,
+            onDismiss = { stripZoom = null },
+        )
+    }
+
+    // 视频播放启动/退场：与画廊同款的「从瓦片起飞 / 飞回瓦片」飞行幕。
+    // 播放器窗口不配动画（见 PlayerActivity 的 tile_transition），由这层幕接住两端；
+    // 必须排在根层级最后（压在画廊/帧浮层之上），否则点播放后飞行动画会被别的浮层盖住。
+    videoFlight?.let { flight ->
+        VideoPlayFlightOverlay(
+            flight = flight,
+            onFinished = { videoFlight = null },
+        )
+    }
+
     // 剪贴板链接的二次确认抽屉（外部唤起与静默模式都不经过这里）
+    // 在媒体库触发的提交完不跳转，留在媒体库；其他页面仍跳到云下载页看结果
     sheetRequest?.let { req ->
         DownloadLinkSheet(
             request = req,
             submitting = submittingDownload,
             onSubmit = {
                 scope.launch {
-                    submitDownload(req, auto = false, gotoOffline = true)
+                    // 在媒体库触发的：提交完留在原页，不跳云下载（静默模式本来就不跳）
+                    submitDownload(req, auto = false, gotoOffline = !sheetStayHere)
                     sheetRequest = null
+                    sheetStayHere = false
                 }
             },
             onDismiss = {
                 // 用户忽略：待处理槽位在转交抽屉时就已消费，这里只收起抽屉。
                 // 内容指纹已落盘，同一段剪贴板不会再次打扰。
                 sheetRequest = null
+                sheetStayHere = false
             },
         )
     }
@@ -1341,6 +1561,18 @@ private data class ReturnAsk(val error: String?)
  * 波色与媒体库页面底色相同，淡出阶段就溶进页面里，看不出切换接缝。
  */
 private val MediaWaveDark = Color(0xFF1C1C23)
+
+/**
+ * 进水波时首页预取最多多等多久（水波扩散完之后的额外上限，毫秒）。
+ * 预取在扩散的 420ms 里并行跑，一般不用等；库多/设备慢时到点就放它去页面自己查。
+ */
+private const val MEDIA_PREFETCH_WAIT_MS = 400L
+
+/**
+ * 水波盖满之后，等媒体库首页首屏真正落定再淡出的上限（毫秒）。
+ * 正常情况下首页在 1~3 帧内回调 onHomeReady + 180ms 解码余量；只有页面异常才走到这个上限。
+ */
+private const val MEDIA_HOME_WAIT_MS = 900L
 
 /** 从 Compose 的 context 一路解到宿主 Activity（moveTaskToBack 需要） */
 private fun Context.findHostActivity(): Activity? {

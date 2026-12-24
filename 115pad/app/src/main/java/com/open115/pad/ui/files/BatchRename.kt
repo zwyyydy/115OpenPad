@@ -1,6 +1,8 @@
 package com.open115.pad.ui.files
 
 import com.open115.pad.data.FileItem
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.Transient
 
 /**
  * 批量重命名的**纯逻辑**：算名字、判合法，不碰网络也不碰 UI。
@@ -76,6 +78,7 @@ enum class InsertKind(val label: String) {
  * [find] 一物两用：字面量方式下是「查找的内容」，字符类方式下是「某字符」。
  * 界面上也确实是同一个输入框（截图里「查找」带下拉），没必要拆成两个字段。
  */
+@Serializable
 data class RenameRule(
     val pattern: FindPattern = FindPattern.TEXT,
     val find: String = "",
@@ -87,6 +90,7 @@ data class RenameRule(
 )
 
 /** 序号的生成参数 */
+@Serializable
 data class NumberConfig(
     val start: Int = 1,
     val kind: NumberKind = NumberKind.ARABIC,
@@ -96,6 +100,13 @@ data class NumberConfig(
     val suffix: String = "",
 )
 
+/**
+ * 整套重命名配置。
+ *
+ * 标 [Serializable] 是为了「存成规则」——规则库整表 JSON 落 DataStore（见 `data/RenamePresets.kt`）。
+ * 里面全是纯值类型，没有 Android/Compose 依赖，序列化不会牵出别的东西。
+ */
+@Serializable
 data class RenameConfig(
     val mode: RenameMode = RenameMode.FIND_REPLACE,
     /** 「替换文件扩展名」：默认关，运算只在主体名上做、扩展名原样保留 */
@@ -112,9 +123,46 @@ data class RenameConfig(
      *
      * 用 map 而不是按行下标的 List：面板里删掉一行会让后面的下标整体前移，
      * List 很容易把 A 的名字错安到 B 上；按 fid 存就没这个问题。
+     *
+     * @Transient：这是"这一批文件"的逐条数据，不该跟着规则存下来 ——
+     * 套用规则时也不该把上次那批文件名安到新文件上（见 BatchRenamePanel 的 applyPreset）。
      */
+    @Transient
     val manualByFid: Map<String, String> = emptyMap(),
 )
+
+/**
+ * 一行摘要：给规则列表和「已套用」提示用。
+ *
+ * 刻意只说**用户当初填了什么**（替换什么、插在哪），不描述算法 ——
+ * 规则的辨识度来自参数，而不是模式名。太长由调用方 maxLines 截断。
+ */
+fun RenameConfig.brief(): String = when (mode) {
+    RenameMode.FIND_REPLACE -> buildString {
+        if (rules.isEmpty()) {
+            append("查找替换")
+        } else {
+            append(rules.joinToString("；") { r ->
+                when {
+                    r.pattern == FindPattern.TEXT && r.find.isNotEmpty() -> "替换「${r.find}」→「${r.replaceWith}」"
+                    r.pattern == FindPattern.TEXT -> "查找替换（未填）"
+                    else -> "${r.pattern.label} →「${r.replaceWith}」"
+                }
+            })
+        }
+        if (includeExt) append(" · 含扩展名")
+    }
+
+    RenameMode.INSERT -> when (insertKind) {
+        InsertKind.TEXT -> "在${insertPos.label}插入「$insertText」"
+        InsertKind.NUMBER -> "在${insertPos.label}插入序号"
+        InsertKind.FILE_INFO -> "在${insertPos.label}插入原文件名"
+    }
+
+    RenameMode.AUTO_NUMBER -> "自动编号：${formatNumber(number.start, number.kind, number.pad)} 起"
+    RenameMode.MANUAL -> "手动编辑（逐条填名）"
+    RenameMode.AI -> "AI 重命名"
+}
 
 /** 预览的一行 */
 data class RenamePreview(
@@ -204,6 +252,17 @@ fun splitExt(name: String): Pair<String, String> {
     val dot = name.lastIndexOf('.')
     if (dot <= 0 || dot == name.length - 1) return name to ""
     return name.substring(0, dot) to name.substring(dot)
+}
+
+/**
+ * 单条重命名输入框里只编辑主体名（后缀被隐去、由 [splitExt] 原样拼回）：
+ * 因为 115 重命名接口改不了后缀，与其让用户改完发现没生效，不如把后缀作为固定尾巴。
+ * 用户若把带原后缀的完整文件名粘进输入框，不重复追加。
+ */
+fun withFixedExt(input: String, ext: String): String {
+    if (ext.isEmpty()) return input
+    val (_, typedExt) = splitExt(input)
+    return if (typedExt.equals(ext, ignoreCase = true)) input else input + ext
 }
 
 /** 序号文本 = 前面字符 + 序号 + 后面字符 */

@@ -81,6 +81,8 @@ class MetadataScraper(
     private val scanner: MediaScanner,
     /** 第三方 HTTP（下载海报/缩略图）。必须是**不带 115 鉴权**的独立 client（见 App115 的注释） */
     private val http: OkHttpClient,
+    /** 115 专用 HTTP（直连、带 UA/鉴权）：读 nfo 原文用——绝不能走第三方 client 的刮削代理 */
+    private val okHttp: OkHttpClient,
     /** 当前配置出来的源；没配（没填 key）时返回 null */
     private val source: () -> MetadataSource?,
     /** 剧照张数上限（设置 → 实验室；0 = 不限制，源给多少存多少）。写回时现读 */
@@ -641,7 +643,8 @@ class MetadataScraper(
 
     /**
      * 手动编辑写回本体：现有 nfo 存在时先读出来，做 [NfoMerger.replaceManaged]（表单字段整体替换、
-     * 其余标签保留）；读不到/解析失败就报错中止，绝不拿表单去冲掉原文件。
+     * 其余标签保留）。**原 nfo 解析失败（畸形 nfo）时按表单内容整份替换**——用户明确点了保存，
+     * 报错中止只会让这类片永远改不了；旧文件先进回收站可还原。读不到原文（网络类）仍中止。
      */
     private suspend fun writeManual(
         plan: ScrapePlan,
@@ -663,10 +666,20 @@ class MetadataScraper(
         onStep("正在写入 nfo…")
         val incoming = NfoWriter.build(meta)
         if (existingNfo != null) {
-            val existingText = existingNfo.pc?.takeIf { it.isNotBlank() }?.let { downloadNfoText(it) }
-                ?: error("读不到现有 nfo，已取消写入（避免丢失原有字段）")
-            val merged = NfoMerger.replaceManaged(existingText, incoming)
-                ?: error("现有 nfo 无法解析，已取消写入（避免丢失原有字段）")
+            val pc = existingNfo.pc?.takeIf { it.isNotBlank() }
+                ?: error("现有 nfo 缺少 pick_code，读不到原文；重扫该库后再试")
+            val existingText = downloadNfoText(pc)
+            // ★ 原 nfo 解析失败（畸形 nfo，实测 abc-123 这类标签错配）**不再中止**手动编辑：
+            //   用户在表单里明确点了保存，表单内容就是他们要写的元数据；旧文件反正先进回收站
+            //   （可还原），报错中止只会让这类片永远改不了 —— 表现就是"手动编辑必失败"。
+            //   整份替换 = 表单字段 + NfoWriter 完整结构；表单之外的字段（fileinfo/厂商自定义标签）
+            //   会丢，旧文件在回收站里还能找回。读不到原文（网络类）仍然中止——盲写不安全。
+            val merged = NfoMerger.replaceManaged(existingText, incoming) ?: incoming.also {
+                com.open115.pad.util.AppLog.w(
+                    TAG,
+                    "现有 nfo 解析失败，按表单内容整份替换（旧文件在回收站可还原）：${existingNfo.fn}",
+                )
+            }
             // 同名上传会生成「（1）」：替换前先回收旧文件（进回收站，可还原）
             existingNfo.fid?.takeIf { it.isNotBlank() }?.let { fid ->
                 runCatching { api.deleteFiles(fid, dirCid) }
@@ -688,7 +701,9 @@ class MetadataScraper(
         dao.invalidateScanState(dirCid)
         val match = libraryForPath(dirPath, dao.libraries().first())
         if (match != null) {
-            scanner.enqueueTargeted(match.library, listOf(dirCid to match.path), withSideArt = false)
+            // silent：刮削/手编收尾的定向重扫是"顺手扫的"（同影片迁移重扫）——
+            // 弹"扫描完成·没有新增影片"纯属误导（用户报的），扫描记录也不该留这种噪音行
+            scanner.enqueueTargeted(match.library, listOf(dirCid to match.path), withSideArt = false, silent = true)
             withTimeoutOrNull(AWAIT_SCAN_TIMEOUT_MS) {
                 scanner.pending.first { q -> q.none { it.libraryId == match.library.id && it.noRecurse } }
                 scanner.progress.first { !it.running }
@@ -826,12 +841,30 @@ class MetadataScraper(
     private val thumbHttp: OkHttpClient by lazy { http.newBuilder().callTimeout(15, TimeUnit.SECONDS).build() }
 
     /**
-     * 下载现有 nfo 文本（补充模式合并用）：pick_code → downUrl 直链 → 字节。
+     * 下载现有 nfo 文本（手动编辑合并用）：pick_code → downUrl 直链 → 字节。
+     *
+     * ★ 必须走 **115 专用 client（[okHttp]，直连）**：115 直链是**国内 CDN** 且绑 UA，
+     * 2026-11-20 实测踩坑——首版走 [fetchBytes]（第三方 client），而第三方 client 的代理
+     * 选择器把一切非内网 host 推给「刮削代理」：115 CDN 被推去走海外代理，节点一挂就是
+     * "读不到现有 nfo"（pad 配了代理必现、模拟器没配代理不复现——就是这么错过的）。
+     * 失败改为抛出**带原因**的错误：用户能看到是解析直链挂了还是下载挂了，不再笼统一句。
      * 必须剥掉 UTF-8 BOM：BOM 留在 `<?xml` 前面是非法 XML，解析器第一步就抛。
      */
-    private suspend fun downloadNfoText(pickCode: String): String? {
-        val url = resolvePickCodeUrl(pickCode) ?: return null
-        return fetchBytes(url)?.toString(Charsets.UTF_8)?.removePrefix("\uFEFF")
+    private suspend fun downloadNfoText(pickCode: String): String {
+        val url = resolvePickCodeUrl(pickCode)
+            ?: error("nfo 直链解析失败（接口被拒或频控），稍后再试")
+        return withContext(Dispatchers.IO) {
+            runCatching {
+                okHttp.newCall(Request.Builder().url(url).build()).execute().use { resp ->
+                    if (!resp.isSuccessful) error("nfo 下载失败（HTTP ${resp.code}）")
+                    val body = resp.body ?: error("nfo 下载失败：响应为空（HTTP ${resp.code}）")
+                    body.bytes().toString(Charsets.UTF_8).removePrefix("\uFEFF")
+                }
+            }.getOrElse { e ->
+                if (e is IllegalStateException) throw e
+                error("nfo 下载失败：${e.message ?: "网络错误"}")
+            }
+        }
     }
 
     /** pickCode → 直链（与 MediaScanner 同一套解析：url 可能是字符串，也可能是 {url: …} 对象） */
@@ -1139,8 +1172,9 @@ class MetadataScraper(
                     add(movedFromCid!! to oldPath)
                 }
             }
-            // 传了剧照必须带 withSideArt：定向任务不递归，不带它 extrafanart 永远收不进库
-            scanner.enqueueTargeted(match.library, dirs, withSideArt = wroteStills > 0)
+            // 传了剧照必须带 withSideArt：定向任务不递归，不带它 extrafanart 永远收不进库。
+            // silent：同 writeManual —— 收尾重扫不弹"扫描完成·没有新增影片"，也不落扫描记录
+            scanner.enqueueTargeted(match.library, dirs, withSideArt = wroteStills > 0, silent = true)
             if (awaitRescan) {
                 withTimeoutOrNull(AWAIT_SCAN_TIMEOUT_MS) {
                     scanner.pending.first { q -> q.none { it.libraryId == match.library.id && it.noRecurse } }

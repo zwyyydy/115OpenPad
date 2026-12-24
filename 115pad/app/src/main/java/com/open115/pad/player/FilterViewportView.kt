@@ -1,9 +1,11 @@
 package com.open115.pad.player
 
 import android.content.Context
+import android.graphics.BitmapFactory
 import android.graphics.SurfaceTexture
 import android.opengl.GLES11Ext
 import android.opengl.GLES20
+import android.opengl.GLUtils
 import android.opengl.GLSurfaceView
 import android.os.Handler
 import android.os.Looper
@@ -62,6 +64,7 @@ internal class FilterViewportView(context: Context) : GLSurfaceView(context) {
     init {
         setEGLContextClientVersion(2)
         renderer = FilterRenderer(
+            context = context,
             requestRender = { requestRender() },
             onSurface = { surface ->
                 post {
@@ -115,6 +118,7 @@ internal class FilterViewportView(context: Context) : GLSurfaceView(context) {
     }
 
     private class FilterRenderer(
+        private val context: Context,
         private val requestRender: () -> Unit,
         private val onSurface: (Surface) -> Unit,
         private val onFailed: (Throwable) -> Unit,
@@ -166,7 +170,14 @@ internal class FilterViewportView(context: Context) : GLSurfaceView(context) {
         private var uGamma = 0
         private var uFade = 0
         private var uMono = 0
+        private var uWhiten = 0
         private var uSplit = 0
+        private var uLutTexture = 0
+        private var uLutEnabled = 0
+
+        /** 当前已上传到 GL 的 LUT；与 params.lutName 不一致时在 draw 里换纹理 */
+        private var loadedLutName: String? = null
+        private var lutTexId = 0
 
         override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
             releaseSurface()
@@ -228,8 +239,14 @@ internal class FilterViewportView(context: Context) : GLSurfaceView(context) {
             uGamma = GLES20.glGetUniformLocation(program, "uGamma")
             uFade = GLES20.glGetUniformLocation(program, "uFade")
             uMono = GLES20.glGetUniformLocation(program, "uMono")
+            uWhiten = GLES20.glGetUniformLocation(program, "uWhiten")
             uSplit = GLES20.glGetUniformLocation(program, "uSplit")
+            uLutTexture = GLES20.glGetUniformLocation(program, "uLutTexture")
+            uLutEnabled = GLES20.glGetUniformLocation(program, "uLutEnabled")
             aPos = GLES20.glGetAttribLocation(program, "aPos")
+            // GL 上下文重建后旧纹理号失效，强制下一帧重新上传
+            loadedLutName = null
+            lutTexId = 0
 
             val bb = ByteBuffer.allocateDirect(QUAD.size * 4)
                 .order(ByteOrder.nativeOrder()).asFloatBuffer()
@@ -269,6 +286,13 @@ internal class FilterViewportView(context: Context) : GLSurfaceView(context) {
             GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, texId)
             GLES20.glUniformMatrix4fv(uTexMatrix, 1, false, texMatrix, 0)
 
+            // LUT 纹理在 GL 线程按需换；参数里没 LUT 时绑 0，shader 直接跳过采样
+            if (p.lutName != loadedLutName) loadLut(p.lutName)
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, lutTexId)
+            GLES20.glUniform1i(uLutTexture, 1)
+            GLES20.glUniform1f(uLutEnabled, if (lutTexId != 0) 1f else 0f)
+
             // 磨皮取样步长：偏移是加在 vUv（屏幕空间）上的，而旋转 90/270 后屏幕上的
             // 横竖与画面的横竖对调，步长分量也要跟着换 —— 不换的话模糊会被沿一个方向拉长。
             // 帧尺寸未知时按 1080p 给（只看磨皮强弱的观感，不影响画面位置）
@@ -293,6 +317,7 @@ internal class FilterViewportView(context: Context) : GLSurfaceView(context) {
             GLES20.glUniform1f(uGamma, p.gamma)
             GLES20.glUniform1f(uFade, p.fade)
             GLES20.glUniform1f(uMono, p.mono)
+            GLES20.glUniform1f(uWhiten, p.whiten)
             GLES20.glUniform1f(uSplit, split)
 
             val q = quadBuf
@@ -301,6 +326,48 @@ internal class FilterViewportView(context: Context) : GLSurfaceView(context) {
                 GLES20.glVertexAttribPointer(aPos, 2, GLES20.GL_FLOAT, false, 0, q)
                 GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
                 GLES20.glDisableVertexAttribArray(aPos)
+            }
+        }
+
+        /**
+         * 把 assets/luts/<name>.png 上传成 2D 纹理。LUT 很小（512x64），
+         * 切预设时才读一次，不占每帧开销；加载失败就退回无 LUT，画面不至于黑掉。
+         */
+        private fun loadLut(name: String?) {
+            if (lutTexId != 0) {
+                GLES20.glDeleteTextures(1, intArrayOf(lutTexId), 0)
+                lutTexId = 0
+            }
+            loadedLutName = name
+            if (name == null) return
+            runCatching {
+                val bmp = context.assets.open("luts/$name.png").use {
+                    BitmapFactory.decodeStream(it)
+                } ?: error("LUT 图片解码失败: $name")
+                val ids = IntArray(1)
+                GLES20.glGenTextures(1, ids, 0)
+                lutTexId = ids[0]
+                GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, lutTexId)
+                GLES20.glTexParameteri(
+                    GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR,
+                )
+                GLES20.glTexParameteri(
+                    GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR,
+                )
+                GLES20.glTexParameteri(
+                    GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE,
+                )
+                GLES20.glTexParameteri(
+                    GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE,
+                )
+                GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, bmp, 0)
+                bmp.recycle()
+            }.onFailure { e ->
+                Log.w(TAG, "LUT 加载失败：${e.message}")
+                if (lutTexId != 0) {
+                    GLES20.glDeleteTextures(1, intArrayOf(lutTexId), 0)
+                    lutTexId = 0
+                }
             }
         }
 
@@ -313,6 +380,11 @@ internal class FilterViewportView(context: Context) : GLSurfaceView(context) {
                 GLES20.glDeleteTextures(1, intArrayOf(texId), 0)
                 texId = 0
             }
+            if (lutTexId != 0) {
+                GLES20.glDeleteTextures(1, intArrayOf(lutTexId), 0)
+                lutTexId = 0
+            }
+            loadedLutName = null
         }
 
         private fun buildProgram(vs: String, fs: String): Int {
@@ -364,8 +436,8 @@ internal class FilterViewportView(context: Context) : GLSurfaceView(context) {
 
         /**
          * 调色着色器：移植自参考项目 dkfilter，只加了"画面旋转"与取样步长两处。
-         * 处理顺序：磨皮 → 亮度 → 对比度 → 饱和度 → 色温/色调 → 分离色调 → gamma
-         *          → 褪色 → 单色 → 暗角
+         * 处理顺序：磨皮（保边+高频回加）→ 美白 → 亮度 → 对比度 → 饱和度
+         *          → 色温/色调 → 分离色调 → gamma → 褪色 → 单色 → LUT → 暗角
          */
         private val FRAGMENT_SRC = """
             #extension GL_OES_EGL_image_external : require
@@ -388,9 +460,13 @@ internal class FilterViewportView(context: Context) : GLSurfaceView(context) {
             uniform float uGamma;
             uniform float uFade;
             uniform float uMono;
+            uniform float uWhiten;
             // 对比分屏：≤0 = 关；0..1 = 分屏线位置（线左原图、线右滤镜），
             // 线本身画一条细白竖线，两个"版本"中间那条就是它。
             uniform float uSplit;
+            // LUT：512x64 条带，8 个 64x64 蓝层切片横向排开
+            uniform sampler2D uLutTexture;
+            uniform float uLutEnabled;
 
             float luma(vec3 c) { return dot(c, vec3(0.299, 0.587, 0.114)); }
 
@@ -415,14 +491,32 @@ internal class FilterViewportView(context: Context) : GLSurfaceView(context) {
                 return texture2D(sTexture, t.xy / t.w).rgb;
             }
 
+            // 取某一蓝色切片：tile 内 x=红 0..63、y=绿 0..63。
+            // 采样点落在像素中心，GL_LINEAR 只在同一个 tile 内插值，不会串到隔壁蓝层。
+            vec3 sampleLutSlice(vec2 rg, float bi) {
+                float px = bi * 64.0 + clamp(rg.x, 0.0, 1.0) * 63.0;
+                float py = clamp(rg.y, 0.0, 1.0) * 63.0;
+                return texture2D(uLutTexture, vec2((px + 0.5) / 512.0, (py + 0.5) / 64.0)).rgb;
+            }
+
+            // 相邻两个蓝层之间线性插值，避免 8 级蓝阶产生色带
+            vec3 applyLut(vec3 c) {
+                float b = clamp(c.b, 0.0, 1.0) * 7.0;
+                float b0 = floor(b);
+                float b1 = min(b0 + 1.0, 7.0);
+                return mix(sampleLutSlice(c.rg, b0), sampleLutSlice(c.rg, b1), b - b0);
+            }
+
             void main() {
                 // 原图留一份：分屏对比的"另一边"直接用它，不用再算一遍
                 vec3 orig = sampleAt(vUv);
                 vec3 c = orig;
 
-                // ---- 磨皮：3x3 模糊，用局部亮度差做边缘保护 ----
+                // ---- 磨皮：参考 GPUPixel BeautyFaceFilter 的思路 ----
+                // 大半径模糊 + 按局部亮度差降权（保边），再把"原图 - 模糊"的高频细节
+                // 加回去一部分。比单纯 mix 到模糊图更不容易糊成一片，也不需要人脸关键点。
                 if (uSmooth > 0.001) {
-                    vec2 t = uTexelSize * 1.6;
+                    vec2 t = uTexelSize * 3.0;
                     vec3 b = c * 0.25;
                     b += sampleAt(vUv + vec2( t.x,  t.y)) * 0.125;
                     b += sampleAt(vUv + vec2(-t.x,  t.y)) * 0.125;
@@ -432,8 +526,22 @@ internal class FilterViewportView(context: Context) : GLSurfaceView(context) {
                     b += sampleAt(vUv + vec2(-t.x, 0.0)) * 0.0625;
                     b += sampleAt(vUv + vec2(0.0,  t.y)) * 0.0625;
                     b += sampleAt(vUv + vec2(0.0, -t.y)) * 0.0625;
-                    float edge = clamp(abs(luma(c) - luma(b)) * 6.0, 0.0, 1.0);
-                    c = mix(c, b, uSmooth * (1.0 - edge * 0.75));
+                    float edge = clamp(abs(luma(c) - luma(b)) * 5.0, 0.0, 1.0);
+                    float k = uSmooth * (1.0 - edge * 0.65);
+                    c = mix(c, b, k) + (c - b) * (0.35 * uSmooth);
+                    c = clamp(c, 0.0, 1.0);
+                }
+
+                // ---- 美白：按亮度分区提亮 + 轻微降饱和 ----
+                // 旧公式是 1-pow(1-c,1.15)，拉满对中间调也只有 ~3% 提亮，肉眼几乎看不出。
+                // 现在中间调最多向白色靠 32%，阴影/高光收着，避免死黑死白；再混一点灰度
+                // 把肤色往"透白"推，而不是单纯加曝光。
+                if (uWhiten > 0.001) {
+                    float wl = clamp(luma(c), 0.0, 1.0);
+                    float mid = smoothstep(0.08, 0.30, wl) * (1.0 - smoothstep(0.80, 1.0, wl));
+                    float amt = uWhiten * (0.06 + 0.26 * mid);
+                    c += (1.0 - c) * amt;
+                    c = mix(c, vec3(luma(c)), uWhiten * 0.10 * mid);
                 }
 
                 // ---- 基础影调 ----
@@ -462,6 +570,9 @@ internal class FilterViewportView(context: Context) : GLSurfaceView(context) {
 
                 // ---- 单色 ----
                 c = mix(c, vec3(luma(c)), uMono);
+
+                // ---- LUT：最后一层颜色映射（暗角是几何效果，放在它后面）----
+                if (uLutEnabled > 0.5) c = applyLut(c);
 
                 // ---- 暗角 ----
                 if (uVignette > 0.001) {

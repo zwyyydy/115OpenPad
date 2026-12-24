@@ -32,12 +32,15 @@ internal class PadTvClient(http: OkHttpClient, private val baseUrl: String) {
     suspend fun play(
         url: String,
         title: String,
-        mime: String,
+        /** null = 不知道类型，让电视端按地址/字节自己嗅探（网页投屏里常见没有扩展名的地址） */
+        mime: String?,
         positionMs: Long,
         ua: String,
         pickCode: String?,
         token: String?,
         subs: List<PadTvSubtitle> = emptyList(),
+        /** 拉流要补的请求头（网页投屏的 Referer/Cookie 等；115 投屏为空） */
+        headers: Map<String, String> = emptyMap(),
     ) {
         val body = padTvJson.encodeToString(
             PadTvPlay.serializer(),
@@ -47,6 +50,7 @@ internal class PadTvClient(http: OkHttpClient, private val baseUrl: String) {
                 mime = mime,
                 positionMs = positionMs,
                 ua = ua,
+                headers = headers,
                 pickCode = pickCode,
                 token = token,
                 subs = subs,

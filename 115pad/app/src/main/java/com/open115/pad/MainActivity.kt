@@ -41,6 +41,7 @@ import com.open115.pad.data.ThemeMode
 import com.open115.pad.ui.AppRoot
 import com.open115.pad.ui.theme.Open115Theme
 import com.open115.pad.ui.theme.WallpaperLayer
+import com.open115.pad.ui.theme.liquidBackdrop
 import com.open115.pad.util.AppLog as Log
 import com.open115.pad.util.LinkParser
 import kotlinx.coroutines.Job
@@ -50,7 +51,7 @@ import kotlinx.coroutines.launch
 /**
  * 单 Activity 壳。除了承载 Compose 界面，还负责两个"外部入口"：
  * 1. 剪贴板识别下载链接（须在窗口获得焦点后读，见 onWindowFocusChanged）
- * 2. 第三方 App 唤起（自定义协议 / magnet / 系统分享），见 consumeDownloadIntent
+ * 2. 第三方 App 唤起（自定义协议 / magnet / ed2k / 系统分享），见 consumeDownloadIntent
  */
 class MainActivity : ComponentActivity() {
 
@@ -75,7 +76,6 @@ class MainActivity : ComponentActivity() {
             val wallpaperBlur by appContainer.appPrefs.wallpaperBlur.collectAsState(initial = 0.3f)
             val glassAlpha by appContainer.appPrefs.glassCardAlpha.collectAsState(initial = 0.78f)
             val glassGapDp by appContainer.appPrefs.glassGapDp.collectAsState(initial = 8)
-            val glassRadiusDp by appContainer.appPrefs.glassRadiusDp.collectAsState(initial = 14)
             val dark = when (themeMode) {
                 ThemeMode.DARK -> true
                 ThemeMode.SYSTEM -> isSystemInDarkTheme()
@@ -83,9 +83,9 @@ class MainActivity : ComponentActivity() {
             }
             // 壁纸只作用于明亮模式（用户设定）；黑暗/媒体库/播放器不受影响
             val wallpaperOn = !dark && wallpaperUri != null
-            Box(Modifier.fillMaxSize().background(Color(0xFFF8FAFC))) {
+            Box(Modifier.fillMaxSize()) {
                 if (wallpaperOn) {
-                    // 壁纸铺在应用最底层：页面底色变半透明透出它，卡片仍不透明
+                    // 壁纸铺在应用最底层：页面底色变半透明透出它
                     WallpaperLayer(
                         uri = wallpaperUri!!,
                         mask = wallpaperMask,
@@ -99,10 +99,16 @@ class MainActivity : ComponentActivity() {
                     wallpaperMask = wallpaperMask,
                     glassCardAlpha = glassAlpha,
                     glassGapDp = glassGapDp,
-                    glassRadiusDp = glassRadiusDp,
                 ) {
-                    val widthClass = calculateWindowSizeClass(this@MainActivity).widthSizeClass
-                    AppRoot(container = appContainer, widthClass = widthClass)
+                    // 没有壁纸时用柔和的极光背景托住液态玻璃，避免半透明卡片落在纯灰底上
+                    Box(
+                        Modifier
+                            .fillMaxSize()
+                            .then(if (wallpaperOn) Modifier else Modifier.liquidBackdrop()),
+                    ) {
+                        val widthClass = calculateWindowSizeClass(this@MainActivity).widthSizeClass
+                        AppRoot(container = appContainer, widthClass = widthClass)
+                    }
                 }
                 // 投屏中的全局浮标（盖在页面上方，只在主界面里出现；播放页自己有遥控界面）
                 CastReturnChip()
@@ -186,6 +192,9 @@ class MainActivity : ComponentActivity() {
         val out = mutableListOf<LinkCandidate>()
         intent.data?.let { data ->
             val scheme = data.scheme?.lowercase()
+            // mypad://play 是已下线的「本机播放」唤起链接（浏览器插件那套已整体删除）。
+            // 别让它掉进下面 `?url=` 的提取分支被当成下载任务提交 —— 直接忽略。
+            if (scheme == SCHEME_PAD && data.host.equals("play", ignoreCase = true)) return emptyList()
             if (scheme == SCHEME_PAD || scheme == SCHEME_PAN) {
                 val param = data.getQueryParameter("url")?.takeIf { it.isNotBlank() }
                     ?: data.getQueryParameter("link")?.takeIf { it.isNotBlank() }
@@ -233,7 +242,7 @@ class MainActivity : ComponentActivity() {
     private fun extraKeyRank(key: String): Int {
         val k = key.lowercase()
         return when {
-            "magnet" in k || "torrent" in k -> 0
+            "magnet" in k || "torrent" in k || "ed2k" in k || "emule" in k -> 0
             "url" in k || "link" in k || "uri" in k || "text" in k -> 1
             else -> 2
         }

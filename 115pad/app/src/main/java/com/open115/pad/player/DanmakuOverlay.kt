@@ -318,11 +318,17 @@ internal class DanmakuRenderView(context: Context) : View(context) {
     }
 }
 
-/** 弹幕覆盖层：画面 Box 内、字幕层之下；播放状态/倍速/观感三参数变化实时跟手 */
+/**
+ * 弹幕覆盖层：画面 Box 内、字幕层之下；播放状态/倍速/观感三参数变化实时跟手
+ *
+ * [startPosMs] 是 **lambda 而不是 Long**：它是"从播放的哪儿开始滚"的锚点，每重组都会被问一次。
+ * 传值就得在组合期读播放进度（每 250ms 变一次 → 弹幕层跟着重组一轮）；传 lambda
+ * 则由这里在 update 里直接问 player，既拿到最新值又不产生 Compose 订阅。
+ */
 @Composable
 internal fun DanmakuOverlay(
     comments: List<DanmuComment>?,
-    startPosMs: Long,
+    startPosMs: () -> Long,
     playing: Boolean,
     speed: Float,
     viewRef: AtomicReference<DanmakuRenderView?>? = null,
@@ -334,13 +340,13 @@ internal fun DanmakuOverlay(
     AndroidView(
         factory = { ctx ->
             DanmakuRenderView(ctx).also { v ->
-                v.setComments(comments, startPosMs)
+                v.setComments(comments, startPosMs())
                 v.configure(spToPx(v, textSizeSp), opacity, scrollFactor)
                 viewRef?.set(v)
             }
         },
         update = { v ->
-            v.setComments(comments, startPosMs)
+            v.setComments(comments, startPosMs())
             v.setPlaying(playing)
             v.setSpeed(speed)
             v.configure(spToPx(v, textSizeSp), opacity, scrollFactor)

@@ -1,5 +1,12 @@
 package com.open115.pad.ui.files
 
+import com.open115.pad.ui.theme.LiquidTopBar
+import com.open115.pad.ui.theme.liquidGlass
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.ui.graphics.Color
+
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.clickable
@@ -30,6 +37,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material.icons.outlined.AutoFixHigh
+import androidx.compose.material.icons.outlined.AccountTree
 import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.Category
 import androidx.compose.material.icons.outlined.Cast
@@ -46,17 +54,20 @@ import androidx.compose.material.icons.outlined.DriveFileMove
 import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.FilterAlt
 import androidx.compose.material.icons.outlined.FolderOpen
+import androidx.compose.material.icons.outlined.FolderZip
 import androidx.compose.material.icons.outlined.FilterList
 import androidx.compose.material.icons.outlined.GridView
 import androidx.compose.material.icons.outlined.MoreVert
 import androidx.compose.material.icons.outlined.NoteAdd
 import androidx.compose.material.icons.outlined.PushPin
 import androidx.compose.material.icons.outlined.Refresh
+import androidx.compose.material.icons.outlined.Report
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Splitscreen
 import androidx.compose.material.icons.outlined.SelectAll
 import androidx.compose.material.icons.outlined.Star
 import androidx.compose.material.icons.outlined.StarBorder
+import androidx.compose.material.icons.outlined.SwapHoriz
 import androidx.compose.material.icons.outlined.Upload
 import androidx.compose.material.icons.outlined.ViewList
 import androidx.compose.material3.Badge
@@ -82,6 +93,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -97,8 +109,10 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.open115.pad.data.FileItem
 import com.open115.pad.data.SearchFilters
+import com.open115.pad.data.isArchiveName
 import com.open115.pad.ui.components.FileGridCard
 import com.open115.pad.ui.components.FileListRow
+import com.open115.pad.ui.components.GalleryScrollRequest
 import com.open115.pad.ui.components.SearchHistoryRow
 import com.open115.pad.ui.components.EmptyState
 import com.open115.pad.ui.components.FileListSkeleton
@@ -116,13 +130,15 @@ import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.runtime.rememberUpdatedState
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * 列表条目的稳定身份：既是 LazyColumn/Grid 的 item key，也是滚动位置记忆的锚。
  * 两处**必须共用这一份表达式** —— 锚点是拿它回查下标的，写法一旦分叉就再也对不上。
+ * （FilesScreen 的分页去重也用它，所以是包内可见而不是文件私有。）
  */
-private fun fileItemKey(item: FileItem): String = (item.fid ?: "") + "#" + item.fn
+internal fun fileItemKey(item: FileItem): String = (item.fid ?: "") + "#" + item.fn
 
 private val sortOptions = listOf(
     "file_name" to "按名称",
@@ -141,6 +157,47 @@ private fun BusyBadge(busy: Boolean, content: @Composable () -> Unit) {
     if (busy) BadgedBox(badge = { Badge() }) { content() } else content()
 }
 
+/**
+ * 「云任务（云解压 / 导出目录树）还在后台跑、但进度弹窗被收起」时，顶栏下方那条细横幅。
+ *
+ * 与「分类整理中」那条同款：云任务挂在 transferScope 上，收起弹窗只是不看它、任务照跑，
+ * 所以必须留一个"还在干"的入口 —— 点这条横幅＝把进度弹窗叫回来。
+ */
+@Composable
+internal fun WebTaskBanner(label: String, onClick: () -> Unit) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable { onClick() }
+            .padding(horizontal = 12.dp, vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(
+            Icons.Outlined.CloudDownload,
+            contentDescription = null,
+            tint = com.open115.pad.ui.theme.AppColors.AccentDeep,
+            modifier = Modifier.size(14.dp),
+        )
+        Text(
+            "$label · 点开查看进度",
+            style = MaterialTheme.typography.labelSmall,
+            color = com.open115.pad.ui.theme.AppColors.TextSecondary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f).padding(start = 6.dp),
+        )
+        Icon(
+            Icons.Outlined.ChevronRight,
+            contentDescription = null,
+            tint = com.open115.pad.ui.theme.AppColors.AccentDeep,
+            modifier = Modifier.size(16.dp),
+        )
+    }
+}
+
+/** 跳转定位时自动翻页找目标的最大页数（每页最多 1150 项，通常一页就命中） */
+private const val HIGHLIGHT_LOCATE_MAX_PAGES = 5
+
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
 fun FilesBrowserPane(    vm: FilesViewModel,
@@ -149,9 +206,15 @@ fun FilesBrowserPane(    vm: FilesViewModel,
     searchMode: Boolean,
     onSearchToggle: () -> Unit,
     onActivate: (FileItem) -> Unit,
+    /** 预览条双击某帧 / 放大浮层「从此处播放」：与 [onActivate] 同一条播放链，只是带起播位置 */
+    onActivateAt: (FileItem, Long) -> Unit = { _, _ -> },
+    /** 预览条单击某帧：把放大浮层的请求上交根层级渲染（同大图画廊，Dialog 铺不进系统栏） */
+    onStripZoom: (com.open115.pad.ui.components.StripZoomRequest) -> Unit = {},
     onMove: () -> Unit,
     onCopy: () -> Unit,
     onDelete: () -> Unit,
+    /** 打开「自动清理规则」管理页（开关 + 规则列表） */
+    onOpenGarbageRules: () -> Unit = {},
     onRename: (FileItem) -> Unit,
     /** 选中 ≥2 项时的批量重命名入口 */
     onBatchRename: () -> Unit,
@@ -167,9 +230,15 @@ fun FilesBrowserPane(    vm: FilesViewModel,
     onScrapeMany: (List<FileItem>) -> Unit,
     /** 投屏：只对**恰好选中一个视频文件**时可点（投屏一次一部片） */
     onCast: (FileItem) -> Unit,
+    /** 视频替换（实验室开关）：选中**一个视频文件**后，把它换进媒体库对应影片的目录 */
+    onReplace: (FileItem) -> Unit = {},
     /** 置顶 / 取消置顶：传入当前选择集里可置顶的文件夹（可能为空） */
     onPin: (List<FileItem>) -> Unit,
     onDownload: () -> Unit,
+    /** 云解压：把多选里的压缩包交给上层（需要网页会话，没连时上层会先弹扫码） */
+    onUnzip: (List<FileItem>) -> Unit = {},
+    /** 导出当前目录的目录树（需要网页会话） */
+    onExportTree: () -> Unit = {},
     onUpload: () -> Unit,
     onUploadFolder: () -> Unit,
     onCreateFolder: () -> Unit,
@@ -186,8 +255,17 @@ fun FilesBrowserPane(    vm: FilesViewModel,
     dupBusy: Boolean = false,
     /** 预览图任务在跑：同上 */
     previewBusy: Boolean = false,
+    /**
+     * 云任务（云解压 / 导出目录树）在后台跑、进度弹窗被收起时的横幅文案（如"云解压：45%"）。
+     * null = 不显示；非 null 时顶栏下方挂一条细横幅，点它把弹窗叫回来。
+     */
+    hiddenWebTask: String? = null,
+    /** 点上面那条横幅：重新显示云任务的进度弹窗 */
+    onShowWebTask: () -> Unit = {},
     /** 列表里是否显示视频预览条（设置 → 界面可关） */
     showVideoStrip: Boolean = true,
+    /** 视频替换的实验室开关：关时多选栏根本没有「替换」键（默认关） */
+    videoReplaceEnabled: Boolean = false,
     /** 双面板模式开关：开=内容区换成左右两栏（类 MT 管理器，跨栏快速移动） */
     dualPaneOn: Boolean = false,
     onToggleDualPane: () -> Unit = {},
@@ -202,6 +280,16 @@ fun FilesBrowserPane(    vm: FilesViewModel,
     onQuickDirDrop: (cid: String, name: String) -> Unit = { _, _ -> },
 ) {
     var sortMenuOpen by remember { mutableStateOf(false) }
+    // 列表/网格滚动状态在这层就建好：顶栏的排序菜单（切换"文件夹优先"后回顶）和
+    // 下方的滚动记忆/恢复都要用（原先只在内容区里声明，顶栏够不着）
+    val listState = rememberLazyListState()
+    val gridState = rememberLazyGridState()
+    val scope = androidx.compose.runtime.rememberCoroutineScope()
+    /** 漏斗的显示规则选择器：无规则目录选一条应用，已有规则可换 */
+    var filterPickerOpen by remember { mutableStateOf(false) }
+    val filterOn by vm.filterOn.collectAsState()
+    val enabledSchemes by vm.enabledSchemes.collectAsState()
+    val dirAssignments by vm.dirAssignments.collectAsState()
 
     // 置顶条目的 fid 集合。搜索模式下不标（那时不重排，标了反而误导）
     val pinnedIds: Set<String> = if (ui.searching) emptySet() else ui.pinnedIds.toSet()
@@ -229,17 +317,19 @@ fun FilesBrowserPane(    vm: FilesViewModel,
                 onClose = onSearchToggle,
             )
         } else {
-            TopAppBar(
+            LiquidTopBar(
                 title = {
                     Column {
                         Text(ui.stack.last().name, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         if (ui.count > 0 && !ui.loading) {
-                            // 过滤开启时带上方案名，让用户知道当前生效的是哪条规则
-                            val suffix = ui.activeFilter?.let { " · ${it.name}" } ?: ""
+                            // 过滤开启时带上方案名，让用户知道当前生效的是哪条显示规则
+                            val suffix = ui.activeFilter?.let { " · 显示规则「${it.name}」" } ?: ""
                             Text(
                                 "${ui.display.size}/${ui.count} 项$suffix",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                             )
                         }
                     }
@@ -264,19 +354,18 @@ fun FilesBrowserPane(    vm: FilesViewModel,
 
                     // 高频按键：过滤 / 搜索 / 排序 / 视图 / 新建（文件夹·文本文件）/ 上传 / 刷新
                     val mainActions: @Composable () -> Unit = {
-                        // 入口 B：高级过滤总开关（漏斗）。
-                        // 有生效方案 → 点击开/关过滤（开启高亮主色）；
-                        // 没有生效方案 → 点击跳转规则配置中心（而不是做成点不动的死按钮）。
-                        val filterOn by vm.filterOn.collectAsState()
+                        // 入口 B：显示规则选择器（漏斗）。
+                        // 有已启用的方案 → 弹选择器：本目录没规则就选一条应用，已有规则就换一条；
+                        // 一条方案都没有 → 跳转规则配置中心（而不是做成点不动的死按钮）。
                         val hasScheme by vm.hasEnabledScheme.collectAsState()
                         IconButton(
                             onClick = {
-                                if (hasScheme) vm.setFilterOn(!filterOn) else onOpenFilterRules()
+                                if (hasScheme) filterPickerOpen = true else onOpenFilterRules()
                             },
                         ) {
                             Icon(
                                 Icons.Outlined.FilterAlt,
-                                contentDescription = if (hasScheme) "高级过滤开关" else "高级过滤：去创建规则",
+                                contentDescription = if (hasScheme) "显示规则：选择本目录规则" else "显示规则：去创建规则",
                                 tint = when {
                                     // 过滤生效中：主色高亮（开关开 + 当前目录解析出了方案）
                                     hasScheme && filterOn && ui.activeFilter != null ->
@@ -295,6 +384,7 @@ fun FilesBrowserPane(    vm: FilesViewModel,
                                 Icon(Icons.Outlined.FilterList, contentDescription = "排序")
                             }
                             DropdownMenu(expanded = sortMenuOpen, onDismissRequest = { sortMenuOpen = false }) {
+                                // 点任意规则只写入当前目录（下级默认继承），不改其他目录。
                                 sortOptions.forEach { (key, label) ->
                                     DropdownMenuItem(
                                         text = { Text(label) },
@@ -315,6 +405,25 @@ fun FilesBrowserPane(    vm: FilesViewModel,
                                     onClick = {
                                         vm.setSort(ui.order, if (ui.asc == 1) 0 else 1)
                                         sortMenuOpen = false
+                                    },
+                                )
+                                HorizontalDivider()
+                                // 文件夹优先：与排序键正交的显示开关（勾选态，点了不关菜单、就地看到变化）。
+                                // 顺序整份变了要回顶：LazyColumn 会按条目 key 把"正看着的那条"钉在原位，
+                                // 新排到前面的条目落在视口上方，不回顶看起来像没生效
+                                DropdownMenuItem(
+                                    text = { Text("文件夹优先") },
+                                    leadingIcon = {
+                                        if (ui.folderFirst) {
+                                            Icon(Icons.Outlined.Check, contentDescription = null)
+                                        }
+                                    },
+                                    onClick = {
+                                        vm.setFolderFirst(!ui.folderFirst)
+                                        scope.launch {
+                                            if (ui.viewMode != 0) gridState.scrollToItem(0)
+                                            else listState.scrollToItem(0)
+                                        }
                                     },
                                 )
                             }
@@ -423,6 +532,24 @@ fun FilesBrowserPane(    vm: FilesViewModel,
                                         onGeneratePreviews()
                                     },
                                 )
+                                DropdownMenuItem(
+                                    text = { Text("导出目录树（当前目录）") },
+                                    leadingIcon = { Icon(Icons.Outlined.AccountTree, contentDescription = null) },
+                                    // 搜索结果不是"当前目录"的内容，导出会让人对不上号
+                                    enabled = !ui.searching,
+                                    onClick = {
+                                        overflowOpen = false
+                                        onExportTree()
+                                    },
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("自动清理规则") },
+                                    leadingIcon = { Icon(Icons.Outlined.Report, contentDescription = null) },
+                                    onClick = {
+                                        overflowOpen = false
+                                        onOpenGarbageRules()
+                                    },
+                                )
                                 HorizontalDivider()
                                 DropdownMenuItem(
                                     text = { Text(if (dualPaneOn) "退出双面板" else "双面板模式") },
@@ -465,6 +592,8 @@ fun FilesBrowserPane(    vm: FilesViewModel,
                     }
                 },
             )
+
+            // 顶栏玻璃自带底部 10dp 呼吸缝，下面直接接进度条/分类胶囊
 
             // 分页加载进度条：下滑自动加载更多页时，可视化"已加载 / 总数"。
             // 全部加载完（items.size == count）后自动消失；
@@ -562,6 +691,9 @@ fun FilesBrowserPane(    vm: FilesViewModel,
                 }
             }
 
+            // 云任务被收起后的细横幅：任务还在跑，这里既报进度也是"把弹窗叫回来"的入口
+            hiddenWebTask?.let { label -> WebTaskBanner(label, onShowWebTask) }
+
             // 分类整理进行中的横幅（与"来自搜索"提示条同款样式）：
             // 扫描阶段报"扫了几个目录、见了几个文件"，移动阶段报"移了几个/共几个"。
             // 任务在应用级跑，这里只是它的一面仪表盘 —— 人切走了再回来，横幅照常挂着
@@ -658,8 +790,6 @@ fun FilesBrowserPane(    vm: FilesViewModel,
         // ② 提升后它始终在组合中，rememberSaveable 的存档才会被登记，配置变更/重创建后可恢复；
         // ③ 另外按目录 cid 分别记住滚动位置：从子目录返回上级、或在目录间跳转时回到原处，
         //    而不是继承上一个目录的偏移——子目录内容短时偏移会被夹到 0，返回上级就成了"回弹到顶部"。
-        val listState = rememberLazyListState()
-        val gridState = rememberLazyGridState()
         // 位置记的是"第一个可见项的**条目 key** + 偏移"，不是下标。
         // 下标会随列表内容与顺序漂：置顶项会浮到最前、搜索结果不重排、改过滤会换一套列表，
         // 而 LazyColumn 自己又按条目 key 锚定（内容整表替换时它把"人眼刚看到的那一条"
@@ -683,15 +813,20 @@ fun FilesBrowserPane(    vm: FilesViewModel,
             return if (i < 0) 0 else i
         }
 
+        /** 这一条是不是本次跳转要指认的目标：优先按 file_id，其次按文件名 */
+        fun isHighlightTarget(item: FileItem): Boolean =
+            (ui.highlightFid != null && item.fid == ui.highlightFid) ||
+                (ui.highlight != null && item.fn == ui.highlight)
+
         /** 条目高亮目标在列表里的下标；没有高亮 / 不在当前列表里 = -1 */
         fun highlightIndex(): Int {
-            val h = ui.highlight ?: return -1
-            return ui.display.indexOfFirst { it.fn == h }
+            if (ui.highlight == null && ui.highlightFid == null) return -1
+            return ui.display.indexOfFirst { isHighlightTarget(it) }
         }
 
-        /** 这一条是不是"从操作记录跳过来要指认的"；是就给出这次请求的序号（当闪烁动画的 key），不是 = null */
+        /** 这一条是不是"从操作记录 / 云下载跳过来要指认的"；是就给出这次请求的序号，不是 = null */
         fun highlightSeqOf(item: FileItem): Long? =
-            ui.highlight?.takeIf { it == item.fn }?.let { ui.highlightSeq }
+            if (isHighlightTarget(item)) ui.highlightSeq else null
 
         // 滚动位置记忆的键 = ui.displayKey（目录 cid；**搜索结果单独一档**，"search:关键词"进键）——
         // 结果列表与来源目录的列表根本不是一回事，共用一份偏移只会互相串位。
@@ -709,7 +844,9 @@ fun FilesBrowserPane(    vm: FilesViewModel,
             // "从操作记录跳过来指认某个文件"且目标在列表里：滚动交给下面那个效果，
             // 这里不恢复旧锚点（两者都想动同一个列表，只会互相打架）；
             // 返回上级的闪烁（scrollToHighlight=false）不在此列，照常恢复位置
-            if (ui.highlight != null && ui.scrollToHighlight && highlightIndex() >= 0) return@LaunchedEffect
+            if ((ui.highlight != null || ui.highlightFid != null) &&
+                ui.scrollToHighlight && highlightIndex() >= 0
+            ) return@LaunchedEffect
             // 只恢复当前显示模式那一份；没有记录（首次进这个目录）就从顶部开始
             val saved = if (ui.viewMode != 0) gridScroll[key] else listScroll[key]
             if (saved == null) return@LaunchedEffect
@@ -737,15 +874,66 @@ fun FilesBrowserPane(    vm: FilesViewModel,
         // 落在屏幕外的高亮等于没加。同一序号只滚一次（用户之后自己翻页/加载更多都不再动列表）；
         // 目标暂时不在当前列表里（还在分页路上）就不标记，等 display 变化后重试。
         var scrolledSeq by remember { mutableStateOf(-1L) }
+
+        // 跳转目标可能在后面的分页里（云下载保存目录 / 操作记录）：自动继续翻页直到找到它。
+        // 上限 HIGHLIGHT_LOCATE_MAX_PAGES 页、出错即停，避免目标已删除/改名时无限请求。
+        var locateLoads by remember(ui.highlightSeq) { mutableIntStateOf(0) }
+        LaunchedEffect(ui.highlightSeq, ui.display, ui.count, ui.loading, ui.loadingMore, ui.error) {
+            if ((ui.highlight == null && ui.highlightFid == null) ||
+                !ui.scrollToHighlight || ui.searching
+            ) return@LaunchedEffect
+            // displayKey 才和 ui.display 同步更新；只比 dataKey 会碰到「items/dataKey 已换目录、
+            // display 还是旧目录」的中间帧，拿旧列表匹配会误判目标已出现
+            if (ui.displayKey != ui.stack.last().cid) return@LaunchedEffect
+            if (highlightIndex() >= 0) return@LaunchedEffect
+            if (ui.loading || ui.loadingMore || ui.error != null) return@LaunchedEffect
+            if (locateLoads >= HIGHLIGHT_LOCATE_MAX_PAGES) return@LaunchedEffect
+            if (ui.items.size >= ui.count) return@LaunchedEffect
+            locateLoads++
+            vm.loadMore()
+        }
+
         LaunchedEffect(ui.highlightSeq, ui.display, ui.scrollToHighlight) {
-            if (ui.highlight == null || !ui.scrollToHighlight || ui.highlightSeq == scrolledSeq) {
+            if ((ui.highlight == null && ui.highlightFid == null) ||
+                !ui.scrollToHighlight || ui.highlightSeq == scrolledSeq ||
+                // displayKey 还是上一个目录（新目录的派生列表尚未到）：此时 display 还是旧目录内容，
+                // 不能拿旧列表去匹配目标（file_id 可能恰好是正在打开的那个目录），更不能记 scrolledSeq
+                ui.searching || ui.displayKey != ui.stack.last().cid
+            ) {
                 return@LaunchedEffect
             }
             val i = highlightIndex()
             if (i < 0) return@LaunchedEffect
-            scrolledSeq = ui.highlightSeq
-            runCatching {
-                if (ui.viewMode != 0) gridState.animateScrollToItem(i) else listState.animateScrollToItem(i)
+            try {
+                // 用瞬间定位而不是 animateScrollToItem：跳转目标可能在几百项之后，动画途中
+                // 列表一旦因缓存刷新/预览图到位而更新，effect 会被取消；取消又被 runCatching
+                // 吞掉、或提前记了 scrolledSeq，结果就是停在半路（滚不到目标）。
+                if (ui.viewMode != 0) gridState.scrollToItem(i) else listState.scrollToItem(i)
+                // 真正定位成功后才记账，防止中途被取消后不再重试
+                scrolledSeq = ui.highlightSeq
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // 列表不在组合中（切到空态等）时这次没滚成；下一次 display 变化会再试
+            }
+        }
+
+        // 【画廊退场联动】瓦片不在屏上时（图片翻出去太多被 LazyList 注销），请列表滚动到
+        // 当前这张：列表跟着退场一起动（背景随退场放亮，滚动全程看得见），瓦片重新进入
+        // 组合登记 bounds 后，退场飞行才有落点；退出后列表也正好停在浏览到的那张上。
+        // ★ 以 ui.display 为 key：闭包里读到的 display 必须是当前数据（state 类实例每帧都换）。
+        LaunchedEffect(ui.display) {
+            snapshotFlow { GalleryScrollRequest.pending }.collect { req ->
+                if (req == null) return@collect
+                val (pc, _) = req
+                val idx = ui.display.indexOfFirst { it.pc == pc }
+                if (idx >= 0) {
+                    runCatching {
+                        if (ui.viewMode != 0) gridState.animateScrollToItem(idx)
+                        else listState.animateScrollToItem(idx)
+                    }
+                }
+                GalleryScrollRequest.consume()
             }
         }
 
@@ -769,7 +957,7 @@ fun FilesBrowserPane(    vm: FilesViewModel,
                 ui.display.isEmpty() && ui.items.isNotEmpty() -> EmptyState(
                     icon = Icons.Outlined.FilterAlt,
                     title = "没有符合「${ui.activeFilter?.name ?: ""}」的文件",
-                    hint = "关掉高级过滤，或到规则里放宽条件",
+                    hint = "关掉显示规则，或到「文件规则」里放宽条件",
                 )
 
                 ui.display.isEmpty() -> if (ui.searching) {
@@ -787,6 +975,8 @@ fun FilesBrowserPane(    vm: FilesViewModel,
                 }
 
                 ui.viewMode != 0 -> {
+                    val gridGap = com.open115.pad.ui.theme.LocalWallpaperGlass.current.gapDp
+                        .coerceIn(0, 16).dp
                     LaunchedEffect(gridState, ui.display.size, ui.searchQuery) {
                         snapshotFlow { gridState.layoutInfo.visibleItemsInfo.lastOrNull()?.index }
                             .collect { last ->
@@ -799,8 +989,8 @@ fun FilesBrowserPane(    vm: FilesViewModel,
                         state = gridState,
                         modifier = Modifier.fillMaxSize(),
                         contentPadding = PaddingValues(12.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(gridGap),
+                        horizontalArrangement = Arrangement.spacedBy(gridGap),
                     ) {
                         items(ui.display, key = { fileItemKey(it) }) { item ->
                             QuickDirDragSource(
@@ -816,6 +1006,7 @@ fun FilesBrowserPane(    vm: FilesViewModel,
                                     selected = item.fid in ui.selection,
                                     large = ui.viewMode == 2,
                                     highlightSeq = highlightSeqOf(item),
+                                    newMark = ui.newMarkEnabled && !ui.searching && item.fn in ui.newMarks,
                                     onClick = { onActivate(item) },
                                     onLongClick = if (ui.selectMode) null else ({ vm.toggleSelect(item.fid) }),
                                 )
@@ -846,7 +1037,26 @@ fun FilesBrowserPane(    vm: FilesViewModel,
                                 selected = item.fid in ui.selection,
                                 lastViewed = viewTimes["${ui.stack.last().cid}/${item.fn}"] ?: 0L,
                                 highlightSeq = highlightSeqOf(item),
+                                newMark = ui.newMarkEnabled && !ui.searching && item.fn in ui.newMarks,
                                 onClick = { onActivate(item) },
+                                onPlayAtProgress = onActivateAt,
+                                onZoomOpen = { bounds, index, count, durationSec ->
+                                    item.pc?.let { pc ->
+                                        onStripZoom(
+                                            com.open115.pad.ui.components.StripZoomRequest(
+                                                pc = pc,
+                                                count = count,
+                                                index = index,
+                                                durationSec = durationSec,
+                                                // 「从此处播放」与双击跳转同一条链
+                                                onPlay = { startMs -> onActivateAt(item, startMs) },
+                                                label = item.fn,
+                                                // 浮层"从这一格长出来"的进出场锚点
+                                                originBounds = bounds,
+                                            )
+                                        )
+                                    }
+                                },
                                 // 多选态长按让位给"拖动"（见 QuickDirDragSource 注释），增删选择走勾选框/点按
                                 onLongClick = if (ui.selectMode) null else ({ vm.toggleSelect(item.fid) }),
                             )
@@ -868,13 +1078,41 @@ fun FilesBrowserPane(    vm: FilesViewModel,
                 }
             }
             }
+            // 长目录向顶/向底连续滑动后弹出的回顶火箭与到底按钮：盖在列表/网格右下角，不改变列表内边距
+            ScrollEdgeJumpButtons(
+                itemCount = ui.display.size,
+                loadedCount = ui.items.size,
+                totalCount = ui.count,
+                loadingMore = ui.loadingMore,
+                onLoadMore = vm::loadMore,
+                viewMode = ui.viewMode,
+                displayKey = ui.displayKey,
+                listState = listState,
+                gridState = gridState,
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(16.dp),
+            )
         }
 
         // 多选操作栏
         AnimatedVisibility(visible = ui.selectMode) {
             val filesSelected = ui.display.count { it.fid in ui.selection && !it.isDir }
             val single = ui.selection.singleOrNull()?.let { id -> ui.items.firstOrNull { it.fid == id } }
-            BottomAppBar {
+            val barShape = RoundedCornerShape(16.dp)
+            Box(
+                Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+            ) {
+                CompositionLocalProvider(LocalContentColor provides com.open115.pad.ui.theme.AppColors.TextPrimary) {
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .liquidGlass(barShape, elevation = 14.dp)
+                            .padding(horizontal = 4.dp, vertical = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
                 IconButton(onClick = { vm.clearSelection() }) {
                     Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "取消选择")
                 }
@@ -916,8 +1154,29 @@ fun FilesBrowserPane(    vm: FilesViewModel,
                     ) {
                         Icon(Icons.Outlined.Cast, contentDescription = "投屏")
                     }
+                    // 视频替换（实验室开关）：与投屏同一条"恰好一个视频文件"的准入。
+                    // 开关关掉时这个键根本不出现 —— 多选栏在手机上是横向可滑的，塞不下的键越少越好。
+                    if (videoReplaceEnabled) {
+                        val replaceTarget = ui.items.firstOrNull {
+                            it.fid in ui.selection && !it.isDir &&
+                                (it.isv == 1 || com.open115.pad.data.media.isVideoFileName(it.fn))
+                        }
+                        IconButton(
+                            onClick = { replaceTarget?.let(onReplace) },
+                            enabled = replaceTarget != null && ui.selection.size == 1,
+                        ) {
+                            Icon(Icons.Outlined.SwapHoriz, contentDescription = "替换")
+                        }
+                    }
                     IconButton(onClick = onDownload, enabled = filesSelected > 0) {
                         Icon(Icons.Outlined.CloudDownload, contentDescription = "下载")
+                    }
+                    // 云解压：只挑选择集里的压缩包（目录/其它文件忽略），一个都没有就禁用
+                    val archiveTargets = ui.items.filter {
+                        it.fid in ui.selection && !it.isDir && isArchiveName(it.fn)
+                    }
+                    IconButton(onClick = { onUnzip(archiveTargets) }, enabled = archiveTargets.isNotEmpty()) {
+                        Icon(Icons.Outlined.FolderZip, contentDescription = "云解压")
                     }
                     IconButton(onClick = onMove, enabled = !ui.searching) {
                         Icon(Icons.Outlined.DriveFileMove, contentDescription = "移动")
@@ -962,8 +1221,38 @@ fun FilesBrowserPane(    vm: FilesViewModel,
                         Icon(Icons.Outlined.Delete, contentDescription = "删除")
                     }
                 }
+                }
+                }
             }
         }
+    }
+
+    // 漏斗的规则选择器：无规则的目录选一条应用；已有规则时当前项打勾、选别的即更换。
+    // 指派只写"目录 → 方案"，不改方案本身的绑定目录（见 FilterPrefs.assignments）。
+    if (filterPickerOpen) {
+        val currentCid = ui.stack.last().cid
+        com.open115.pad.ui.filter.FilterSchemePickerDialog(
+            dirName = ui.stack.last().name,
+            schemes = enabledSchemes,
+            currentSchemeId = ui.resolvedScheme?.id,
+            explicitAssignment = dirAssignments[currentCid],
+            filterOn = filterOn,
+            onToggleFilter = vm::setFilterOn,
+            onPick = { id ->
+                filterPickerOpen = false
+                vm.applySchemeToCurrentDir(id)
+            },
+            onPickOff = {
+                filterPickerOpen = false
+                vm.applySchemeToCurrentDir(com.open115.pad.data.FilterRules.ASSIGN_OFF)
+            },
+            onFollowInherit = {
+                filterPickerOpen = false
+                vm.clearCurrentDirAssignment()
+            },
+            onManage = onOpenFilterRules,
+            onDismiss = { filterPickerOpen = false },
+        )
     }
 }
 
@@ -982,25 +1271,41 @@ private fun SearchBarInline(
 ) {
     var text by remember { mutableStateOf(initial) }
     Column {
-        OutlinedTextField(
-            value = text,
-            onValueChange = { text = it },
-            placeholder = { Text("搜索文件名…") },
-            singleLine = true,
-            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-            keyboardActions = KeyboardActions(onSearch = { onSearch(text) }),
-            trailingIcon = {
-                androidx.compose.material3.IconButton(onClick = { onSearch(text) }) {
-                    Icon(Icons.Outlined.Search, contentDescription = "搜索")
-                }
-            },
-            leadingIcon = {
-                androidx.compose.material3.IconButton(onClick = onClose) {
-                    Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "退出搜索")
-                }
-            },
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
-        )
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .padding(start = 10.dp, top = 10.dp, end = 10.dp)
+                .liquidGlass(RoundedCornerShape(16.dp), elevation = 14.dp),
+        ) {
+            OutlinedTextField(
+                value = text,
+                onValueChange = { text = it },
+                placeholder = { Text("搜索文件名…") },
+                singleLine = true,
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                keyboardActions = KeyboardActions(onSearch = { onSearch(text) }),
+                trailingIcon = {
+                    androidx.compose.material3.IconButton(onClick = { onSearch(text) }) {
+                        Icon(Icons.Outlined.Search, contentDescription = "搜索")
+                    }
+                },
+                leadingIcon = {
+                    androidx.compose.material3.IconButton(onClick = onClose) {
+                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "退出搜索")
+                    }
+                },
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedBorderColor = Color.Transparent,
+                    unfocusedBorderColor = Color.Transparent,
+                    disabledBorderColor = Color.Transparent,
+                    focusedContainerColor = Color.Transparent,
+                    unfocusedContainerColor = Color.Transparent,
+                    disabledContainerColor = Color.Transparent,
+                ),
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+        Spacer(Modifier.height(10.dp))
         // 范围 / 时间：服务端搜索接口原生支持 cid 与 gte_day，这里只是把它们露出来。
         // 搜索中改任一项都会立刻按新条件重搜（见 FilesViewModel.setSearchScope/setSearchDays）。
         Row(

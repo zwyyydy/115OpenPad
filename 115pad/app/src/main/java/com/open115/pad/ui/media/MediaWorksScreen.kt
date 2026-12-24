@@ -1,6 +1,7 @@
 package com.open115.pad.ui.media
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -11,7 +12,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.itemsIndexed
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Check
@@ -29,6 +30,7 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -36,6 +38,7 @@ import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
@@ -48,6 +51,7 @@ import com.open115.pad.data.media.MediaDao
 import com.open115.pad.data.media.WorksSort
 import com.open115.pad.data.media.WorksFilter
 import com.open115.pad.data.media.facetsOf
+import com.open115.pad.data.media.FilterFacets
 import com.open115.pad.data.media.CardFacets
 import com.open115.pad.data.media.cardFacetsOf
 import com.open115.pad.data.media.MovieCard
@@ -56,6 +60,7 @@ import com.open115.pad.data.media.backgroundSourceOf
 import com.open115.pad.data.media.deleteMovie
 import com.open115.pad.ui.components.dissolve
 import com.open115.pad.ui.theme.AdaptiveBody
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
 /** 点演员还是点标签 —— 决定这个页面查哪张表 */
@@ -95,6 +100,14 @@ fun MediaWorksScreen(
     initialGridScrollOffset: Int = 0,
     /** 离开时把网格位置交给外层保存 */
     onGridSave: (index: Int, offset: Int) -> Unit = { _, _ -> },
+    /**
+     * 刚从这里点开、现在要退回的那张卡（mediaKey）。
+     *
+     * 退回时把它的位置校一下：卡片被网格顶边裁掉一截时（用户把列表停在半格上），
+     * 海报飞回来也只能落在**半截卡片**上 —— 看着就是"海报在最上面、显示不全"。
+     * 这里把网格往下挪一点，让那张卡完整露出来。
+     */
+    focusMediaKey: String? = null,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -109,7 +122,10 @@ fun MediaWorksScreen(
     val compact = LocalConfiguration.current.screenWidthDp < 600
     // 排序方式（表头那个菜单选的）：存设置里，跨页面/重启都记得
     val sort by container.mediaPrefs.worksSort.collectAsState(initial = WorksSort.DEFAULT)
-    val cards by produceState<List<MovieCard>>(initialCards, kind, name, refreshKey, sort) {
+    // 首帧用的种子只认**第一次**进来的那份缓存：onCardsLoaded 会把结果写回外面，
+    // 外面再作为新参数传下来 —— 如果拿它当 produceState 的 key，进页面会白查两遍库。
+    val seed = remember { initialCards }
+    val cards by produceState<List<MovieCard>>(seed, kind, name, refreshKey, sort) {
         value = when (kind) {
             WorksKind.Actor -> dao.byActor(name, sort.sql)
             WorksKind.Tag -> dao.byTag(name, sort.sql)
@@ -122,14 +138,43 @@ fun MediaWorksScreen(
     // 筛选（年份/类型·标签/演员，多选）：选项从"这一页实际有的"现算，纯本地过滤
     var filter by remember { mutableStateOf(WorksFilter()) }
     var filterDialog by remember { mutableStateOf(false) }
-    // 标签与演员都在关联表里，MovieCard 上没有 —— 一次查完整批建映射（不是每部片查一次）
-    val extraOfKey by produceState<Map<String, CardFacets>>(emptyMap(), cards) {
+    // 标签与演员都在关联表里，MovieCard 上没有 —— 一次查完整批建映射（不是每部片查一次）。
+    // ★ 只在**真要用**的时候查：筛选对话框打开着，或已经有生效的筛选条件。
+    //   一个演员上千部作品就是几千行关联记录、还要在内存里逐部拼集合 ——
+    //   每次进页面都算一遍就是开场卡顿，而绝大多数时候用户根本不点筛选。
+    val needFacets = filterDialog || !filter.isEmpty
+    val extraOfKey by produceState<Map<String, CardFacets>>(emptyMap(), cards, needFacets) {
+        if (!needFacets) {
+            value = emptyMap()
+            return@produceState
+        }
         value = cardFacetsOf(dao, cards.map { it.mediaKey })
     }
     fun extraOf(card: MovieCard): CardFacets = extraOfKey[card.mediaKey] ?: CardFacets.Empty
-    val facets = remember(cards, extraOfKey) { facetsOf(cards) { extraOf(it) } }
+    val facets = remember(cards, extraOfKey, needFacets) {
+        if (needFacets) facetsOf(cards) { extraOf(it) } else FilterFacets(emptyList(), emptyList(), emptyList())
+    }
     val visible = remember(cards, filter, extraOfKey) {
         if (filter.isEmpty) cards else cards.filter { filter.matches(it, extraOf(it)) }
+    }
+
+    // 退回时把点开的那张卡完整挪进视野（共享元素的目标就是它）：
+    // 它被顶边裁掉时海报只能停在半截处；整张不在视野里就直接滚过去。
+    // 只在"从这一页点开再退回"时触发（focusMediaKey 由外层在点开时记下）。
+    val focusIndex = remember(visible, focusMediaKey) {
+        focusMediaKey?.let { key -> visible.indexOfFirst { it.mediaKey == key } }?.takeIf { it >= 0 }
+    }
+    LaunchedEffect(focusIndex, visible.size) {
+        val i = focusIndex ?: return@LaunchedEffect
+        // 等网格排出第一帧：浮层是被重建的，这一帧之后才有几何信息可用
+        snapshotFlow { gridState.layoutInfo.visibleItemsInfo.size }.first { it > 0 }
+        val info = gridState.layoutInfo.visibleItemsInfo.firstOrNull { it.index == i }
+        if (info == null) {
+            gridState.scrollToItem(i)
+        } else if (info.offset.y < 0) {
+            // 只露了一部分：往下挪正好那么多就够了（不整页跳）
+            gridState.scrollBy(info.offset.y.toFloat())
+        }
     }
 
     androidx.activity.compose.BackHandler { onBack() }
@@ -142,20 +187,15 @@ fun MediaWorksScreen(
         Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
             // 背景铺满整屏（同海报墙）：拿第一部作品的背景图垫底，页面不至于是纯色一片。
             // ☠ 必须在 AdaptiveBody **之外**，否则会被它的 960dp 居中容器框成中间一条。
+            // ★ 图 + 渐隐 + 压暗一起烘焙成一张不透明位图（见 BakedBackdrop）：
+            //   分层画是 3~4 个整屏混合 pass，滚动时一帧的预算全被它吃掉。
             val backdrop = cards.firstOrNull()
                 ?.let { backgroundSourceOf(it.fanartPickCode, it.extraFanartPickCodes) }
-            PickCodeImage(
+            BakedBackdrop(
                 pickCode = backdrop,
-                modifier = Modifier.fillMaxSize().dissolve(0.45f, 1f),
-            )
-            Box(
-                Modifier.fillMaxSize().background(
-                    Brush.verticalGradient(
-                        0.00f to Color.Black.copy(alpha = 0.62f),
-                        0.45f to Color.Black.copy(alpha = 0.55f),
-                        1.00f to Color.Black.copy(alpha = 0.72f),
-                    ),
-                ),
+                baseColor = MaterialTheme.colorScheme.background,
+                overlay = WorksBackdropDim,
+                modifier = Modifier.fillMaxSize(),
             )
 
             AdaptiveBody(modifier = Modifier.fillMaxSize().padding(padding)) {
@@ -246,21 +286,25 @@ fun MediaWorksScreen(
                             )
                         }
                     } else {
-                        LazyVerticalGrid(
-                            columns = GridCells.Adaptive(minSize = if (compact) 110.dp else 130.dp),
-                            state = gridState,
-                            contentPadding = PaddingValues(16.dp),
-                            horizontalArrangement = Arrangement.spacedBy(16.dp),
-                            verticalArrangement = Arrangement.spacedBy(16.dp),
-                            modifier = Modifier.fillMaxSize(),
-                        ) {
-                            items(visible, key = { it.mediaKey }) { card ->
-                                PosterCard(
-                                    card = card,
-                                    onClick = { onOpenMovie(card, visible, visible.indexOf(card)) },
-                                    onLongClick = { deleteTarget = card },
-                                    posterModifier = posterShared?.invoke(card) ?: Modifier,
-                                )
+                        // 外层 PosterFeedProvider：海报按视口批量预取，卡片只等结果
+                        // （快速滑动期间不发请求；滚回看过的区域零等待，见 PosterFeed）
+                        PosterFeedProvider(gridState = gridState, cards = visible) {
+                            LazyVerticalGrid(
+                                columns = GridCells.Adaptive(minSize = if (compact) 110.dp else 130.dp),
+                                state = gridState,
+                                contentPadding = PaddingValues(16.dp),
+                                horizontalArrangement = Arrangement.spacedBy(16.dp),
+                                verticalArrangement = Arrangement.spacedBy(16.dp),
+                                modifier = Modifier.fillMaxSize(),
+                            ) {
+                                itemsIndexed(visible, key = { _, card -> card.mediaKey }) { index, card ->
+                                    PosterCard(
+                                        card = card,
+                                        onClick = { onOpenMovie(card, visible, index) },
+                                        onLongClick = { deleteTarget = card },
+                                        posterModifier = posterShared?.invoke(card) ?: Modifier,
+                                    )
+                                }
                             }
                         }
                     }

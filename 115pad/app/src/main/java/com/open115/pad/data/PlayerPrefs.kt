@@ -26,6 +26,13 @@ private fun decodeLocalResume(raw: String?): Map<String, Long> = runCatching {
     localResumeJson.decodeFromString<Map<String, Long>>(raw ?: "{}")
 }.getOrDefault(emptyMap())
 
+/**
+ * 双击分区动作（设置页「播放器 → 手势」可改，播放器实时生效）。
+ * 左 / 中 / 右三个区域各选一个；快退/快进统一用 `seekSeconds` 那个步长。
+ * 顺序即 DataStore 里存的 ordinal，**别重排**（老值会错位）。
+ */
+enum class DoubleTapAction { REWIND, FORWARD, PLAY_PAUSE, NONE }
+
 /** 播放器偏好：缓存、手势参数 */
 class PlayerPrefs(private val context: Context) {
 
@@ -50,6 +57,21 @@ class PlayerPrefs(private val context: Context) {
 
     val speedBoost: Flow<Float> = context.playerDataStore.data.map { it[KEY_SPEED_BOOST] ?: 2.5f }
     val seekSeconds: Flow<Int> = context.playerDataStore.data.map { it[KEY_SEEK_SECONDS] ?: 10 }
+
+    /** 双击左区动作（默认快退） */
+    val doubleTapLeftAction: Flow<DoubleTapAction> = context.playerDataStore.data.map {
+        DoubleTapAction.entries.getOrElse(it[KEY_DT_LEFT] ?: 0) { DoubleTapAction.REWIND }
+    }
+
+    /** 双击中区动作（默认播放/暂停） */
+    val doubleTapMiddleAction: Flow<DoubleTapAction> = context.playerDataStore.data.map {
+        DoubleTapAction.entries.getOrElse(it[KEY_DT_MIDDLE] ?: 2) { DoubleTapAction.PLAY_PAUSE }
+    }
+
+    /** 双击右区动作（默认快进） */
+    val doubleTapRightAction: Flow<DoubleTapAction> = context.playerDataStore.data.map {
+        DoubleTapAction.entries.getOrElse(it[KEY_DT_RIGHT] ?: 1) { DoubleTapAction.FORWARD }
+    }
     val subtitlesEnabled: Flow<Boolean> = context.playerDataStore.data.map { it[KEY_SUBS_ENABLED] ?: true }
 
     /** 外挂字幕字号（sp）：设置页可调，播放器实时生效 */
@@ -129,6 +151,15 @@ class PlayerPrefs(private val context: Context) {
     suspend fun setPrefetchEnabled(v: Boolean) = context.playerDataStore.edit { it[KEY_PREFETCH] = v }
     suspend fun setSpeedBoost(v: Float) = context.playerDataStore.edit { it[KEY_SPEED_BOOST] = v }
     suspend fun setSeekSeconds(v: Int) = context.playerDataStore.edit { it[KEY_SEEK_SECONDS] = v }
+
+    suspend fun setDoubleTapLeftAction(v: DoubleTapAction) =
+        context.playerDataStore.edit { it[KEY_DT_LEFT] = v.ordinal }
+
+    suspend fun setDoubleTapMiddleAction(v: DoubleTapAction) =
+        context.playerDataStore.edit { it[KEY_DT_MIDDLE] = v.ordinal }
+
+    suspend fun setDoubleTapRightAction(v: DoubleTapAction) =
+        context.playerDataStore.edit { it[KEY_DT_RIGHT] = v.ordinal }
 
     // ---- VR 视角（180/360 立体素材实时反投影成平面观看）----
 
@@ -345,6 +376,10 @@ class PlayerPrefs(private val context: Context) {
         val KEY_PREFETCH = booleanPreferencesKey("cache_prefetch")
         val KEY_SPEED_BOOST = floatPreferencesKey("speed_boost")
         val KEY_SEEK_SECONDS = intPreferencesKey("seek_seconds")
+        // 双击左/中/右三个区域的动作用例（DoubleTapAction.ordinal）；没有旧键要兼容
+        val KEY_DT_LEFT = intPreferencesKey("double_tap_left")
+        val KEY_DT_MIDDLE = intPreferencesKey("double_tap_middle")
+        val KEY_DT_RIGHT = intPreferencesKey("double_tap_right")
         val KEY_SUBS_ENABLED = booleanPreferencesKey("subs_enabled")
         val KEY_SUB_TEXT_SIZE = floatPreferencesKey("subtitle_text_size")
         val KEY_SUB_BOTTOM_PERCENT = intPreferencesKey("subtitle_bottom_percent")

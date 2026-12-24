@@ -17,6 +17,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -64,32 +65,31 @@ internal val MiniBarHeight = 3.dp
  *   从根本上避免"手指还在拖、播放器进度又往回跑"的左右拉扯；
  * - 拖拽期间时间槽切换为高亮的「位置 / 总时长」预览提示。
  *
- * [cachedRangesMs] 是**磁盘缓存**里的时间区间（含预下载），与 [bufferedMs]（内存缓冲窗口）分开画：
+ * [cachedRangesMs] 是**磁盘缓存**里的时间区间（含预下载），与 [buffered]（内存缓冲窗口）分开画：
  * 前者决定"拖回去要不要重新下载"，后者只说明"快进这一小段不用等"。
+ *
+ * ★ 进度用 `State<Long>` 传而不是 `Long` 值：播放器每 250ms 推一次进度，传值会让**读到它的
+ *   那个 Composable**（播放页里整条控制栏）每 4 秒重组 4 次。传 State 之后，值只在
+ *   Canvas 的绘制 lambda 和 [PositionText] 里读 —— 前者只重绘、后者是单个 Text。
  *
  * 尺寸全部用 dp，1080p 手机与 4K 平板上厚度、热区一致。
  */
 @Composable
 internal fun InteractiveSeekBar(
-    positionMs: Long,
-    durationMs: Long,
-    bufferedMs: Long,
+    position: State<Long>,
+    duration: State<Long>,
+    buffered: State<Long>,
     onSeekStart: () -> Unit,
     onSeekFinished: (Long) -> Unit,
     modifier: Modifier = Modifier,
     cachedRangesMs: List<LongRange> = emptyList(),
 ) {
-    val total = durationMs.coerceAtLeast(0L)
+    // 总时长只在起播/切档时变，组合期读它没有代价（它决定手势是否可交互）
+    val total = duration.value.coerceAtLeast(0L)
     val interactive = total > 0L
 
     var dragging by remember { mutableStateOf(false) }
     var dragMs by remember { mutableLongStateOf(0L) }
-
-    // 拖拽中以手指位置为准，其余时间跟随播放器进度
-    val shownMs =
-        if (dragging) dragMs else positionMs.coerceIn(0L, if (interactive) total else Long.MAX_VALUE)
-    val fraction = if (interactive) (shownMs.toFloat() / total).coerceIn(0f, 1f) else 0f
-    val bufferFraction = if (interactive) (bufferedMs.toFloat() / total).coerceIn(0f, 1f) else 0f
 
     Column(
         modifier
@@ -97,38 +97,7 @@ internal fun InteractiveSeekBar(
             .padding(horizontal = 14.dp, vertical = 8.dp),
     ) {
         // 时间槽：常态「当前位置 …… 总时长」，拖拽时整体换成高亮的预览提示
-        Box(
-            Modifier.fillMaxWidth().height(TimeSlotHeight),
-            contentAlignment = Alignment.Center,
-        ) {
-            if (dragging) {
-                Surface(
-                    color = Color.Black.copy(alpha = 0.8f),
-                    shape = RoundedCornerShape(10.dp),
-                ) {
-                    Text(
-                        Format.playTime(dragMs, "00:00") + " / " + Format.playTime(total),
-                        color = ProgressAccent,
-                        style = MaterialTheme.typography.labelMedium,
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 1.dp),
-                    )
-                }
-            } else {
-                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        Format.playTime(shownMs, "00:00"),
-                        color = Color.White,
-                        style = MaterialTheme.typography.labelMedium,
-                    )
-                    Spacer(Modifier.weight(1f))
-                    Text(
-                        Format.playTime(total),
-                        color = Color.White.copy(alpha = 0.72f),
-                        style = MaterialTheme.typography.labelMedium,
-                    )
-                }
-            }
-        }
+        SeekTimeSlot(position = position, total = total, dragging = dragging, dragMs = dragMs)
         Spacer(Modifier.height(4.dp))
         Box(
             Modifier
@@ -170,6 +139,13 @@ internal fun InteractiveSeekBar(
                 },
         ) {
             Canvas(Modifier.fillMaxSize()) {
+                // ★ 进度在**绘制阶段**读：每 250ms 一次更新只让这里重绘，不触发任何重组
+                val shownMs = (if (dragging) dragMs else position.value)
+                    .coerceIn(0L, if (interactive) total else Long.MAX_VALUE)
+                val fraction = if (interactive) (shownMs.toFloat() / total).coerceIn(0f, 1f) else 0f
+                val bufferFraction =
+                    if (interactive) (buffered.value.toFloat() / total).coerceIn(0f, 1f) else 0f
+
                 val cy = size.height / 2f
                 val trackH = SeekTrackHeight.toPx()
                 val radius = trackH / 2f
@@ -216,23 +192,75 @@ internal fun InteractiveSeekBar(
     }
 }
 
+/** 时间槽：拖拽时显示"手指位置 / 总时长"，否则"当前位置 / 总时长" */
+@Composable
+private fun SeekTimeSlot(
+    position: State<Long>,
+    total: Long,
+    dragging: Boolean,
+    dragMs: Long,
+) {
+    Box(
+        Modifier.fillMaxWidth().height(TimeSlotHeight),
+        contentAlignment = Alignment.Center,
+    ) {
+        if (dragging) {
+            Surface(
+                color = Color.Black.copy(alpha = 0.8f),
+                shape = RoundedCornerShape(10.dp),
+            ) {
+                Text(
+                    Format.playTime(dragMs, "00:00") + " / " + Format.playTime(total),
+                    color = ProgressAccent,
+                    style = MaterialTheme.typography.labelMedium,
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 1.dp),
+                )
+            }
+        } else {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                // 单独一个 composable：把"每 250ms 一次进度更新"的重组范围锁在这一个 Text 上
+                // （同一秒内文本没变时 Compose 还会直接跳过）
+                PositionText(position = position, total = total)
+                Spacer(Modifier.weight(1f))
+                Text(
+                    Format.playTime(total),
+                    color = Color.White.copy(alpha = 0.72f),
+                    style = MaterialTheme.typography.labelMedium,
+                )
+            }
+        }
+    }
+}
+
+/** 已播位置文本（唯一在组合阶段读 [position] 的地方） */
+@Composable
+private fun PositionText(position: State<Long>, total: Long) {
+    val shownMs = position.value.coerceIn(0L, if (total > 0L) total else Long.MAX_VALUE)
+    Text(
+        Format.playTime(shownMs, "00:00"),
+        color = Color.White,
+        style = MaterialTheme.typography.labelMedium,
+    )
+}
+
 /**
  * 形态 B：常驻底部迷你进度条（Mini Progress Bar）。
  *
  * 极简半透明细条，紧贴播放器最底部，**没有 Thumb、也不挂任何 pointerInput**，
  * 因此不会拦截全屏手势，也不影响观看。由背景轨、已缓存轨（预下载）、缓冲轨与已播轨四层构成。
+ *
+ * 与 [InteractiveSeekBar] 同一套约定：进度走 `State<Long>`，只在 Canvas 里读 —— 它常驻显示，
+ * 每 250ms 推一次进度时只重绘这一条，不牵动上层控制栏。
  */
 @Composable
 internal fun MiniProgressBar(
-    positionMs: Long,
-    durationMs: Long,
-    bufferedMs: Long,
+    position: State<Long>,
+    duration: State<Long>,
+    buffered: State<Long>,
     modifier: Modifier = Modifier,
     cachedRangesMs: List<LongRange> = emptyList(),
 ) {
-    val total = durationMs.coerceAtLeast(0L)
-    val played = if (total > 0L) (positionMs.toFloat() / total).coerceIn(0f, 1f) else 0f
-    val buffered = if (total > 0L) (bufferedMs.toFloat() / total).coerceIn(0f, 1f) else 0f
+    val total = duration.value.coerceAtLeast(0L)
 
     Canvas(modifier.fillMaxWidth().height(MiniBarHeight)) {
         val w = size.width
@@ -246,8 +274,11 @@ internal fun MiniProgressBar(
                 drawRect(CachedInBar, size = Size(w * (to - from), h), topLeft = Offset(w * from, 0f))
             }
         }
-        if (buffered > played) {
-            drawRect(Color.White.copy(alpha = 0.34f), size = Size(w * buffered, h))
+        // 绘制阶段读：只重绘，不重组
+        val played = if (total > 0L) (position.value.toFloat() / total).coerceIn(0f, 1f) else 0f
+        val bufferedF = if (total > 0L) (buffered.value.toFloat() / total).coerceIn(0f, 1f) else 0f
+        if (bufferedF > played) {
+            drawRect(Color.White.copy(alpha = 0.34f), size = Size(w * bufferedF, h))
         }
         if (played > 0f) {
             drawRect(ProgressAccent.copy(alpha = 0.9f), size = Size(w * played, h))

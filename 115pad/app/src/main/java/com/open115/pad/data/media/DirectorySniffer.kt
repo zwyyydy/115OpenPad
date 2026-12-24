@@ -1,6 +1,7 @@
 package com.open115.pad.data.media
 
 import com.open115.pad.data.FileItem
+import kotlinx.serialization.Serializable
 
 /**
  * 目录嗅探：把一个目录里的文件按「公共前缀」聚成影视条目。
@@ -61,6 +62,7 @@ data class Cluster(
  * [fid] 是 115 的 file_id —— **删云端文件时只能用它**（`ufile/delete` 收的是 file_ids，
  * pick_code 不认）。扫描时列表响应里就带着，顺手存下来，否则删的时候还得再列一次目录。
  */
+@Serializable
 data class FileRef(
     val name: String,
     val pickCode: String,
@@ -101,6 +103,23 @@ fun dirFingerprintOf(files: List<FileRef>): String {
 }
 
 /**
+ * 目录**名字集合**的哈希（只看名字，不看大小/时间/pickCode）——「目录树扫描」的比对基准。
+ *
+ * 为什么单独一套：树扫描拿 115 服务端导出的目录树（只有名字，无大小/时间/pick_code）
+ * 与本地比，[dirFingerprintOf] 在树那边算不出来。两侧必须用同一个函数：
+ * 扫描侧从列目录页算（存进 `scan_state.treeFingerprint`），树侧从解析出的名字集合算 ——
+ * 两边相等 = 这个目录的结构（成员名单）自上次扫描以来没变过。
+ *
+ * ★ 与 [dirFingerprintOf] 同两条铁律：排序后再哈希（115 列表顺序不稳）、MD5（防碰撞）。
+ */
+fun namesTreeHashOf(names: Collection<String>): String {
+    if (names.isEmpty()) return ""
+    val joined = names.sorted().joinToString("\u0001")
+    val digest = java.security.MessageDigest.getInstance("MD5").digest(joined.toByteArray(Charsets.UTF_8))
+    return digest.joinToString("") { "%02x".format(it) }
+}
+
+/**
  * 一个文件的**聚类前缀**：去扩展名、去语言后缀（`.zh-CN`）与装饰后缀（`-poster` 等），
  * 剩下的就是它在 [clusterFiles] 里的组名。
  *
@@ -124,6 +143,58 @@ fun fileBasePrefix(name: String): String? {
         }
     }
     return stem.trim()
+}
+
+/**
+ * 下载站水印前缀：`www.example.com@abc-123.mp4`、`example.net@abc-123.mp4`、`[example.com]abc-123.mp4`。
+ *
+ * 搬运来的资源常带这种站点标，它跟片名无关 —— 归一化比较「两个前缀是不是同一部片」时必须先剥掉。
+ * 站点名要求**至少一个点**（或整段用方括号包着），否则 `ABC@123` 这种正常片名会被误剥。
+ */
+private val SITE_WATERMARK = Regex(
+    """^(?:\[[^\]]{2,40}\]|(?:www\.)?[a-z0-9][a-z0-9-]*(?:\.[a-z0-9-]+){1,4}@)""",
+    RegexOption.IGNORE_CASE,
+)
+
+/**
+ * 跟在同一部片上的**清晰度 / 版本 / 音轨 / 字幕**尾标（一律带分隔符，避免啃掉番号本身）。
+ *
+ * 用途见 [sameFeatureBaseKey]：`abc-123-4K-C` 与 `abc-123` 是同一部片的两次命名，
+ * 归一化之后要能对上。`-cd1`/`-cd2`（分盘）、`-01`/`-02`（集号）**不在**这里 ——
+ * 那些是"不同的条目"，剥掉就等于把一季并成一集。
+ */
+private val NOISE_SUFFIXES = listOf(
+    "-4k", "-8k", "-2160p", "-1440p", "-1080p", "-720p", "-uhd", "-fhd", "-hd",
+    "-60fps", "-hdr", "-hevc", "-h264", "-avc1", "-aac",
+    "-c", "-u", "-uc", "-chs", "-cht", "-sub", "-subs", "_pj",
+)
+
+/**
+ * 「同一部片」的归一化基名 —— **只**用于在同一个目录里判断两个前缀是不是同一部片的两次命名。
+ *
+ * 剥三层：站点水印（[SITE_WATERMARK]）、清晰度/版本尾标（[NOISE_SUFFIXES]，可叠加：
+ * `abc-123-4K-C` 先掉 `-c` 再掉 `-4k` 得到 `abc-123`）、空白与下划线，最后统一小写。
+ *
+ * ★ 它**只**参与比较，绝不参与聚类：`mediaKey`、写回 nfo/海报的文件名前缀仍然走
+ *   [fileBasePrefix] 的原始前缀。归一化太激进，拿去当写盘前缀会把 `X-4K-C.nfo` 写成 `X.nfo`。
+ */
+internal fun sameFeatureBaseKey(prefix: String): String {
+    var s = prefix.trim()
+    SITE_WATERMARK.find(s)?.let { s = s.removeRange(it.range).trim() }
+    var changed = true
+    while (changed) {
+        changed = false
+        val lower = s.lowercase()
+        for (n in NOISE_SUFFIXES) {
+            // 长度要大于尾标本身：整串就是 `-C` 之类的畸形名不该被剥成空串
+            if (lower.length > n.length && lower.endsWith(n)) {
+                s = s.substring(0, s.length - n.length).trimEnd('-', '_', ' ')
+                changed = true
+                break
+            }
+        }
+    }
+    return s.lowercase().replace(Regex("""[\s_]+"""), "")
 }
 
 /** 这个文件名是不是视频（扩展名判据与聚类同一份 [VIDEO_EXTS]） */
@@ -198,38 +269,89 @@ fun clusterFiles(files: List<FileRef>, minVideoBytes: Long = 0L): List<Cluster> 
         // 只丢"曾经有视频且被滤掉"的组 —— 纯 nfo 组（tvshow.nfo）照旧保留，剧集条目靠它建起来。
         .filterNot { it.video == null && it.videoTooSmall }
 
-    // ---- 元数据簇与视频簇的前缀对不上：合成一条 ----
-    // 实测 2026-09-25「示例演员」库 `ABC-101-4K-C 示例演员/`：nfo 与三张图叫 `ABC-101-4K-C.*`，
-    // 唯一那个 33.6GB 的视频却叫 `ABC-101-U.mp4` —— 刮削器给**文件夹**改了名，视频还是下载时的原名。
-    // 不合并的后果（用户实测报的就是这个）：有元数据的那条 videoPickCode 是 null，
-    // 点播放弹「没有找到可播放的视频文件」；视频另出一条没海报没标题的卡、还因为没评分排在墙尾。
+    // ---- 元数据与视频前缀对不上 / 同一部片被重复下载：合成一条 ----
+    // 实测两个来源（都是用户报的"点播放说没提取码/没可播放文件"）：
+    //  ① 「示例演员」库 `ABC-101-4K-C 示例演员/`：nfo 与三张图叫 `ABC-101-4K-C.*`，
+    //     唯一那个约 34GB 的视频却叫 `ABC-101-U.mp4` —— 刮削器给**文件夹**改了名，视频还是下载时的原名。
+    //  ② `示例演员/abc-123-4K-C 示例演员/`：nfo/海报/字幕全是 `abc-123-4K-C.*`，
+    //     目录里却躺着**两份同一个正片**（`abc-123.mp4` 与 `www.example.com@abc-123.mp4`，约 12GB）。
+    // 不合并的后果一样：有元数据的那条 videoPickCode 是 null，点播放弹「这一集没有提取码」；
+    // 视频各自另出没海报没标题的卡，还因为没评分排在墙尾。
     //
-    // 判据两条都要满足（宁可不合并也别乱合并）：
-    //  ① 全目录**只有一个**带视频的簇，且它**没有 nfo** —— 自己带 nfo 就自给自足，不该动它；
-    //  ② 除它之外**恰好一个**有 nfo 的簇（有元数据、没视频）。
-    // （前缀必然不同：相同的话本来就聚成一个簇了。）
-    // 一季的集、分 CD（每张盘都自带视频）、同片不同清晰度都被 ① 挡住；
-    // 两个以上 nfo 簇说不清该信谁，被 ② 挡住。
+    // 判据分四档，从"名字本身就说明是同一部片"往"只能靠结构唯一性猜"递减 ——
+    // 前三档都要求**同基名**（[sameFeatureBaseKey] 归一化后相等），第四档才退回唯一性：
+    //  ① 恰好一个「有 nfo 没视频」的簇 M：把同基名的纯视频簇（可以多份，重复下载）
+    //     并进来，主视频取其中体积最大的 —— 上面 ② 那种。
+    //  ② 恰好一个「有 nfo 也有视频」的簇：同基名的纯视频簇是它的重复副本，吞掉不出卡。
+    //  ③ 整个目录一个 nfo 都没有、且**只有一组**同基名的视频：只留体积最大那份，其余当重复拷贝。
+    //  ④ 前缀对不上但结构唯一（上面 ① 那种）：全目录唯一视频簇 + 恰好一个 nfo 簇。
+    //
+    // 为什么「恰好一个 / 同基名」这两道闸不能松：一季的集（`剧名 - S01E01`）、分 CD
+    // （`-cd1`/`-cd2`）、同演员不同番号，基名各不相同，四档全都不命中；两个以上 nfo 簇
+    // 也说不清该信谁（宁可不合并，也别把别人的 nfo 挂到这部片上）。
     //
     // 合成的那条**用元数据簇的身份**（前缀 → mediaKey、标题、nfo、海报都是它的），
-    // 视频从视频簇借过来；图只补它自己没有的。这样一张卡、点播放直接落在这个视频上，
+    // 视频从被吞的簇里借；图只补它自己没有的。这样一张卡、点播放直接落在这个视频上，
     // 不必再走"合成行 + 分集"那套（那是分 CD 多个视频时才需要的）。
     fun loneMetadataPair(): Pair<MutableCluster, MutableCluster>? {
-        // ① 唯一带视频的簇且它没有 nfo
+        // ④ 唯一带视频的簇且它没有 nfo
         val v = entries.filter { it.video != null }.singleOrNull()?.takeIf { it.nfo == null } ?: return null
-        // ② 除它之外恰好一个有 nfo 的簇
+        // 除它之外恰好一个有 nfo 的簇
         val m = entries.filter { it !== v && it.nfo != null }.singleOrNull() ?: return null
         return m to v
     }
 
+    /** 返回 (身份簇, 被吞的簇们)；被吞的簇不再单独建卡。判据见上面四档 */
+    fun metadataGroup(): Pair<MutableCluster, List<MutableCluster>>? {
+        val vids = entries.filter { it.video != null }
+        if (vids.isEmpty()) return null
+
+        // ① 唯一「有 nfo 没视频」的身份簇：吸收同基名的纯视频（重复下载可以有好几份）
+        entries.filter { it.video == null && it.nfo != null }.singleOrNull()?.let { meta ->
+            val key = sameFeatureBaseKey(meta.prefix)
+            val same = vids.filter { it.nfo == null && sameFeatureBaseKey(it.prefix) == key }
+            if (same.isNotEmpty()) return meta to same
+        }
+        // ② 唯一「有 nfo 也有视频」的簇：同基名的纯视频簇是它的重复副本
+        entries.filter { it.video != null && it.nfo != null }.singleOrNull()?.let { master ->
+            val key = sameFeatureBaseKey(master.prefix)
+            val dup = vids.filter { it !== master && it.nfo == null && sameFeatureBaseKey(it.prefix) == key }
+            if (dup.isNotEmpty()) return master to dup
+        }
+        // ③ 没有任何 nfo、且只有一组同基重复：留最大的那份
+        if (entries.none { it.nfo != null }) {
+            val dupGroups = vids.groupBy { sameFeatureBaseKey(it.prefix) }.values.filter { it.size > 1 }
+            if (dupGroups.size == 1) {
+                val g = dupGroups.single()
+                val master = g.maxByOrNull { it.video!!.sizeBytes }!!
+                return master to g.filter { it !== master }
+            }
+        }
+        // ④ 兜底：结构唯一、只是前缀对不上
+        val lone = loneMetadataPair() ?: return null
+        return lone.first to listOf(lone.second)
+    }
+
     // ★ 必须在挑锚点**之前**合并：合成后的簇既带元数据又带视频，目录级的 poster.jpg/fanart.jpg
     //   正是给"这一条"的（早先是"唯一带视频的簇"拿到，也就是那个没元数据的半边）。
-    val merged = loneMetadataPair()?.let { (meta, video) ->
-        meta.video = video.video
-        meta.poster = meta.poster ?: video.poster
-        meta.fanart = meta.fanart ?: video.fanart
-        meta.thumb = meta.thumb ?: video.thumb
-        entries.filter { it !== video }
+    val merged = metadataGroup()?.let { (master, absorbed) ->
+        // 身份簇自己没有视频时才借；它本来就有（档②③）就别替换，那是它自己的正片
+        if (master.video == null) {
+            absorbed.mapNotNull { it.video }
+                // 优先"名字干净"的那份（不是站点水印版），再比体积 —— 同一部片的重复下载里挑最完整的
+                .maxWithOrNull(
+                    compareBy<FileRef> { if (SITE_WATERMARK.containsMatchIn(it.name)) 0 else 1 }
+                        .thenBy { it.sizeBytes }
+                )
+                ?.let { master.video = it }
+        }
+        for (c in absorbed) {
+            master.poster = master.poster ?: c.poster
+            master.fanart = master.fanart ?: c.fanart
+            master.thumb = master.thumb ?: c.thumb
+        }
+        // 用引用比较：MutableCluster 是 data class，字段全等时 == 会误删另一条
+        entries.filterNot { e -> absorbed.any { it === e } }
     } ?: entries
 
     // 目录级海报/背景挂给哪个簇（锚点）：
@@ -660,7 +782,7 @@ fun isIgnoredDirName(name: String): Boolean {
     if (isSideArtDirName(n) || isExtraDirName(n)) return true
     // 115 的同名重复会在目录名后补 "(1)" / "（1）"：`behind the scenes(1)`、`extrafanart（1）`
     // 也得算屏蔽 —— 否则重复出来的花絮/素材目录会被当成影片索引出来（web-cookie 支线真机实测）。
-    // ★ 只剥一层后缀再判一次：正片目录带 (1)（`ABC-123 xxx(1)`）不受影响，照常入库。
+    // ★ 只剥一层后缀再判一次：正片目录带 (1)（`abc-123 xxx(1)`）不受影响，照常入库。
     val stripped = n.replace(Regex("[（(]\\d+[)）]$"), "").trim()
     return stripped.length != n.length && (isSideArtDirName(stripped) || isExtraDirName(stripped))
 }

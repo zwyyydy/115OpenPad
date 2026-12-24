@@ -57,13 +57,13 @@ internal fun previewPaceMs(done: Int): Long {
 /**
  * 按目录批量生成视频预览（本地缓存）：封面一张 + 预览条若干张。
  *
- * 干的事：走一遍目录 → 每个视频按片长抽 2~10 帧（115 最小转码档的 HLS 分片，
- * 见 [VideoFrameGrabber].[grabPreviewSet]）→ 落进 [VideoPreviewStore]。
- * 已经齐了的**直接跳过**，所以重跑一轮只会补缺的那些。
+ * 干的事：走一遍目录 → 每个视频在避开片头片尾的窗口里探约两倍候选分片头，按画面信息量 +
+ * 感知哈希多样性挑 2~10 帧（选帧 v2，见 [PreviewSelection]）→ 封面取候选里质量最好的一帧 →
+ * 落进 [VideoPreviewStore]。已经齐了的**直接跳过**，所以重跑一轮只会补缺的那些。
  *
  * 骨架照 [DuplicateFinder]：`walkDirs` 遍历 + 目录级三档限速 + `stopRequested` 可停 +
  * [progress] 供面板订阅。区别是**只读**（不删任何云端文件），且视频越多越慢但代价可预期
- * （每张约 376KB 流量）。
+ * （普通转码档每部最多 20 个候选分片头、每个约 376KB；原画兜底档候选收窄，见 [probeCountFor]）。
  *
  * 抽帧另有**逐部阶梯节拍**：前 10 部每部 2s、11~20 部 4s、21 部起 6s（各 ±10% 抖动），
  * 每 30 部额外歇 1 分钟 —— 设置里的「请求限速」只管 open 接口，管不到 CDN 分片。
@@ -146,10 +146,11 @@ class PreviewBuilder(
             walkDirs(api, rootCid, rootPath, recursive, beforeDir = { throttle() }) { _, _, items ->
                 checkStop()
                 val videos = items.filter { !it.isDir && isVideoItem(it) && !it.pc.isNullOrBlank() }
-                // 要做的条件：封面没有，或者预览条张数与"按片长该有几张"不符（含一张都没抓到的情况）
+                // 要做的条件：封面没有，或者预览条不是选帧 v2（旧版缓存 / 没抓过 / 被清过）——
+                // v2 的帧文件名带实际起始毫秒，就是版本标记（见 VideoPreviewStore.isStripV2）
                 val fresh = videos.filter { v ->
                     val pc = v.pc!!
-                    !store.has(pc) || store.stripCount(pc) != stripFrameCount(v.play_long)
+                    !store.has(pc) || !store.isStripV2(pc)
                 }
                 val already = videos.size - fresh.size
                 _progress.value = _progress.value.copy(
@@ -197,22 +198,22 @@ class PreviewBuilder(
     }
 
     /**
-     * 抓一个视频的**封面 + 预览条**并落盘。
+     * 抓一个视频的**封面 + 预览条**（选帧 v2）并落盘。
      *
      * @return (写入字节数, 预览条张数)；封面与预览条**两个都没抓到**才算失败（返回 null）
      */
     private suspend fun grabOne(item: FileItem): Pair<Long, Int>? {
         val pc = item.pc ?: return null
         val count = stripFrameCount(item.play_long)
-        val set = frames.grabPreviewSet(pc, count)
-        if (set.isEmpty()) return null
-        val cover = set.firstOrNull()
-        val strip = set.drop(1)
+        val set = frames.grabPreviewSet(pc, count) ?: return null
+        if (set.isEmpty) return null
+        val cover = set.cover
+        val strip = set.strip
         var bytes = 0L
         val coverFile = cover?.let { store.put(pc, it) }
         bytes += coverFile?.length() ?: 0L
-        val written = store.putStrip(pc, strip)
-        bytes += strip.sumOf { it?.size?.toLong() ?: 0L }
+        val written = store.putStrip(pc, strip, set.stripStartsMs)
+        bytes += strip.sumOf { it.size.toLong() }
         // 上限的淘汰由 store 自己管（写在 put/putStrip 里），这里不再显式 prune
         if (coverFile == null && written == 0) return null
         Log.i(TAG, "生成预览 pc=$pc 封面=${coverFile?.length() ?: 0}B 预览条=$written/$count 张 共 ${bytes}B")

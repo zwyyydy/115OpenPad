@@ -4,9 +4,12 @@ import androidx.room.Dao
 import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
+import androidx.room.RawQuery
 import androidx.room.Transaction
 import androidx.room.Update
 import androidx.room.Upsert
+import androidx.sqlite.db.SimpleSQLiteQuery
+import androidx.sqlite.db.SupportSQLiteQuery
 import kotlinx.coroutines.flow.Flow
 
 /** 列表项：海报墙卡片只需要标题/年份/评分/键 */
@@ -58,6 +61,37 @@ data class EpisodeRow(
 )
 
 /**
+ * 「视频替换」：系列 / 分 CD 条目的分片行（只取**有视频**的那些）——
+ * 顶层行没有 videoFid 时，替换的"原片"从这里挑（一部剧挑一集、分 CD 挑一张盘）。
+ */
+data class ReplaceCandPart(
+    val mediaKey: String,
+    val title: String?,
+    val videoName: String?,
+    val videoFid: String?,
+    val videoPickCode: String?,
+    val dirCid: String?,
+    val dirPath: String?,
+)
+
+/**
+ * 「视频替换」的候选行：海报卡片要展示的列 + **dirPath** ——
+ * 相似度打分时目录名也算一份（刮削标题常是英文/译名，而目录名才是用户起的中文名）。
+ */
+data class ReplaceMatchCard(
+    val mediaKey: String,
+    val title: String,
+    val year: Int?,
+    val rating: Double?,
+    val posterPickCode: String?,
+    val fanartPickCode: String?,
+    val isEpisodeLike: Boolean,
+    val videoPickCode: String?,
+    val videoName: String?,
+    val dirPath: String?,
+)
+
+/**
  * 给 `LIMIT :limit` 传这个值 = **不限制**（SQLite 把负的 LIMIT 当"全都要"）。
  *
  * 海报墙要列**整个库**，不能再落在默认的 200 上 —— 那正是"库里有 2000 部、
@@ -100,6 +134,16 @@ data class MediaPickCodes(
      * 只落在这一段里的话，删库时它就成了查不到的孤儿（movies 行已经没了）。
      */
     val extraFanartPickCodes: String? = null,
+)
+
+/**
+ * 分集 / 分 CD 的 pick_code：合成行（系列父行、分 CD 合成行）的 `movies.videoPickCode`
+ * 是 null，真正可播放的文件都落在 episodes 里。删库时只清 movies 会漏掉它们的缓存与历史。
+ */
+data class EpisodePickCodes(
+    val videoPickCode: String?,
+    val thumbPickCode: String?,
+    val nfoPickCode: String?,
 )
 
 /** 一条"作品 → 名字"（标签名 / 演员名，给列表筛选批量取用，见 [MediaDao.tagNamesOf] / [MediaDao.actorNamesOf]） */
@@ -371,7 +415,16 @@ interface MediaDao {
     /**
      * **全局搜索**：片名 / 拼音 / 首字母 / 演员 / 标签，一网打尽，**不按媒体库过滤**（跨所有库）。
      *
-     * 形态：先在子查询里算出"命中的顶层 key 集合"（三条 UNION），外层再 `mediaKey IN (...)`。
+     * 形态：四路 UNION 各带一个 pri（番号形标题=0、普通标题/拼音=1、演员=2、标签=3），
+     * 按 key 取 MIN(pri) 去重后 JOIN 回 movies —— **番号形命中整块排最前**，画质尾巴撞车的
+     * 普通标题命中次之，演员再次，标签垫底（搜"123"时，普通标题/标签里撞车的沉底，
+     * abc-123 这类真番号浮在第一屏；块内仍按 WorksSort 排）。
+     *
+     * `:isCode` 只在关键词是"番号形状"（归一化后含数字、无 GLOB 元字符）时为 1，
+     * 此时段内再拆出**番号段命中**：关键词前面紧邻字母或连字符（`abc-123` / `abc123456`
+     * / 拼音串 `abc123`）。区别于数字串里撞到 123（前面是数字）——
+     * 那类命中落回普通标题档。GLOB 大小写敏感，`[a-zA-Z]` 两头都盖住。
+     * 中文等普通词 isCode=0，整段短路，行为不变。
      * **不要改成逐行 EXISTS**：`COALESCE(x.seriesKey, x.mediaKey) = m.mediaKey` 里带表达式，
      * SQLite 用不上 seriesKey 索引，大库会退化成 O(n²)（平板上实测 2000+ 部时首次搜索要多等几秒）。
      * 现在的写法只对 movies 做一次标题/拼音扫描，演员与标签从各自的小表 join 过来，
@@ -387,26 +440,41 @@ interface MediaDao {
     @Query(
         "SELECT m.mediaKey, m.title, m.year, m.rating, m.posterPickCode, m.fanartPickCode, " +
             "m.extraFanartPickCodes, m.isEpisodeLike, m.videoPickCode, m.genre, m.videoName " +
-            "FROM movies m WHERE m.seriesKey IS NULL AND m.mediaKey IN (" +
-            // 片名 / 拼音 / 首字母（分集命中归到系列）
-            "SELECT COALESCE(x.seriesKey, x.mediaKey) FROM movies x " +
+            "FROM movies m JOIN (" +
+            // 四路命中共 key 去重，pri 取最小值（0=番号形标题 > 1=普通标题/拼音 > 2=演员 > 3=标签）；
+            // 别名不能用 rank/key（都是 SQLite 关键字，Room 的解析器直接拒绝）
+            "SELECT h.hitKey, MIN(h.pri) AS pri FROM (" +
+            // 番号形命中（仅 :isCode=1 时启用）：关键词前面紧邻字母/连字符 = 番号段，
+            // 画质尾巴（1080P 里 080 前是数字）不命中这段
+            "SELECT COALESCE(x.seriesKey, x.mediaKey) AS hitKey, 0 AS pri FROM movies x " +
+            "WHERE :isCode = 1 AND (" +
+            "    x.title LIKE :keyword || '%' " +
+            "    OR x.title GLOB ('*[a-zA-Z]-' || :keyword || '*') " +
+            "    OR x.title GLOB ('*[a-zA-Z]' || :keyword || '*') " +
+            "    OR (:pinyin <> '' AND x.titlePinyin GLOB ('*[a-zA-Z]' || :pinyin || '*'))" +
+            ") " +
+            "UNION ALL " +
+            // 普通片名 / 拼音 / 首字母子串（分集命中归到系列）
+            "SELECT COALESCE(x.seriesKey, x.mediaKey), 1 FROM movies x " +
             "WHERE x.title LIKE '%' || :keyword || '%' " +
             "   OR (:pinyin <> '' AND (x.titlePinyin LIKE '%' || :pinyin || '%' " +
             "       OR x.titleInitials LIKE '%' || :pinyin || '%')) " +
-            "UNION " +
+            "UNION ALL " +
             // 演员（挂在分集行上，归到系列）
-            "SELECT COALESCE(x.seriesKey, x.mediaKey) FROM movies x " +
+            "SELECT COALESCE(x.seriesKey, x.mediaKey), 2 FROM movies x " +
             "JOIN movie_actors ma ON x.mediaKey = ma.mediaKey " +
             "JOIN actors a ON ma.actorId = a.id " +
             "WHERE a.name LIKE '%' || :keyword || '%' " +
-            "UNION " +
+            "UNION ALL " +
             // 标签
-            "SELECT COALESCE(x.seriesKey, x.mediaKey) FROM movies x " +
+            "SELECT COALESCE(x.seriesKey, x.mediaKey), 3 FROM movies x " +
             "JOIN movie_tags mt ON x.mediaKey = mt.mediaKey " +
             "JOIN tags t ON mt.tagId = t.id " +
             "WHERE t.name LIKE '%' || :keyword || '%'" +
-            ") " +
-            "ORDER BY " +
+            ") h GROUP BY h.hitKey" +
+            ") hit ON hit.hitKey = m.mediaKey " +
+            "WHERE m.seriesKey IS NULL " +
+            "ORDER BY hit.pri, " +
                 // 排序按序号分派（见 WorksSort）：一条查询管全部，不写六条几乎一样的 SQL。
                 // DESC 的分支里 NULL 在 SQLite 自然沉底；ASC 的分支里 NULL 会顶到最前，
                 // 所以每个 ASC 都配一个 `(x IS NULL)` 前置项（0/1）把没值的行压到最后 ——
@@ -428,6 +496,7 @@ interface MediaDao {
     suspend fun searchAll(
         keyword: String,
         pinyin: String = "",
+        isCode: Boolean = false,
         limit: Int = 200,
         offset: Int = 0,
         sort: Int = 0,
@@ -463,12 +532,40 @@ interface MediaDao {
     )
     fun byRating(limit: Int = MEDIA_NO_LIMIT): Flow<List<MovieCard>>
 
+    /**
+     * **全部媒体库**的顶层条目：媒体库首页筛选的数据源（范围固定是"全部"，不按库收窄）。
+     *
+     * 口径与 [searchAll] / [byLibraryPaths] 一致：`seriesKey IS NULL`（分集归到系列卡），
+     * 排序也走同一套 [WorksSort] 序号分派 —— 首页筛选结果与海报墙看到的顺序才对得上。
+     * 不加 LIMIT：筛选选项（年份/演员/类型·标签）必须来自全量，漏掉后面的片子
+     * 会出现"勾了却没结果 / 有结果却没这个选项"。
+     */
+    @Query(
+        "SELECT mediaKey, title, year, rating, posterPickCode, fanartPickCode, extraFanartPickCodes, isEpisodeLike, videoPickCode, genre, videoName FROM movies " +
+            "WHERE seriesKey IS NULL " +
+            "ORDER BY " +
+                "CASE WHEN :sort = 0 THEN rating END DESC, " +
+                "CASE WHEN :sort = 5 THEN (rating IS NULL) END ASC, " +
+                "CASE WHEN :sort = 5 THEN rating END ASC, " +
+                "CASE WHEN :sort = 1 THEN premiered END DESC, " +
+                "CASE WHEN :sort = 6 THEN (premiered IS NULL) END ASC, " +
+                "CASE WHEN :sort = 6 THEN premiered END ASC, " +
+                "CASE WHEN :sort = 2 THEN COALESCE(dateAdded, scannedAt) END DESC, " +
+                "CASE WHEN :sort = 7 THEN (COALESCE(dateAdded, scannedAt) IS NULL) END ASC, " +
+                "CASE WHEN :sort = 7 THEN COALESCE(dateAdded, scannedAt) END ASC, " +
+                "CASE WHEN :sort = 3 THEN title END ASC, " +
+                "CASE WHEN :sort = 8 THEN title END DESC, " +
+                "CASE WHEN :sort = 4 THEN RANDOM() END, " +
+                "title ASC",
+    )
+    suspend fun allCards(sort: Int = 0): List<MovieCard>
+
     @Query(
         "SELECT mediaKey, title, year, rating, posterPickCode, fanartPickCode, extraFanartPickCodes, isEpisodeLike, videoPickCode, genre, videoName FROM movies " +
             // 精确等于（影片直接在库根目录）或以 库路径/ 开头：别用 LIKE 'x%'，
             // 否则库 "test" 会把库 "test001" 的影片也收进来。
             // seriesKey IS NULL：海报墙只出顶层条目（影片 / 系列本身），分集归到系列卡里选集
-            "WHERE (dirPath = :prefix OR dirPath LIKE :prefix || '/%') AND seriesKey IS NULL " +
+            "WHERE (dirPath = :prefix OR (dirPath >= (:prefix || '/') AND dirPath < (:prefix || '0'))) AND seriesKey IS NULL " +
             "ORDER BY " +
                 // 排序按序号分派（见 WorksSort）：一条查询管全部，不写六条几乎一样的 SQL。
                 // DESC 的分支里 NULL 在 SQLite 自然沉底；ASC 的分支里 NULL 会顶到最前，
@@ -494,19 +591,19 @@ interface MediaDao {
      * 多根媒体库：任一路径匹配（精确等于或以其为前缀）即纳入。
      *
      * ☠ 每个参数都要先判 `<> ''`：库里不足 5 根时调用方会把空位补成空串，
-     *   而 `dirPath LIKE :pN || '/%'` 在 `:pN = ''` 时等于 `LIKE '/%'` ——
-     *   **匹配所有以 `/` 开头的路径**，也就是别的库整片漏进来。
+     *   而空前缀的范围条件会从 `'/'` 开始 —— **匹配所有以 `/` 开头的路径**，
+     *   也就是别的库整片漏进来。
      *   实测：根为 `/示例目录`（选目录器在根层给的就是带前导斜杠的形态）的库，
      *   会把它的条目漏进根为 `test/刮削测试` 的库，18 部 = 7 + 11。
      */
     @Query(
         "SELECT mediaKey, title, year, rating, posterPickCode, fanartPickCode, extraFanartPickCodes, isEpisodeLike, videoPickCode, genre, videoName FROM movies " +
             "WHERE seriesKey IS NULL AND (" +
-            "(:p0 <> '' AND (dirPath = :p0 OR dirPath LIKE :p0 || '/%')) " +
-            "OR (:p1 <> '' AND (dirPath = :p1 OR dirPath LIKE :p1 || '/%')) " +
-            "OR (:p2 <> '' AND (dirPath = :p2 OR dirPath LIKE :p2 || '/%')) " +
-            "OR (:p3 <> '' AND (dirPath = :p3 OR dirPath LIKE :p3 || '/%')) " +
-            "OR (:p4 <> '' AND (dirPath = :p4 OR dirPath LIKE :p4 || '/%'))) " +
+            "(:p0 <> '' AND (dirPath = :p0 OR (dirPath >= (:p0 || '/') AND dirPath < (:p0 || '0')))) " +
+            "OR (:p1 <> '' AND (dirPath = :p1 OR (dirPath >= (:p1 || '/') AND dirPath < (:p1 || '0')))) " +
+            "OR (:p2 <> '' AND (dirPath = :p2 OR (dirPath >= (:p2 || '/') AND dirPath < (:p2 || '0')))) " +
+            "OR (:p3 <> '' AND (dirPath = :p3 OR (dirPath >= (:p3 || '/') AND dirPath < (:p3 || '0')))) " +
+            "OR (:p4 <> '' AND (dirPath = :p4 OR (dirPath >= (:p4 || '/') AND dirPath < (:p4 || '0'))))) " +
             "ORDER BY " +
                 // 排序按序号分派（见 WorksSort）：一条查询管全部，不写六条几乎一样的 SQL。
                 // DESC 的分支里 NULL 在 SQLite 自然沉底；ASC 的分支里 NULL 会顶到最前，
@@ -546,11 +643,11 @@ interface MediaDao {
     @Query(
         "SELECT fanartPickCode FROM movies " +
             "WHERE seriesKey IS NULL AND fanartPickCode IS NOT NULL AND fanartPickCode != '' AND (" +
-            "(:p0 <> '' AND (dirPath = :p0 OR dirPath LIKE :p0 || '/%')) " +
-            "OR (:p1 <> '' AND (dirPath = :p1 OR dirPath LIKE :p1 || '/%')) " +
-            "OR (:p2 <> '' AND (dirPath = :p2 OR dirPath LIKE :p2 || '/%')) " +
-            "OR (:p3 <> '' AND (dirPath = :p3 OR dirPath LIKE :p3 || '/%')) " +
-            "OR (:p4 <> '' AND (dirPath = :p4 OR dirPath LIKE :p4 || '/%')))",
+            "(:p0 <> '' AND (dirPath = :p0 OR (dirPath >= (:p0 || '/') AND dirPath < (:p0 || '0')))) " +
+            "OR (:p1 <> '' AND (dirPath = :p1 OR (dirPath >= (:p1 || '/') AND dirPath < (:p1 || '0')))) " +
+            "OR (:p2 <> '' AND (dirPath = :p2 OR (dirPath >= (:p2 || '/') AND dirPath < (:p2 || '0')))) " +
+            "OR (:p3 <> '' AND (dirPath = :p3 OR (dirPath >= (:p3 || '/') AND dirPath < (:p3 || '0')))) " +
+            "OR (:p4 <> '' AND (dirPath = :p4 OR (dirPath >= (:p4 || '/') AND dirPath < (:p4 || '0')))))",
     )
     suspend fun backdropsInPaths(p0: String, p1: String, p2: String, p3: String, p4: String): List<String>
 
@@ -558,7 +655,7 @@ interface MediaDao {
     @Query(
         "SELECT fanartPickCode FROM movies " +
             "WHERE seriesKey IS NULL AND fanartPickCode IS NOT NULL AND fanartPickCode != '' " +
-            "AND (dirPath = :prefix OR dirPath LIKE :prefix || '/%')",
+            "AND (dirPath = :prefix OR (dirPath >= (:prefix || '/') AND dirPath < (:prefix || '0')))",
     )
     suspend fun backdropsInPath(prefix: String): List<String>
 
@@ -576,7 +673,7 @@ interface MediaDao {
     @Query(
         "SELECT DISTINCT posterPickCode FROM movies " +
             "WHERE seriesKey IS NULL AND posterPickCode IS NOT NULL AND posterPickCode != '' " +
-            "AND (dirPath = :prefix OR dirPath LIKE :prefix || '/%') " +
+            "AND (dirPath = :prefix OR (dirPath >= (:prefix || '/') AND dirPath < (:prefix || '0'))) " +
             "ORDER BY COALESCE(dateAdded, scannedAt) DESC, mediaKey LIMIT :limit",
     )
     suspend fun posterSamplesInPath(prefix: String, limit: Int = 24): List<String>
@@ -598,11 +695,11 @@ interface MediaDao {
     @Query(
         "SELECT COUNT(*) FROM movies " +
             "WHERE seriesKey IS NULL AND (" +
-            "(:p0 <> '' AND (dirPath = :p0 OR dirPath LIKE :p0 || '/%')) " +
-            "OR (:p1 <> '' AND (dirPath = :p1 OR dirPath LIKE :p1 || '/%')) " +
-            "OR (:p2 <> '' AND (dirPath = :p2 OR dirPath LIKE :p2 || '/%')) " +
-            "OR (:p3 <> '' AND (dirPath = :p3 OR dirPath LIKE :p3 || '/%')) " +
-            "OR (:p4 <> '' AND (dirPath = :p4 OR dirPath LIKE :p4 || '/%')))",
+            "(:p0 <> '' AND (dirPath = :p0 OR (dirPath >= (:p0 || '/') AND dirPath < (:p0 || '0')))) " +
+            "OR (:p1 <> '' AND (dirPath = :p1 OR (dirPath >= (:p1 || '/') AND dirPath < (:p1 || '0')))) " +
+            "OR (:p2 <> '' AND (dirPath = :p2 OR (dirPath >= (:p2 || '/') AND dirPath < (:p2 || '0')))) " +
+            "OR (:p3 <> '' AND (dirPath = :p3 OR (dirPath >= (:p3 || '/') AND dirPath < (:p3 || '0')))) " +
+            "OR (:p4 <> '' AND (dirPath = :p4 OR (dirPath >= (:p4 || '/') AND dirPath < (:p4 || '0')))))",
     )
     suspend fun movieCountInPaths(p0: String, p1: String, p2: String, p3: String, p4: String): Int
 
@@ -847,6 +944,38 @@ interface MediaDao {
     )
     suspend fun episodesOfSeries(seriesKey: String): List<MovieCard>
 
+    // ---- 视频替换（实验室开关，见 VideoReplaceDialog）----
+
+    /**
+     * 「视频替换」的粗筛：按关键词（文件名清洗出的检索词或用户手输）在**所有库**里找顶层影片。
+     *
+     * title 或目录路径 LIKE 命中即算候选 —— 只负责捞出来，相似度打分与挑选交给对话框做
+     *（LIKE 只能查子串，"最后的生还者"查不到"最后生还者"，相似层在 UI 侧补，见
+     * VideoReplaceDialog.matchMoviesForReplace）。分集行（seriesKey 非空）不进候选：
+     * 它们跟着系列/多文件条目走，替换时按"选原片"处理。
+     */
+    @Query(
+        "SELECT m.mediaKey AS mediaKey, m.title AS title, m.year AS year, m.rating AS rating, " +
+            "m.posterPickCode AS posterPickCode, m.fanartPickCode AS fanartPickCode, " +
+            "m.isEpisodeLike AS isEpisodeLike, m.videoPickCode AS videoPickCode, m.videoName AS videoName, " +
+            "m.dirPath AS dirPath " +
+            "FROM movies m WHERE m.seriesKey IS NULL AND (" +
+            "m.title LIKE '%' || :kw || '%' OR m.dirPath LIKE '%' || :kw || '%') " +
+            "ORDER BY m.title ASC LIMIT :limit",
+    )
+    suspend fun matchMoviesForReplace(kw: String, limit: Int = 30): List<ReplaceMatchCard>
+
+    /**
+     * 系列 / 分 CD 条目的**有视频的分片行**：顶层行没有 videoFid 时，替换的"原片"从这里挑
+     *（一部剧挑一集、分 CD 挑一张盘）。媒体行自己的 videoFid/videoName 已经把信息带齐了。
+     */
+    @Query(
+        "SELECT mediaKey AS mediaKey, title AS title, videoName AS videoName, videoFid AS videoFid, " +
+            "videoPickCode AS videoPickCode, dirCid AS dirCid, dirPath AS dirPath " +
+            "FROM movies WHERE seriesKey = :seriesKey AND videoFid IS NOT NULL",
+    )
+    suspend fun replaceCandParts(seriesKey: String): List<ReplaceCandPart>
+
     /** 系列下分集的**富信息**（详情页选集用）：带每集简介/首播 + join episodes 拿季/集号 */
     @Query(
         "SELECT m.mediaKey AS mediaKey, m.title AS title, m.plot AS plot, m.premiered AS premiered, " +
@@ -910,7 +1039,7 @@ interface MediaDao {
      */
     @Query(
         "SELECT mediaKey, seriesKey, dirCid, dirPath, title FROM movies " +
-            "WHERE dirPath = :path OR dirPath LIKE :path || '/%'",
+            "WHERE dirPath = :path OR (dirPath >= (:path || '/') AND dirPath < (:path || '0'))",
     )
     suspend fun migrationRowsUnderPath(path: String): List<MigrationRow>
 
@@ -955,34 +1084,51 @@ interface MediaDao {
     /** 删库 / 流水线同步前先收集要清缓存的 pick_code（投影，不取整个实体） */
     @Query(
         "SELECT nfoPickCode, posterPickCode, fanartPickCode, thumbPickCode, videoPickCode, extraFanartPickCodes FROM movies " +
-            "WHERE dirPath = :prefix OR dirPath LIKE :prefix || '/%'",
+            "WHERE dirPath = :prefix OR (dirPath >= (:prefix || '/') AND dirPath < (:prefix || '0'))",
     )
     suspend fun pickCodesInPath(prefix: String): List<MediaPickCodes>
 
+    /**
+     * 删库前收集**分集 / 分 CD** 的 pick_code（同 [pickCodesInPath]，但读 episodes 表）。
+     *
+     * movies.videoPickCode 只对"一条行就是一个视频"的片有值；系列父行和分 CD 合成行是 null，
+     * 播放/缩略图/nfo 都挂在 episodes 上 —— 不收集它们，删库后这些缓存与观看历史就成了孤儿。
+     */
+    @Query(
+        "SELECT e.videoPickCode, e.thumbPickCode, e.nfoPickCode FROM episodes e " +
+            "JOIN movies m ON m.mediaKey = e.mediaKey " +
+            "WHERE m.dirPath = :prefix OR (m.dirPath >= (:prefix || '/') AND m.dirPath < (:prefix || '0'))",
+    )
+    suspend fun episodePickCodesInPath(prefix: String): List<EpisodePickCodes>
+
     @Query(
         "DELETE FROM movie_actors WHERE mediaKey IN " +
-            "(SELECT mediaKey FROM movies WHERE dirPath = :prefix OR dirPath LIKE :prefix || '/%')",
+            "(SELECT mediaKey FROM movies WHERE dirPath = :prefix OR (dirPath >= (:prefix || '/') AND dirPath < (:prefix || '0')))",
     )
     suspend fun unlinkActorsInPath(prefix: String)
 
     @Query(
         "DELETE FROM movie_tags WHERE mediaKey IN " +
-            "(SELECT mediaKey FROM movies WHERE dirPath = :prefix OR dirPath LIKE :prefix || '/%')",
+            "(SELECT mediaKey FROM movies WHERE dirPath = :prefix OR (dirPath >= (:prefix || '/') AND dirPath < (:prefix || '0')))",
     )
     suspend fun unlinkTagsInPath(prefix: String)
 
     @Query(
         "DELETE FROM episodes WHERE mediaKey IN " +
-            "(SELECT mediaKey FROM movies WHERE dirPath = :prefix OR dirPath LIKE :prefix || '/%')",
+            "(SELECT mediaKey FROM movies WHERE dirPath = :prefix OR (dirPath >= (:prefix || '/') AND dirPath < (:prefix || '0')))",
     )
     suspend fun deleteEpisodesInPath(prefix: String)
 
-    @Query("DELETE FROM movies WHERE dirPath = :prefix OR dirPath LIKE :prefix || '/%'")
+    @Query("DELETE FROM movies WHERE dirPath = :prefix OR (dirPath >= (:prefix || '/') AND dirPath < (:prefix || '0'))")
     suspend fun deleteMoviesInPath(prefix: String)
 
     /** 扫描状态也要清：不清的话重新建一个同路径的库，增量扫描会把这些目录当成"已扫过"而全部跳过 */
-    @Query("DELETE FROM scan_state WHERE dirPath = :prefix OR dirPath LIKE :prefix || '/%'")
+    @Query("DELETE FROM scan_state WHERE dirPath = :prefix OR (dirPath >= (:prefix || '/') AND dirPath < (:prefix || '0'))")
     suspend fun deleteScanStateInPath(prefix: String)
+
+    /** 媒体库全删光后的残留清理：扫描状态按目录路径记，库表为空时已经没有任何引用 */
+    @Query("DELETE FROM scan_state")
+    suspend fun clearAllScanState()
 
     /** 删除一个库根下的全部索引（影片 + 演员/标签关联 + 分集 + 扫描状态）。多根库对每根各调一次 */
     @Transaction
@@ -1093,7 +1239,7 @@ interface MediaDao {
     @Query(
         "SELECT DISTINCT a.id AS id, a.name AS name, a.avatarPickCode AS avatarPickCode, " +
             "a.avatarDirCid AS avatarDirCid FROM actors a JOIN movie_actors ma ON ma.actorId = a.id " +
-            "WHERE ma.mediaKey IN (SELECT mediaKey FROM movies WHERE dirPath = :prefix OR dirPath LIKE :prefix || '/%') " +
+            "WHERE ma.mediaKey IN (SELECT mediaKey FROM movies WHERE dirPath = :prefix OR (dirPath >= (:prefix || '/') AND dirPath < (:prefix || '0'))) " +
             "AND a.avatarPickCode IS NOT NULL",
     )
     suspend fun actorAvatarsInPath(prefix: String): List<ActorAvatarRef>
@@ -1306,8 +1452,15 @@ interface MediaDao {
      * 文件页**删掉一个目录**时先拿它清衍生记录（观影历史 / 扫描记录的新增列表），
      * 再删索引 —— 顺序与扫描器的陈旧清理、MovieDeleter 是同一条约定。
      */
-    @Query("SELECT mediaKey FROM movies WHERE dirPath = :prefix OR dirPath LIKE :prefix || '/%'")
+    @Query("SELECT mediaKey FROM movies WHERE dirPath = :prefix OR (dirPath >= (:prefix || '/') AND dirPath < (:prefix || '0'))")
     suspend fun mediaKeysInPath(prefix: String): List<String>
+
+    /**
+     * 这个路径下（含子目录）全部扫描状态行 —— 「目录树扫描」的删除检测用：
+     * 索引里记过的目录路径拿去和树里的路径集合比，树里没有的就是云盘上已经没了的。
+     */
+    @Query("SELECT * FROM scan_state WHERE dirPath = :prefix OR (dirPath >= (:prefix || '/') AND dirPath < (:prefix || '0'))")
+    suspend fun scanStatesInPath(prefix: String): List<ScanStateEntity>
 
     /**
      * 这个目录里还剩多少条索引。
@@ -1317,6 +1470,15 @@ interface MediaDao {
      */
     @Query("SELECT COUNT(*) FROM movies WHERE sourceDirKey = :dirKey")
     suspend fun rowsInDir(dirKey: String): Int
+
+    /**
+     * 这个目录里各条目的**视频文件名**（可能为 null 的行不返回，调用方以空判断"没法核对"）。
+     *
+     * 「目录树扫描」首轮弱判据用：树里这个目录的子项名字集合是现成的，索引里能拿出来对的
+     * 只有视频名（nfo/海报的名字没存，是按前缀推导的）—— 名单都在 = 没有视频被删/改名。
+     */
+    @Query("SELECT videoName FROM movies WHERE sourceDirKey = :dirKey AND videoName IS NOT NULL")
+    suspend fun videoNamesInDir(dirKey: String): List<String>
 
     // ---- 媒体库（用户手动新建的库，一个库可含多个云盘根路径）----
     @Insert
@@ -1379,10 +1541,14 @@ interface MediaDao {
     @Query("SELECT * FROM libraries WHERE id = :id")
     suspend fun library(id: Long): MediaLibraryEntity?
 
+    /** 库表条数：删完最后一个库时用来判断"是不是该清残留缓存/历史了" */
+    @Query("SELECT COUNT(*) FROM libraries")
+    suspend fun libraryCount(): Int
+
     /** 库内影片数（与 byLibraryPath 同一套路径匹配规则）。**也要 seriesKey IS NULL**，否则会连分集一起数进去 */
     @Query(
         "SELECT COUNT(*) FROM movies " +
-            "WHERE (dirPath = :prefix OR dirPath LIKE :prefix || '/%') AND seriesKey IS NULL",
+            "WHERE (dirPath = :prefix OR (dirPath >= (:prefix || '/') AND dirPath < (:prefix || '0'))) AND seriesKey IS NULL",
     )
     suspend fun movieCountIn(prefix: String): Int
     @Query("DELETE FROM libraries WHERE id = :id")
@@ -1433,19 +1599,18 @@ interface MediaDao {
      * [WatchHistoryRow.name]（文件名），列表**不会因此空一行**。`inLibrary` 就是这个命中
      * 标记：「继续观看」横排只出 [WatchHistoryRow.inLibrary] 的行，孤儿行只在观影历史页
      * 留着（那边有"文件名"可认，横排上只有一张没头没名的死卡）。
+     *
+     * ★ 只观察 watch_history，不观察 movies：扫描/刮削每写入一条 movies 都会让普通 Room
+     *   Flow 失效并重跑这个 join（一季几十集就是几十次，整库扫描时首页持续抖）。界面在
+     *   删除/扫描完成等 movies 可能变化的节点重新订阅（wallTick / scanFinishedAt / logs），
+     *   就能在历史或库元数据变化时刷新，又不被逐条入库拖着跑。
      */
-    @Query(
-        "SELECT h.itemKey AS itemKey, h.name AS name, h.positionMs AS positionMs, " +
-            "h.durationMs AS durationMs, h.updatedAt AS updatedAt, h.local AS local, " +
-            "COALESCE(m.posterPickCode, s.posterPickCode) AS posterPickCode, " +
-            "COALESCE(s.title, m.title) AS libraryTitle, m.title AS ownTitle, " +
-            "m.mediaKey IS NOT NULL AS inLibrary " +
-            "FROM watch_history h " +
-            "LEFT JOIN movies m ON m.videoPickCode = h.itemKey " +
-            "LEFT JOIN movies s ON s.mediaKey = m.seriesKey " +
-            "ORDER BY h.updatedAt DESC LIMIT :limit",
-    )
-    fun watchHistoryRows(limit: Int = 500): Flow<List<WatchHistoryRow>>
+    @RawQuery(observedEntities = [WatchHistoryEntity::class])
+    fun watchHistoryRowsRaw(query: SupportSQLiteQuery): Flow<List<WatchHistoryRow>>
+
+    /** 入口保持原来的调用方式；SQL 见 [WATCH_HISTORY_ROWS_SQL] */
+    fun watchHistoryRows(limit: Int = 500): Flow<List<WatchHistoryRow>> =
+        watchHistoryRowsRaw(SimpleSQLiteQuery(WATCH_HISTORY_ROWS_SQL, arrayOf<Any>(limit)))
 
     @Query("SELECT * FROM watch_history WHERE itemKey = :key")
     suspend fun watchHistoryOf(key: String): WatchHistoryEntity?
@@ -1469,7 +1634,10 @@ interface MediaDao {
      */
     @Query(
         "SELECT videoPickCode FROM movies " +
-            "WHERE (mediaKey IN (:keys) OR seriesKey IN (:keys)) AND videoPickCode IS NOT NULL",
+            "WHERE (mediaKey IN (:keys) OR seriesKey IN (:keys)) AND videoPickCode IS NOT NULL " +
+            "UNION " +
+            "SELECT e.videoPickCode FROM episodes e JOIN movies m ON m.mediaKey = e.mediaKey " +
+            "WHERE (m.mediaKey IN (:keys) OR m.seriesKey IN (:keys)) AND e.videoPickCode IS NOT NULL",
     )
     suspend fun videoPickCodesOfMovies(keys: List<String>): List<String>
 
@@ -1480,14 +1648,27 @@ interface MediaDao {
      */
     @Query(
         "SELECT videoPickCode FROM movies " +
-            "WHERE (dirPath = :prefix OR dirPath LIKE :prefix || '/%') AND videoPickCode IS NOT NULL",
+            "WHERE (dirPath = :prefix OR (dirPath >= (:prefix || '/') AND dirPath < (:prefix || '0'))) AND videoPickCode IS NOT NULL",
     )
     suspend fun videoPickCodesInPath(prefix: String): List<String>
+
+    /** 同目录下分集 / 分 CD 的视频 pick_code（[videoPickCodesInPath] 只覆盖单视频行）。 */
+    @Query(
+        "SELECT e.videoPickCode FROM episodes e JOIN movies m ON m.mediaKey = e.mediaKey " +
+            "WHERE (m.dirPath = :prefix OR (m.dirPath >= (:prefix || '/') AND m.dirPath < (:prefix || '0'))) " +
+            "AND e.videoPickCode IS NOT NULL",
+    )
+    suspend fun episodeVideoPickCodesInPath(prefix: String): List<String>
 
     /** 删库/清目录时把"继续观看"里这些片的历史一并清掉（云端没了的片不该还留在继续观看里） */
     @Transaction
     suspend fun deleteWatchHistoryInPath(prefix: String) {
-        videoPickCodesInPath(prefix).chunked(300).forEach { deleteWatchHistoryByKeys(it) }
+        // movies 只覆盖"单视频行"；系列 / 分 CD 的可播放文件在 episodes，漏了它们
+        // 观看历史就会在删库后继续挂着（用户报过：库删完了历史还在）
+        (videoPickCodesInPath(prefix) + episodeVideoPickCodesInPath(prefix))
+            .distinct()
+            .chunked(300)
+            .forEach { deleteWatchHistoryByKeys(it) }
     }
 
     @Query("DELETE FROM watch_history")
@@ -1689,7 +1870,7 @@ interface MediaDao {
         "SELECT mediaKey, title, year, videoPickCode, videoName, dirCid, dirPath, isEpisodeLike FROM movies " +
             "WHERE seriesKey IS NULL AND isEpisodeLike = 0 AND videoPickCode IS NOT NULL AND videoPickCode != '' " +
             "AND (nfoPickCode IS NULL OR nfoPickCode = '') " +
-            "AND (dirPath = :prefix OR dirPath LIKE :prefix || '/%') " +
+            "AND (dirPath = :prefix OR (dirPath >= (:prefix || '/') AND dirPath < (:prefix || '0'))) " +
             "ORDER BY title ASC",
     )
     suspend fun scrapeTargetsInPath(prefix: String): List<ScrapeTarget>
@@ -1707,5 +1888,20 @@ interface MediaDao {
     private companion object {
         /** 扫描记录最多留这么多条（每次启动的自动扫描也算一次，不裁会一直涨） */
         const val SCAN_LOG_KEEP = 200
+
+        /**
+         * 观影历史 + 库内元数据（与旧 @Query 完全一致）。
+         * 用 @RawQuery + observedEntities 只监听 watch_history，原因见 [watchHistoryRowsRaw]。
+         */
+        const val WATCH_HISTORY_ROWS_SQL =
+            "SELECT h.itemKey AS itemKey, h.name AS name, h.positionMs AS positionMs, " +
+                "h.durationMs AS durationMs, h.updatedAt AS updatedAt, h.local AS local, " +
+                "COALESCE(m.posterPickCode, s.posterPickCode) AS posterPickCode, " +
+                "COALESCE(s.title, m.title) AS libraryTitle, m.title AS ownTitle, " +
+                "m.mediaKey IS NOT NULL AS inLibrary " +
+                "FROM watch_history h " +
+                "LEFT JOIN movies m ON m.videoPickCode = h.itemKey " +
+                "LEFT JOIN movies s ON s.mediaKey = m.seriesKey " +
+                "ORDER BY h.updatedAt DESC LIMIT ?"
     }
 }

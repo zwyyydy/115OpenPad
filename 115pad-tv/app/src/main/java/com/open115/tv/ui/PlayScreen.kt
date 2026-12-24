@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -54,6 +55,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
@@ -95,6 +97,7 @@ import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.TrackSelectionOverride
+import androidx.media3.common.VideoSize
 import androidx.media3.common.text.CueGroup
 import androidx.media3.datasource.HttpDataSource
 import androidx.media3.ui.CaptionStyleCompat
@@ -193,6 +196,16 @@ internal fun PlayScreen(
     val player = remember(request, decodeMode) {
         buildTvPlayer(context, request, softwareDecode = decodeMode == TvProtocol.DECODE_SW)
     }
+
+    /**
+     * 当前视频的显示宽高比（宽 / 高），null = 还不知道（起播前 / 纯音频）。
+     *
+     * ★ 为什么要它：SurfaceView 的缓冲区会被**拉伸到视图大小**。视图铺满整块屏幕（16:9）时，
+     *   4:3 / 9:16 / 2.35:1 的片源全被拉成 16:9（用户报的"非 16:9 视频变形"）。
+     *   与 ExoPlayer 的 PlayerView 同一套做法：SurfaceView 按视频比例摆、居中，四周留黑边。
+     *   换集 / 换清晰度时先清回 null（新视频尺寸还没报上来），等 onVideoSizeChanged 再定。
+     */
+    var videoAspect by remember(player) { mutableStateOf<Float?>(null) }
 
     var controlsVisible by remember { mutableStateOf(false) }
 
@@ -385,6 +398,8 @@ internal fun PlayScreen(
         audioIndex = -1
         seekHint = null
         speedHint = null
+        // 新片源的尺寸要等 onVideoSizeChanged 才知道：先清掉旧比例，避免换集瞬间沿用上一集的画幅
+        videoAspect = null
         // 外挂字幕挂在队列条目上：换档位/刷新直链仍是同一集，字幕跟着走；换集后自然换成新一集的
         player.setMediaItem(buildMediaItem(url, mime, currentQueueItem()?.subs.orEmpty()))
         player.prepare()
@@ -750,6 +765,16 @@ internal fun PlayScreen(
                 isPlaying = playing
             }
 
+            override fun onVideoSizeChanged(videoSize: VideoSize) {
+                // 与 PlayerView 的 AspectRatioFrameLayout 同一口径：宽 × 像素宽高比 / 高。
+                // 尺寸未知（0×0，纯音频 / 还没出画）就退回未知，渲染面保持铺满
+                videoAspect = if (videoSize.width > 0 && videoSize.height > 0) {
+                    videoSize.width * videoSize.pixelWidthHeightRatio / videoSize.height
+                } else {
+                    null
+                }
+            }
+
             override fun onPlaybackStateChanged(playbackState: Int) {
                 playerState = playbackState
                 isBuffering = playbackState == Player.STATE_BUFFERING
@@ -796,6 +821,20 @@ internal fun PlayScreen(
         }
         player.addListener(listener)
         onDispose { player.removeListener(listener) }
+    }
+
+    // HLS 只有声音没画面：视频轨全被过滤了（AV1/HEVC 10bit 这类电视解不了的编码）。
+    // 等 2.5 秒确认一直没出画再提示 —— 音轨/视频轨先后到达时不要误报。
+    LaunchedEffect(playerState, videoAspect, errorText) {
+        if (playerState != Player.STATE_READY || videoAspect != null || errorText != null) return@LaunchedEffect
+        delay(2_500)
+        val mime = player.currentMediaItem?.localConfiguration?.mimeType
+        val hasAudio = player.currentTracks.groups.any { it.type == C.TRACK_TYPE_AUDIO && it.isSupported }
+        if (mime == MimeTypes.APPLICATION_M3U8 && videoAspect == null && errorText == null && hasAudio) {
+            player.pause()
+            errorText = "这个视频流没有画面：电视解不了它的视频编码（AV1 等），只有声音。\n" +
+                "请在浏览器里换 H.264/720p 的线路再投"
+        }
     }
 
     // 位置轮询：同时是向 PlayBus 上报状态的心跳（平板 /status 与常驻通知都读它）
@@ -1134,16 +1173,29 @@ internal fun PlayScreen(
                 }
             },
     ) {
-        AndroidView(
-            factory = { ctx ->
-                SurfaceView(ctx).also { sv -> player.setVideoSurfaceView(sv) }
-            },
-            modifier = Modifier.fillMaxSize(),
-        )
+        // 渲染面按**视频比例**摆、居中（没拿到尺寸时铺满）：
+        // SurfaceView 的缓冲区会被拉伸到视图大小，铺满 16:9 的屏幕就会把 4:3 / 9:16 拉变形。
+        // 字幕层用同一个尺寸，字幕才贴在画面里、不会落到黑边上。
+        //
+        // ★ 渲染面的 AndroidView 必须 `key(player)`：AndroidView 的 factory 只在**首次**组合时跑一次，
+        //   换播放器（重新投屏 / 切硬软解）时如果复用同一个 SurfaceView，新播放器就永远拿不到
+        //   surface —— 实测第二部片一直 0×0、画面停在上一部的最后一帧（真机上表现为"投第二部没反应"）。
+        //   换 key 让节点重建，factory 才会对新播放器调 setVideoSurfaceView。
+        val videoFrameModifier = videoAspect?.let { aspect ->
+            Modifier.align(Alignment.Center).aspectRatio(aspect)
+        } ?: Modifier.fillMaxSize()
+        key(player) {
+            AndroidView(
+                factory = { ctx ->
+                    SurfaceView(ctx).also { sv -> player.setVideoSurfaceView(sv) }
+                },
+                modifier = videoFrameModifier,
+            )
+        }
 
         AndroidView(
             factory = { subtitleView },
-            modifier = Modifier.fillMaxSize(),
+            modifier = videoFrameModifier,
             update = { it.setCues(player.currentCues.cues) },
         )
 

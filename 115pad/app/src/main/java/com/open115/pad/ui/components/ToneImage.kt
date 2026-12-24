@@ -8,10 +8,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.painter.ColorPainter
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.IntSize
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import com.open115.pad.ui.theme.cachedTone
-import com.open115.pad.ui.theme.computeTone
 import com.open115.pad.ui.theme.rememberToneColor
 import kotlinx.coroutines.launch
 
@@ -27,6 +27,19 @@ import kotlinx.coroutines.launch
  *
  * [showPlaceholder] = false 时不画占位/错误色块：调用方自己垫了类型角标这类兜底时用它，
  * 否则加载中与加载失败都会用一块不透明色把兜底图标盖掉（文件夹 fco 为空串踩过这个坑）。
+ *
+ * [computeTone] = false 时**加载成功后不再取主色**。网格（海报墙/作品页）用它：
+ * 那里一屏几十张、还会快速滑动，为了一个"下次才有用"的占位色而给每一张图多解一次码，
+ * 解码队列被自己塞满，正在滑动的时候反而更卡 —— 详情页这种一屏一张的地方才值得取。
+ *
+ * [memoryCacheKey] 显式指定 Coil 的内存键：默认键里带请求尺寸，同一张图换个尺寸显示
+ * 就必然 miss、要重新解码。海报网格与详情页共用一把键（见 [PosterImage]），卡片已经解码
+ * 好的位图能直接带进详情页首帧。
+ *
+ * [requestSize] 显式指定解码尺寸（像素）。配 [memoryCacheKey] 用：Coil 的 INEXACT 校验
+ * 只认「缓存不比请求小」的复用，把请求尺寸钉成缓存那张位图的尺寸才不会判失效。
+ *
+ * [onSuccess] 加载成功（含内存命中）时回调，给"高清层解码完再淡入"这类交接用。
  */
 @Composable
 fun ToneAwareAsyncImage(
@@ -34,18 +47,27 @@ fun ToneAwareAsyncImage(
     modifier: Modifier,
     contentScale: ContentScale,
     showPlaceholder: Boolean = true,
+    computeTone: Boolean = true,
+    memoryCacheKey: String? = null,
+    requestSize: IntSize? = null,
+    onSuccess: (() -> Unit)? = null,
 ) {
     val ctx = LocalContext.current
     val key = if (model is ImageRequest) model.data.toString() else model.toString()
     val fallback = MaterialTheme.colorScheme.surfaceVariant
     val tone = remember(key) { cachedTone(key) }
     val scope = rememberCoroutineScope()
-    val request = remember(key) {
+    val request = remember(key, memoryCacheKey, requestSize) {
         // ★ 不要开 crossfade：Coil 的交叉淡入 + ColorPainter 占位在"命中内存缓存"的第二次
         //   加载里会把占位色一直留在画面上（实测海报墙变成一格格纯色块）。
         //   占位本身就是主色，首帧已经不会白闪，淡入收益不大。
-        if (model is ImageRequest) model.newBuilder().build()
-        else ImageRequest.Builder(ctx).data(model).build()
+        //   另外网格滚动时每张新图都在做 alpha 动画，等于白送一堆混合与动画状态。
+        val builder = if (model is ImageRequest) model.newBuilder() else ImageRequest.Builder(ctx).data(model)
+        builder.crossfade(false)
+        if (memoryCacheKey != null) builder.memoryCacheKey(memoryCacheKey)
+        // 显式 size 优先于布局尺寸（AsyncImagePainter 只在没配 sizeResolver 时才用约束）
+        if (requestSize != null) builder.size(requestSize.width, requestSize.height)
+        builder.build()
     }
     AsyncImage(
         model = request,
@@ -55,10 +77,11 @@ fun ToneAwareAsyncImage(
         placeholder = if (showPlaceholder) ColorPainter(tone ?: fallback) else null,
         error = if (showPlaceholder) ColorPainter(tone ?: fallback) else null,
         onSuccess = {
+            onSuccess?.invoke()
             // 首次出现：图已经在内存缓存里了，顺手算一次主色，下次就能直接用
-            if (tone == null) {
+            if (computeTone && tone == null) {
                 scope.launch {
-                    computeTone(ctx, model)?.let { rememberToneColor(key, it) }
+                    com.open115.pad.ui.theme.computeTone(ctx, model)?.let { rememberToneColor(key, it) }
                 }
             }
         },

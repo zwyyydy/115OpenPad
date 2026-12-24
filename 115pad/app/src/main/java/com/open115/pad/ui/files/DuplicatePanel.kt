@@ -713,7 +713,7 @@ private fun VersionCard(
                         .padding(top = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Thumb(m.item, Modifier.size(36.dp).clip(RoundedCornerShape(6.dp)), iconSize = 20)
+                    Thumb(m.item, Modifier.size(36.dp).clip(RoundedCornerShape(8.dp)), iconSize = 20)
                     Column(Modifier.weight(1f).padding(start = 8.dp)) {
                         Text(
                             m.name,
@@ -949,7 +949,7 @@ private fun CopyRow(
                 modifier = Modifier.size(24.dp),
             )
         }
-        Thumb(f.item, Modifier.size(36.dp).clip(RoundedCornerShape(6.dp)), iconSize = 20)
+        Thumb(f.item, Modifier.size(36.dp).clip(RoundedCornerShape(8.dp)), iconSize = 20)
         Column(Modifier.weight(1f).padding(start = 8.dp)) {
             Text(
                 f.name,

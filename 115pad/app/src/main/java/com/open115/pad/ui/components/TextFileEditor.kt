@@ -51,7 +51,10 @@ fun TextFileEditorDialog(
     ) {
         Surface(
             modifier = Modifier.fillMaxSize(),
-            color = MaterialTheme.colorScheme.background,
+            // 全屏覆盖在文件页/DualPane 之上：容器必须实底。壁纸模式下 colorScheme.background
+            // 被整体调透明（Theme.kt 随遮罩联动），用它会把这底下的文件列表叠印进编辑器，
+            // 取永远实底、跟随主题的 AppColors.BgSolid（黑暗模式下是实底冷灰）。
+            color = com.open115.pad.ui.theme.AppColors.BgSolid,
         ) {
             Column(
                 Modifier

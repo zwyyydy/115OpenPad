@@ -17,9 +17,16 @@ private const val TAG = "PadTvDiscover"
  * 一条报文就带齐了设备名与端口，不需要再跟任何后续请求——发现耗时也就固定在 2 秒左右。
  *
  * 收不到应答不算异常（家里没装电视端时本来就该是空的），调用方把两个发现器的结果合并即可。
+ *
+ * [preferredHost] = 最近一次投过的那台电视的 IP：除了广播，还会**单播**问它一次 ——
+ *   广播要等 2 秒收包窗口，单播一个来回通常几十毫秒就有应答，面板能先把这台摆出来。
+ * [onFound] 每收到一台就回调一次（已去重）：调用方据此边扫边显示，
+ *   不必等广播窗口结束才有东西点（用户要的"优先/加速"就在这一步）。
  */
 internal suspend fun discoverPadTvHosts(
     timeoutMs: Long = 2_000,
+    preferredHost: String? = null,
+    onFound: ((CastDevice) -> Unit)? = null,
 ): List<CastDevice> = withContext(Dispatchers.IO) {
     // 与 SSDP 发现同一条教训：平板挂着 VPN 时从默认路由发广播会走错网卡，绑到局域网地址上
     val socket = runCatching {
@@ -33,9 +40,10 @@ internal suspend fun discoverPadTvHosts(
     val found = LinkedHashMap<String, CastDevice>() // key = 电视 IP（同一台只记第一条应答）
     try {
         val payload = encodePadTvFind().toByteArray(Charsets.UTF_8)
-        val targets = broadcastTargets().mapNotNull {
+        // 广播目标 + 上次那台的直连地址（单播回包不等广播窗口，是最快的确认方式）
+        val targets = (broadcastTargets() + listOfNotNull(preferredHost)).mapNotNull {
             runCatching { InetAddress.getByName(it) }.getOrNull()
-        }
+        }.distinct()
         val deadline = System.currentTimeMillis() + timeoutMs
         var nextSend = 0L
         while (System.currentTimeMillis() < deadline) {
@@ -61,12 +69,21 @@ internal suspend fun discoverPadTvHosts(
             val text = String(resp.data, 0, resp.length, Charsets.UTF_8)
             val here = parsePadTvHere(text) ?: continue
             val ip = resp.address?.hostAddress ?: continue
-            found.putIfAbsent(ip, here.toCastDevice(ip))
+            // 同一台会回好几条（每轮广播都答一次）：只有第一次见到它时才往界面上抛
+            if (!found.containsKey(ip)) {
+                val device = here.toCastDevice(ip)
+                found[ip] = device
+                runCatching { onFound?.invoke(device) }
+            }
         }
     } finally {
         runCatching { socket.close() }
     }
-    found.values.sortedBy { it.name.lowercase() }
+    // 最近投过的那台排最前（同 IP），其余按名字
+    val preferred = preferredHost?.let { runCatching { InetAddress.getByName(it).hostAddress }.getOrNull() }
+    found.entries
+        .sortedWith(compareBy({ it.key != preferred }, { it.value.name.lowercase() }))
+        .map { it.value }
 }
 
 /** 受限广播与子网广播都发：个别路由器/AP 只放行其中一种 */

@@ -10,6 +10,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -22,6 +23,7 @@ import com.open115.pad.player.CastMenu
 import com.open115.pad.player.mimeForSubtitleExt
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
@@ -44,23 +46,59 @@ internal fun CastPickerOverlay(
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
+
+    // ★ 已经在投屏：不再扫描，直接投给当前这台（用户要求的快速路径）。
+    //   会话可能处于 Connecting，所以从状态里取设备（CastSession.device 那时还是空的）。
+    //   换片/换集复用同一台电视是常态；想换设备就先在播放页/通知里「停止投屏」。
+    val active = remember { CastSession.activeDevice() }
+    if (active != null) {
+        LaunchedEffect(Unit) { onPicked(active) }
+        return
+    }
+
     var devices by remember { mutableStateOf(emptyList<CastDevice>()) }
     var scanning by remember { mutableStateOf(true) }
     var error by remember { mutableStateOf<String?>(null) }
     var scanTick by remember { mutableIntStateOf(0) }
+    // 上次投过的那台：优先单播探它（几十毫秒就有结果），不用干等广播窗口
+    val last = remember { CastHistory.last(context) }
+    val ui = rememberCoroutineScope()
+
+    fun addDevice(d: CastDevice) {
+        ui.launch {
+            if (devices.none { it.udn == d.udn }) devices = devices + d
+        }
+    }
 
     LaunchedEffect(scanTick) {
         scanning = true
         error = null
-        devices = runCatching {
+        devices = emptyList()
+        val list = runCatching {
             coroutineScope {
-                val padTv = async { runCatching { discoverPadTvHosts() }.getOrDefault(emptyList()) }
+                val padTv = async {
+                    runCatching {
+                        discoverPadTvHosts(
+                            preferredHost = CastHistory.hostOf(last),
+                            onFound = { d -> addDevice(d) },
+                        )
+                    }.getOrDefault(emptyList())
+                }
                 val dlna = async {
-                    runCatching { discoverCastDevices(context, http) }.getOrDefault(emptyList())
+                    runCatching {
+                        discoverCastDevices(
+                            context = context,
+                            http = http,
+                            preferred = last,
+                            onFound = { d -> addDevice(d) },
+                        )
+                    }.getOrDefault(emptyList())
                 }
                 padTv.await() + dlna.await()
             }
         }.getOrDefault(emptyList())
+        // 扫描期间回调可能已经摆出几台：最终以完整列表为准（按 udn 去重）
+        devices = list.distinctBy { it.udn }
         scanning = false
         if (devices.isEmpty()) error = "没找到可投屏设备（电视与本机需在同一 Wi-Fi）"
     }

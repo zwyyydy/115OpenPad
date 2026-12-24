@@ -7,12 +7,15 @@ import com.open115.pad.util.APP_USER_AGENT
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.ResponseBody
 import java.io.ByteArrayOutputStream
 import java.io.File
+import kotlin.math.roundToLong
 
 /**
  * 从 115 的**最小转码档（HLS）**里抓帧当视频预览（封面一张 + 预览条若干张）。
@@ -97,6 +100,29 @@ private const val STRIP_JPEG_QUALITY = 70
 /** 预览条取样密度：**每约 5 分钟一帧**（数量与片长正相关），再按上下限夹一次 */
 private const val STRIP_SECONDS_PER_FRAME = 300.0
 
+/** 选帧 v2 算亮度/细节画像的灰度小图尺寸（32×18 足够区分黑场/纯色/细节，开销可以忽略） */
+private const val PROBE_W = 32
+private const val PROBE_H = 18
+
+/**
+ * 「预览条单击放大」的取帧宽度：预览条帧只有 320 宽，铺到全屏糊成一团；放大浮层里
+ * 临时按这个宽度补抓一帧（受转码档自身分辨率限制，超出的部分拿不到也不会放大）。
+ */
+const val ZOOM_MAX_WIDTH = 1280
+
+/** 放大帧的 JPEG 质量（只在内存里用，不落盘，不用像封面那样抠体积） */
+private const val ZOOM_JPEG_QUALITY = 85
+
+/**
+ * 放大浮层的**会话复用窗口**：窗口内同一部片翻帧不再重打 videoPlay/playlist（每次翻帧只花
+ * 一条分片头，看过的帧零请求）。过窗重开浮层就重新解析一次 —— 档位/直链是签名 URL，过期
+ * 由 115 管着，这里只兜"一次浏览会话"的尺度，不做长缓存。
+ */
+private const val ZOOM_SESSION_TTL_MS = 5 * 60 * 1000L
+
+/** 会话缓存的部数上限（LRU）：一部的帧表最多 ~10 张高清 JPEG（几百 KB/张），不放开存 */
+private const val ZOOM_SESSION_MAX = 3
+
 /**
  * 这个时长的视频该抽几帧预览条。
  *
@@ -110,12 +136,37 @@ fun stripFrameCount(durationSec: Long): Int {
 }
 
 /**
- * 预览条各帧的取样位置：n 帧就均分 n 份、各取中点（避开首尾各半个格）。
- * 例如 n=2 → 0.25 / 0.75；n=10 → 0.05 / 0.15 / … / 0.95。
+ * v1 的取样位置：整片 0~1 均分取中点。
+ *
+ * **仅作旧缓存兜底**：v2 预览条按 [stripTargetFractions] 的窗口取样，且每帧的实际分片起始毫秒
+ * 落在缓存文件名里（见 [VideoPreviewStore.stripStartMs]）；只有没有起始毫秒的旧缓存才用这套比例。
  */
 fun stripFractions(n: Int): List<Double> {
     val count = n.coerceIn(1, STRIP_MAX_FRAMES)
     return (0 until count).map { (it + 0.5) / count }
+}
+
+/**
+ * 已落盘的预览条第 [index] 帧对应的**取样比例**（0~1）——旧缓存兜底。
+ *
+ * 显示侧（文件页预览条）与生成侧共用这一份换算：n 取"片长该有的帧数"（[stripFrameCount]）。
+ * v2 缓存优先用文件名里的实际起始毫秒（见 VideoPreviewStore.stripFractionFor），算不出才走这里。
+ */
+fun stripFrameFraction(index: Int, stripCount: Int, durationSec: Long): Double {
+    if (durationSec > 0) {
+        stripFractions(stripFrameCount(durationSec)).getOrNull(index)?.let { return it }
+    }
+    return if (stripCount > 0) ((index + 0.5) / stripCount).coerceIn(0.0, 1.0) else 0.0
+}
+
+/**
+ * 已落盘的预览条第 [index] 帧对应的**播放进度**（毫秒）；片长未知（≤0）返回 null。
+ *
+ * 旧缓存兜底：v2 帧按落盘的实际分片起始毫秒（VideoPreviewStore.stripStartMs）优先。
+ */
+fun stripFrameStartMs(index: Int, stripCount: Int, durationSec: Long): Long? {
+    if (durationSec <= 0) return null
+    return (durationSec * 1000.0 * stripFrameFraction(index, stripCount, durationSec)).toLong()
 }
 
 /**
@@ -241,6 +292,29 @@ class VideoFrameGrabber(
     private val tempDir: File,
 ) {
 
+    /** 放大浮层的一个会话槽：解析好的会话 + 这一轮里已经抓到的高清帧（按取样比例认帧） */
+    private class ZoomCache(
+        val at: Long,
+        val session: GrabSession,
+        /** fraction → 高清帧字节：来回翻帧零请求 */
+        val frames: HashMap<Double, ByteArray> = HashMap(),
+    )
+
+    /**
+     * 放大浮层的会话缓存（LRU，[ZOOM_SESSION_MAX] 部 / [ZOOM_SESSION_TTL_MS] 内）。
+     *
+     * 访问序 LRU（accessOrder=true）：只翻一部片就只热那一部；换片后旧的被挤掉。
+     * 挂在 grabber 单例上而不是浮层组合里：行被滚出屏幕、浮层关掉再开，缓存照样热着。
+     * 解析失败**不进缓存**（下次重试）；过 TTL 的槽整体换新（帧表跟着作废，内存自然回落）。
+     */
+    private val zoomSessions = object : LinkedHashMap<String, ZoomCache>(4, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, ZoomCache>): Boolean =
+            size > ZOOM_SESSION_MAX
+    }
+
+    /** 逐帧抓取同一时间只跑一个（浮层快速翻帧时上一个请求会先被取消，这里只防并发插入） */
+    private val zoomMutex = Mutex()
+
     /**
      * 一次要抓的一帧：取样位置 + 输出尺寸/质量。
      *
@@ -248,6 +322,40 @@ class VideoFrameGrabber(
      * 所以尺寸跟着"这一帧"走，而不是跟着整次调用走。
      */
     data class FrameAsk(val fraction: Double, val maxWidth: Int, val quality: Int)
+
+    /**
+     * 已解析好的抓帧会话：playlist + 初始化段。逐帧复用它就不再打 `videoPlay`/重拉 playlist
+     * （[resolveSession] 一次、[grabFrames] 逐帧用；放大浮层的会话缓存包在 [ZoomCache] 里）。
+     * ByteArray 字段只按引用比等——会话在缓存里就是同一个实例，不需要内容相等。
+     */
+    data class GrabSession(
+        val playlist: HlsPlaylist,
+        val init: ByteArray,
+        /** 抓帧档是原画兜底（def=100）：单帧重试最坏 3MB，候选探测数要收窄 */
+        val originalTier: Boolean = false,
+    )
+
+    /** 选帧 v2 的一个候选：画像 + 两种尺寸的 JPEG + 分片实际起始毫秒 */
+    private class StripCandidate(
+        val probe: FrameProbe,
+        val strip: ByteArray,
+        val cover: ByteArray?,
+        val startMs: Long,
+    )
+
+    /**
+     * 一次批量抓取的结果：封面 1 张 + 预览条帧（按时间升序）+ 每帧对应的分片起始毫秒。
+     *
+     * [stripStartsMs] 与 [strip] 一一对应：落盘进文件名后，显示时间戳、双击起播、放大浮层
+     * 补高清帧都按真实起始毫秒走，不再用"片长 × 比例"近似（实际帧是分片首个关键帧）。
+     */
+    data class PreviewSet(
+        val cover: ByteArray?,
+        val strip: List<ByteArray>,
+        val stripStartsMs: List<Long>,
+    ) {
+        val isEmpty: Boolean get() = cover == null && strip.isEmpty()
+    }
 
     /** 这个视频能不能生成预览图（有没有可抓帧的档位）；返回 null 表示"暂时拿不到"（未转码/转码中） */
     suspend fun tierOrNull(pickCode: String): VideoUrlEntry? = withContext(Dispatchers.IO) {
@@ -278,24 +386,149 @@ class VideoFrameGrabber(
         grabFrames(pickCode, fractions.map { FrameAsk(it, STRIP_MAX_WIDTH, STRIP_JPEG_QUALITY) })
 
     /**
-     * 一次拿齐**封面 + 预览条**：返回表里第 0 个是封面，后面按 [stripFractions] 的顺序。
+     * 「预览条单击放大」要的那一帧：与预览条**同一个取样比例**（画面和列表里那格对得上），
+     * 但按 [ZOOM_MAX_WIDTH] 取高清的 —— 预览条帧只有 320 宽，铺到全屏没法看。
+     * **不落盘**：高清帧只活在放大浮层里。
      *
-     * 合成一次调用是为了省：playlist 只解析一次，而且封面（30%）常和预览条某帧落在同一个分片上，
-     * 那样只拉一次字节、只解一次码。抓不到的位是 null（不抛异常）。
-     *
-     * [stripCount] ≤ 0 = **只要封面**（媒体库那条播放链路用：卡片自己就有画面，再抓一条预览是重复的）。
-     * 注意不能靠 [stripFractions] 传 0 来省这一帧——它内部 `coerceIn(1, …)` 会把它当 1 张。
+     * **会话复用**（见 [zoomSessions]）：同一部片在窗口内逐帧翻看只解析一次档位+playlist，
+     * 每个没看过的帧只花一条分片头，看过的帧再来是零请求 —— 翻完 10 帧 = 1 次 API +
+     * 1 次 playlist + ≤10 条分片头，不是 10 次完整抓取。
+     * 浮层的规矩是"先显列表里那格低清帧、高清到了再换"（见 VideoStrip 的放大浮层）。
      */
-    suspend fun grabPreviewSet(pickCode: String, stripCount: Int): List<ByteArray?> =
-        grabFrames(
-            pickCode,
-            buildList {
-                add(FrameAsk(PREVIEW_AT, PREVIEW_MAX_WIDTH, PREVIEW_JPEG_QUALITY))
-                if (stripCount > 0) {
-                    stripFractions(stripCount).forEach { add(FrameAsk(it, STRIP_MAX_WIDTH, STRIP_JPEG_QUALITY)) }
-                }
-            },
+    suspend fun grabZoomFrame(pickCode: String, fraction: Double): ByteArray? = withContext(Dispatchers.IO) {
+        zoomMutex.withLock {
+            val now = System.currentTimeMillis()
+            val cache = zoomSessions[pickCode]?.takeIf { now - it.at < ZOOM_SESSION_TTL_MS }
+                ?: resolveSession(pickCode)?.let { ZoomCache(now, it) }?.also { zoomSessions[pickCode] = it }
+                ?: return@withLock null
+            // 同会话里看过的帧直接复用：来回翻帧零请求（字节是压缩后的 JPEG，一帧几百 KB）
+            cache.frames[fraction]
+                ?: grabFrames(cache.session, listOf(FrameAsk(fraction, ZOOM_MAX_WIDTH, ZOOM_JPEG_QUALITY)))
+                    .firstOrNull()
+                    ?.also { cache.frames[fraction] = it }
+        }
+    }
+
+    /** 解析一次"能抓帧的档位 + playlist + 初始化段"：多帧复用的会话起点，拿不到返回 null */
+    suspend fun resolveSession(pickCode: String): GrabSession? = withContext(Dispatchers.IO) {
+        if (!tempDir.exists()) tempDir.mkdirs()
+        val tier = runCatching { previewTier(parseVideoPlayResponse(api.videoPlay(pickCode)).videoUrls) }
+            .getOrNull() ?: return@withContext null
+        if (tier.definition == DEF_ORIGINAL) {
+            com.open115.pad.util.AppLog.i("VPreview", "没有转码档，改用原画（def=100）抓帧 pc=$pickCode url=${tier.url.take(140)}")
+        }
+        val playlist = fetchPlaylist(tier.url) ?: run {
+            com.open115.pad.util.AppLog.i("VPreview", "playlist 拉不到/解析不出 pc=$pickCode 档=${tier.definition}")
+            return@withContext null
+        }
+        if (playlist.encrypted) {
+            com.open115.pad.util.AppLog.i("VPreview", "playlist 带加密（EXT-X-KEY）抓不了 pc=$pickCode")
+            return@withContext null
+        }
+        com.open115.pad.util.AppLog.i(
+            "VPreview",
+            "playlist pc=$pickCode 档=${tier.definition} 分片=${playlist.segments.size} " +
+                "首片头=${playlist.segments.firstOrNull()?.durationSec}s 总长=${playlist.totalSec.toInt()}s",
         )
+        val init = playlist.initSegment?.let { fetchHead(it, INIT_SEGMENT_MAX_BYTES) } ?: ByteArray(0)
+        GrabSession(playlist, init, originalTier = tier.definition == DEF_ORIGINAL)
+    }
+
+    /**
+     * 一次拿齐**封面 + 预览条**（选帧 v2）：返回封面、按时间升序的预览条帧、每帧的分片起始毫秒。
+     *
+     * v2 流程（纯判据见 [PreviewSelection] 文件头）：
+     * 1. 按 [stripCandidateFractions] 在避开片头片尾的窗口里铺候选（普通转码档约 2n 个，
+     *    封顶 [PROBE_MAX]；原画兜底档收窄，见 [probeCountFor]），按分片下标去重——
+     *    同一条分片头只拉一次、只解一次码；
+     * 2. 每个候选解 640 宽一帧，算画像（dHash + 亮度均值/对比度/细节），顺手编码 320 预览帧
+     *    与 640 封面候选（内存里最多约 1MB，未入选的随候选表一起丢弃）；
+     * 3. [selectPreviewFrames] 剔除黑场/纯色等低信息帧、按 dHash 避开近似重复、并保证时间槽覆盖；
+     * 4. 封面用 [bestCoverIndex] 从全部候选里挑质量最高的一帧（不再固定 30% 处）。
+     *
+     * [stripCount] ≤ 0 = **只要封面**（媒体库那条播放链路：卡片自己就有画面，不探候选，
+     * 仍只抓 [PREVIEW_AT] 处一帧，省流量）。
+     * 无转码档/会话解析失败返回 null（调用方按"暂不可用"处理）。
+     */
+    suspend fun grabPreviewSet(pickCode: String, stripCount: Int): PreviewSet? = withContext(Dispatchers.IO) {
+        val session = resolveSession(pickCode) ?: return@withContext null
+        if (stripCount <= 0) {
+            val cover = grabFrames(session, listOf(FrameAsk(PREVIEW_AT, PREVIEW_MAX_WIDTH, PREVIEW_JPEG_QUALITY)))
+                .firstOrNull()
+            return@withContext PreviewSet(cover, emptyList(), emptyList())
+        }
+        if (!tempDir.exists()) tempDir.mkdirs()
+        val playlist = session.playlist
+
+        // 候选比例 → 分片下标去重（短视频候选会反复落在同几个分片上）
+        val bySegment = LinkedHashMap<Int, Double>()
+        for (fraction in stripCandidateFractions(stripCount, session.originalTier)) {
+            val seg = segmentIndexOf(playlist.segments, fraction) ?: continue
+            if (!bySegment.containsKey(seg)) bySegment[seg] = fraction
+        }
+
+        val candidates = ArrayList<StripCandidate>()
+        for ((segIndex, fraction) in bySegment) {
+            currentCoroutineContext().ensureActive()
+            val seg = playlist.segments.getOrNull(segIndex) ?: continue
+            val head = fetchHead(seg.url)
+            if (head == null) {
+                com.open115.pad.util.AppLog.i("VPreview", "候选分片头拉不到 seg=$segIndex url=${seg.url.take(120)}")
+                continue
+            }
+            val frame = decodeFrame(seg.url, session.init + head, PREVIEW_MAX_WIDTH)
+                ?: decodeFrameWider(seg.url, session.init, head, PREVIEW_MAX_WIDTH)
+            if (frame == null) {
+                com.open115.pad.util.AppLog.i("VPreview", "候选解帧失败 seg=$segIndex 头=${head.size}B")
+                continue
+            }
+            try {
+                val probe = probeOfBitmap(frame, fraction)
+                val strip = encodeScaled(frame, STRIP_MAX_WIDTH, STRIP_JPEG_QUALITY) ?: continue
+                val cover = encodeScaled(frame, PREVIEW_MAX_WIDTH, PREVIEW_JPEG_QUALITY)
+                candidates += StripCandidate(
+                    probe = probe,
+                    strip = strip,
+                    cover = cover,
+                    startMs = (seg.startSec * 1000.0).roundToLong(),
+                )
+            } finally {
+                frame.recycle()
+            }
+        }
+        if (candidates.isEmpty()) return@withContext PreviewSet(null, emptyList(), emptyList())
+
+        val probes = candidates.map { it.probe }
+        val picked = selectPreviewFrames(probes, stripCount)
+        val coverIdx = bestCoverIndex(probes)
+        com.open115.pad.util.AppLog.i(
+            "VPreview",
+            "选帧 v2 pc=$pickCode 候选=${candidates.size} 选中=${picked.size} " +
+                "原画兜底=${session.originalTier} 封面=${coverIdx?.let { "%.2f".format(probes[it].fraction) }}",
+        )
+        PreviewSet(
+            cover = coverIdx?.let { candidates[it].cover },
+            strip = picked.map { candidates[it].strip },
+            stripStartsMs = picked.map { candidates[it].startMs },
+        )
+    }
+
+    /** 解码帧的画像：9×8 dHash + 32×18 亮度统计（候选筛选与封面打分共用） */
+    private fun probeOfBitmap(bmp: Bitmap, fraction: Double): FrameProbe {
+        val hash = dHashOf(grayOf(bmp))
+        val stats = lumaStats(grayOfSize(bmp, PROBE_W, PROBE_H), PROBE_W, PROBE_H)
+        return FrameProbe(fraction, hash, stats.mean, stats.std, stats.detail)
+    }
+
+    /** 缩到最长边 [maxWidth] 以内再编码 JPEG；缩放出来的位图用完即回收 */
+    private fun encodeScaled(frame: Bitmap, maxWidth: Int, quality: Int): ByteArray? {
+        val scaled = scaleTo(frame, maxWidth)
+        return try {
+            jpegOf(scaled, quality)
+        } finally {
+            if (scaled !== frame) scaled.recycle()
+        }
+    }
 
     /**
      * 抓帧主流程：`videoPlay` 取最小档 → 解析 playlist → 按比例定位分片
@@ -304,28 +537,17 @@ class VideoFrameGrabber(
      * 返回与 [asks] 等长的表（抓不到的位是 null）。
      * 线程：整段切 IO —— HTTP 与 MMR 都是阻塞调用（大文件一次好几秒，写临时程序时忘了这点把 App 搞 ANR 过）。
      */
-    suspend fun grabFrames(pickCode: String, asks: List<FrameAsk>): List<ByteArray?> = withContext(Dispatchers.IO) {
+    suspend fun grabFrames(pickCode: String, asks: List<FrameAsk>): List<ByteArray?> {
+        if (asks.isEmpty()) return emptyList()
+        val session = resolveSession(pickCode) ?: return List(asks.size) { null }
+        return grabFrames(session, asks)
+    }
+
+    /** 已有会话直接抓：跳过 videoPlay/playlist，逐帧只要分片头（放大浮层逐帧复用走这条） */
+    suspend fun grabFrames(session: GrabSession, asks: List<FrameAsk>): List<ByteArray?> = withContext(Dispatchers.IO) {
         if (asks.isEmpty()) return@withContext emptyList()
         if (!tempDir.exists()) tempDir.mkdirs()
-        val tier = runCatching { previewTier(parseVideoPlayResponse(api.videoPlay(pickCode)).videoUrls) }
-            .getOrNull() ?: return@withContext List(asks.size) { null }
-        if (tier.definition == DEF_ORIGINAL) {
-            com.open115.pad.util.AppLog.i("VPreview", "没有转码档，改用原画（def=100）抓帧 pc=$pickCode url=${tier.url.take(140)}")
-        }
-        val playlist = fetchPlaylist(tier.url) ?: run {
-            com.open115.pad.util.AppLog.i("VPreview", "playlist 拉不到/解析不出 pc=$pickCode 档=${tier.definition}")
-            return@withContext List(asks.size) { null }
-        }
-        if (playlist.encrypted) {
-            com.open115.pad.util.AppLog.i("VPreview", "playlist 带加密（EXT-X-KEY）抓不了 pc=$pickCode")
-            return@withContext List(asks.size) { null }
-        }
-        com.open115.pad.util.AppLog.i(
-            "VPreview",
-            "playlist pc=$pickCode 档=${tier.definition} 分片=${playlist.segments.size} " +
-                "首片头=${playlist.segments.firstOrNull()?.durationSec}s 总长=${playlist.totalSec.toInt()}s",
-        )
-        val init = playlist.initSegment?.let { fetchHead(it, INIT_SEGMENT_MAX_BYTES) } ?: ByteArray(0)
+        val playlist = session.playlist
 
         val out = arrayOfNulls<ByteArray>(asks.size)
         // 分片下标 → 要它出哪些帧（LinkedHashMap 保证按首次出现的顺序拉，进度感更自然）
@@ -345,8 +567,8 @@ class VideoFrameGrabber(
             }
             // 这一片要出的最大尺寸：只解一次码到这个尺寸，小的那些再从它缩
             val widest = askIdx.maxOf { asks[it].maxWidth }
-            val frame = decodeFrame(seg.url, init + head, widest)
-                ?: decodeFrameWider(seg.url, init, head, widest)
+            val frame = decodeFrame(seg.url, session.init + head, widest)
+                ?: decodeFrameWider(seg.url, session.init, head, widest)
             if (frame == null) {
                 com.open115.pad.util.AppLog.i("VPreview", "解帧失败 seg=$segIndex 头=${head.size}B")
                 continue

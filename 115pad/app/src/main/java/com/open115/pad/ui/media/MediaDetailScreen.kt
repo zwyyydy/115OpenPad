@@ -22,6 +22,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -58,6 +59,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.produceState
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -70,9 +72,14 @@ import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
 import coil.compose.AsyncImage
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.foundation.gestures.animateScrollBy
+import androidx.compose.animation.core.tween
+import kotlin.math.roundToInt
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -102,6 +109,8 @@ import com.open115.pad.ui.components.PreviewZoomHost
 import com.open115.pad.ui.components.dissolve
 import com.open115.pad.ui.theme.AdaptiveBody
 import com.open115.pad.ui.theme.rememberTone
+import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.Json
 
@@ -197,6 +206,19 @@ fun MediaDetailScreen(
     onRecommendationsLoaded: (tick: Int, list: List<MovieRecommender.Recommendation>) -> Unit = { _, _ -> },
     /** 详情页开始滚动：外层据此摘掉海报的共享元素，避免转场覆盖层里留一张不跟着滚的图 */
     onUserScroll: () -> Unit = {},
+    /**
+     * 有页内浮层盖到详情页上（投屏设备选择 / 剧照轮播）：外层据此把海报的共享元素
+     * **暂时摘掉**。共享元素画在 SharedTransitionLayout 的顶层覆盖层里，天然压过页面
+     * 内自己弹的浮层 —— 不摘的话海报就浮在弹窗/轮播上面挡住内容（实测如此）。
+     */
+    onOverlayChanged: (Boolean) -> Unit = {},
+    /**
+     * 返回前给外层的结论：这张海报**要不要飞回卡片**（false = 只淡出）。
+     *
+     * 只在按下返回那一刻判一次（见 requestBack），不做"持续量、实时开关" ——
+     * 那样滚动/转场里会反复摘挂共享元素，观感就是"抽抽、来回闪"（实测踩过）。
+     */
+    onPosterWillFly: (Boolean) -> Unit = {},
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -211,8 +233,46 @@ fun MediaDetailScreen(
     var showDelete by remember { mutableStateOf(false) }
     var showScrape by remember { mutableStateOf(false) }
     var showMigrate by remember { mutableStateOf(false) }
+    // 数据重查标记：刮削写回后 mediaKey 常常**不变**（番号式行不吃 nfo 里的 id），而 [data] 的
+    // produceState 只认 card.mediaKey —— 不加这个 tick，详情页会一直显示刮削前的标题/海报/简介，
+    // 连第二次刮削拿到的也是旧行（plan 里的 oldNfoFid、已有 nfo 判断全是旧的）。
+    var dataTick by remember { mutableStateOf(0) }
 
-    val data by produceState<MediaDetailData?>(initialValue = null, card.mediaKey) {
+    // 新入库红点：打开详情 = 已处理，消点（开关关时集合本来就是空，等于空操作）
+    LaunchedEffect(card.mediaKey) {
+        container.newMarkStore.clearMovie(card.mediaKey)
+    }
+
+    // 首帧种子：上一页（海报墙 / 作品页 / 搜索）把这部片的卡片传进来了 —— 海报、背景、标题、
+    // 年份、评分、类型都在卡片上，详情页不必等 Room 查完那几帧才把海报挂出来：
+    //  - 共享元素的目标海报第一帧就注册（晚了飞行会被拖后，目标晚于转场注册时只剩淡入）；
+    //  - 海报（见 PosterImage 的 upgradeFromGrid）与背景图也从第一帧就带着卡片的数据开始加载。
+    // 演员 / 标签 / 简介 / 剧集 / 剧照这些卡片上没有的字段，等 [data] 回齐后再出现。
+    val seed = remember(card.mediaKey) {
+        MediaDetailData(
+            movie = MovieEntity(
+                mediaKey = card.mediaKey,
+                title = card.title,
+                year = card.year,
+                rating = card.rating,
+                genre = card.genre,
+                isEpisodeLike = card.isEpisodeLike,
+                videoPickCode = card.videoPickCode,
+                videoName = card.videoName,
+                posterPickCode = card.posterPickCode,
+                fanartPickCode = card.fanartPickCode,
+                extraFanartPickCodes = card.extraFanartPickCodes,
+            ),
+            actors = emptyList(),
+            tags = emptyList(),
+            episodes = emptyList(),
+            seriesEpisodes = emptyList(),
+        )
+    }
+    // 这里不用 produceState(initialValue = seed)：dataTick（刮削后重查）一变成 key 就重置回初值，
+    // 页面会闪回种子那几帧的旧内容。只在首次组合（或换片）给种子，查到的新数据原地替换。
+    var data by remember(card.mediaKey) { mutableStateOf<MediaDetailData?>(seed) }
+    LaunchedEffect(card.mediaKey, dataTick) {
         val movie = dao.movie(card.mediaKey)
         if (movie != null && com.open115.pad.data.media.MediaScanner.needsNfoRefetch(movie)) {
             // 扫描期 nfo 拉取失败的影片、以及**还没存完整解析结果的老数据**（nfoJson 为空）：
@@ -222,7 +282,7 @@ fun MediaDetailScreen(
             )
         }
         val updated = dao.movie(card.mediaKey)
-        value = if (updated == null) {
+        data = if (updated == null) {
             null
         } else {
             MediaDetailData(
@@ -293,11 +353,19 @@ fun MediaDetailScreen(
      * 与全屏查看要读**同一份**。
      */
     val previewStore = remember(context) { container.videoPreviews }
-    val previewVersion by previewStore.version.collectAsState()
     val stripHostPickCode = card.videoPickCode
         ?: data?.seriesEpisodes?.firstOrNull()?.videoPickCode
         ?: data?.episodes?.firstOrNull()?.videoPickCode
-    val localFanarts = remember(data?.fanarts, stripHostPickCode, previewVersion) {
+    // 刷新信号同文件列表：全量失效（清空/超限淘汰）走 version；这一部片自己刚抓的帧走
+    // touched 过滤哈希。这里只有一部片，两个信号其实都会命中，但语义要跟 store 对齐。
+    val bulkPreviewVersion by previewStore.version.collectAsState(initial = 0)
+    var previewTick by remember(stripHostPickCode) { androidx.compose.runtime.mutableIntStateOf(0) }
+    LaunchedEffect(stripHostPickCode) {
+        val pc = stripHostPickCode ?: return@LaunchedEffect
+        val mine = pc.hashCode()
+        previewStore.touched.collect { if (it == mine) previewTick++ }
+    }
+    val localFanarts = remember(data?.fanarts, stripHostPickCode, bulkPreviewVersion, previewTick) {
         if (!data?.fanarts.isNullOrEmpty() || stripHostPickCode == null) {
             emptyList()
         } else {
@@ -369,20 +437,74 @@ fun MediaDetailScreen(
     val sharedRecKey = pendingRecKey ?: savedRecKey
 
     val detailScroll = rememberScrollState(initialScroll)
+    val density = LocalDensity.current
     // 页面被下一层详情盖住时会销毁：离开时把滚动位置交回外层，退回重建才接得上原来的位置
     DisposableEffect(Unit) {
         onDispose { onScrollSave(detailScroll.value) }
     }
     // 一滚动就通知外层摘掉海报的共享元素：共享元素覆盖层里的图不跟内容滚动，
     // 转场没结束时滚页面就会"海报定在上面、简介/演员滚上来"（用户截图的重合）。
-    LaunchedEffect(detailScroll.value) {
-        if (detailScroll.value > 0) onUserScroll()
+    //
+    // ★ 只关心"滚过 / 没滚过"这一个**布尔**跳变，所以在协程里用 snapshotFlow 读，
+    //   而且只取第一次。
+    //   ⚠️ 早先写成 `LaunchedEffect(detailScroll.value) { if (detailScroll.value > 0) … }`：
+    //   组合期直接读滚动值，而滚动时它**每帧都在变** —— 等于每帧取消并重建一个协程、
+    //   还把整页重组一遍。60fps 滑动就是每秒 60 次，滑起来明显掉帧（用户报的"上下翻页卡顿"）。
+    LaunchedEffect(Unit) {
+        snapshotFlow { detailScroll.value > 0f }
+            .filter { it }
+            .first()
+        onUserScroll()
+    }
+
+    /**
+     * 返回。缩回动效从哪儿起飞，在这里**一次**判掉（不做持续判定，避免反复摘挂共享元素 = 抽抽/闪）。
+     *
+     * 判据只用**滚动位置**，不量海报坐标：滚动为零 ⇒ 海报完整；滚得不多 ⇒ 只被顶边裁掉一点。
+     * （★ 之前量 `positionInWindow()` 踩过坑：海报滚出视野后那个值不再刷新，深滚也会被误判成
+     *   "只裁掉一点"，于是退之前把整页滚回顶部，看起来像倒带。）
+     *  - 没滚 → 直接退，海报飞回卡片；
+     *  - 滚了一点点 → 先滚回顶部让海报完整露出来，再退（"自动往下移动一点"）；
+     *  - 滚远了 → 干净地淡出，不飞（否则是从一张半截/看不见的海报起飞）。
+     */
+    fun requestBack() {
+        val scroll = detailScroll.value
+        val nudgeLimit = with(density) { POSTER_NUDGE_MAX_DP.dp.toPx() }
+        when {
+            scroll <= 0f -> {
+                onPosterWillFly(true)
+                onBack()
+            }
+            scroll <= nudgeLimit -> {
+                // 先挪回来再退：挪完把"滚动就摘共享元素"那道闸清掉，否则刚滚这一下会把共享元素摘走
+                scope.launch {
+                    detailScroll.animateScrollTo(0)
+                    onPosterWillFly(true)
+                    onBack()
+                }
+            }
+            else -> {
+                onPosterWillFly(false)
+                onBack()
+            }
+        }
     }
 
     /** 剧照全屏查看的当前页；null = 没在看 */
     var viewingFanart by remember { mutableStateOf<Int?>(null) }
-    /** 每张剧照缩略图的位置：点开时让全屏浮层从它那儿放大出来 */
+
+    // 有页内浮层盖到详情页上（投屏设备选择 / 剧照轮播）：海报这期间要摘掉共享元素，
+    // 否则它会画在 SharedTransitionLayout 的顶层覆盖层里、压过页内浮层（实测投屏弹窗
+    // 和剧照轮播都被海报挡住一块）。onOverlayChanged 交给外层摘/挂，浮层关掉即恢复。
+    val pageOverlayOpen = viewingFanart != null || castPickerOpen
+    LaunchedEffect(pageOverlayOpen) { onOverlayChanged(pageOverlayOpen) }
+    /** 每张剧照缩略图的位置：点开时让全屏浮层从它那儿放大出来；滚出视野的组合销毁时移除（null = 不在屏上） */
     val fanartBounds = remember { mutableStateMapOf<Int, Rect>() }
+    // 剧照横排的滚动状态提升到查看器外：远张退场时要把缩略图滚进视野（与退场一起动）
+    // （密度用上面已有的 density —— detailScroll 那次捕获的同一份）
+    val stillStripState = rememberLazyListState()
+    /** 剧照横排自己的窗口矩形：远张落点的估算基准（等宽条目按滚动偏移现算位置） */
+    var stripSelfBounds by remember { mutableStateOf<Rect?>(null) }
 
     // 分集列表（显示与播放共用一份，**索引必须对齐**）：
     //  - 系列卡 → 它名下的分集行。按集号**数值**排：按标题字符串排会让 S01E2 排到 S01E10 后面
@@ -467,7 +589,7 @@ fun MediaDetailScreen(
     }
 
     // 系统返回键 = 顶栏返回键：退回海报墙
-    androidx.activity.compose.BackHandler { onBack() }
+    androidx.activity.compose.BackHandler { requestBack() }
 
     Scaffold(
         snackbarHost = { SnackbarHost(snackbarHostState) },
@@ -534,7 +656,7 @@ fun MediaDetailScreen(
                     Modifier.fillMaxSize().verticalScroll(detailScroll).padding(16.dp),
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        IconButton(onClick = onBack) {
+                        IconButton(onClick = { requestBack() }) {
                             Icon(Icons.Outlined.ArrowBack, contentDescription = "返回", tint = Color.White)
                         }
                         Spacer(Modifier.width(4.dp))
@@ -579,14 +701,19 @@ fun MediaDetailScreen(
                             Box {
                                 Surface(
                                     color = MaterialTheme.colorScheme.surfaceVariant,
-                                    shape = RoundedCornerShape(10.dp),
-                                    modifier = Modifier.fillMaxWidth().aspectRatio(2f / 3f).then(posterModifier),
+                                    shape = RoundedCornerShape(12.dp),
+                                    modifier = Modifier.fillMaxWidth().aspectRatio(2f / 3f)
+                                        .then(posterModifier)
                                 ) {
                                     PosterImage(
                                         posterPickCode = current.movie.posterPickCode,
                                         backgroundPickCode = backgroundPick,
                                         modifier = Modifier.fillMaxSize(),
                                         cropIfMissing = true,
+                                        // 列表卡刚解码好的那张位图先垫底，详情尺寸的高清层再淡入
+                                        // （见 PosterImage 的 upgradeFromGrid）：首帧与共享元素
+                                        // 飞行那几帧都有图，不再闪一下占位色
+                                        upgradeFromGrid = true,
                                     )
                                 }
                                 // 没有海报 → 这张是背景图裁的：给一个改构图的入口（拖/缩后保存）。
@@ -832,9 +959,17 @@ fun MediaDetailScreen(
                             color = Color.White,
                         )
                         Spacer(Modifier.height(6.dp))
-                        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        LazyRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            state = stillStripState,
+                            modifier = Modifier.onGloballyPositioned { stripSelfBounds = it.boundsInRoot() },
+                        ) {
                             if (current.fanarts.isNotEmpty()) {
                                 itemsIndexed(current.fanarts) { i, pc ->
+                                    // 滚出视野的组合销毁时移除登记（null = 不在屏上，远张退场要靠它判断）
+                                    DisposableEffect(i) {
+                                        onDispose { fanartBounds.remove(i) }
+                                    }
                                     Box(
                                         Modifier
                                             .width(196.dp)
@@ -849,6 +984,9 @@ fun MediaDetailScreen(
                                 }
                             } else {
                                 itemsIndexed(localFanarts) { i, f ->
+                                    DisposableEffect(i) {
+                                        onDispose { fanartBounds.remove(i) }
+                                    }
                                     Box(
                                         Modifier
                                             .width(196.dp)
@@ -960,7 +1098,9 @@ fun MediaDetailScreen(
                             itemsIndexed(recommendations) { i, rec ->
                                 RecommendTile(
                                     rec,
-                                    posterModifier = if (sharedRecKey == rec.card.mediaKey) {
+                                    // 浮层开着时同样摘掉：从推荐进过下一层后，这张卡的共享
+                                    // 元素一直挂着（savedRecKey 持久），同样会压过页内浮层
+                                    posterModifier = if (sharedRecKey == rec.card.mediaKey && !pageOverlayOpen) {
                                         recommendationShared?.invoke(rec.card.mediaKey) ?: Modifier
                                     } else {
                                         Modifier
@@ -989,6 +1129,8 @@ fun MediaDetailScreen(
     // 刮削对话框：搜 TMDB → 选候选 → 写回云端（nfo + 海报）。
     // 写完由外层按新键重解析这条片（键会从文件前缀变成 tmdb-<id>，旧卡已经指不到行了）
     val scrapeMovie = data?.movie
+    // 实验室「视频替换」的预制标签：手动编辑的类型字段一键点选（与设置里同一份）
+    val labReplaceTags by container.filesPrefs.videoReplaceTags.collectAsState(initial = "")
     if (showScrape && scrapeMovie != null) {
         MediaScrapeDialog(
             plan = com.open115.pad.data.media.scrape.scrapePlanOfMovie(scrapeMovie),
@@ -998,9 +1140,15 @@ fun MediaDetailScreen(
             aiClient = container.aiQueryClient,
             mediaPrefs = container.mediaPrefs,
             registry = container.scrapeSourceRegistry,
+            presetTags = labReplaceTags.split(',', '，', '、', '\n').map { it.trim() }.filter { it.isNotEmpty() },
+            libraryTagProvider = { dao.tagCloudCounts().map { it.name } },
             onDismiss = { showScrape = false },
             onWritten = { newKey ->
                 showScrape = false
+                // 键没变（番号式）时 produceState 不会自己重跑 —— 先刷一次本页，再交给外层认卡
+                dataTick++
+                // 收尾重扫已改静默（不弹"扫描完成·没有新增影片"）：这里给一句正向确认
+                android.widget.Toast.makeText(context, "元数据更新成功", android.widget.Toast.LENGTH_SHORT).show()
                 onScraped(newKey)
             },
         )
@@ -1015,6 +1163,7 @@ fun MediaDetailScreen(
             // 搬完不再回头刷新这一页：它的文件已经在别的库了，这一页留着只会让人以为还在这儿
             onMigrated = {
                 onDeleted()
+                onPosterWillFly(false)
                 onBack()
             },
         )
@@ -1043,6 +1192,7 @@ fun MediaDetailScreen(
                     when (r) {
                         MovieDeleteResult.Ok -> {
                             onDeleted()
+                            onPosterWillFly(false)
                             onBack()
                         }
                         is MovieDeleteResult.CloudFailed -> snackbarHostState.showSnackbar(r.message)
@@ -1055,24 +1205,52 @@ fun MediaDetailScreen(
         )
     }
 
-    // 剧照全屏浏览（页面内全屏浮层叠在详情页之上，自己处理返回键；手势/顶栏/胶片条见 [FanartViewer]）
+    // 剧照全屏浏览（页面内全屏浮层叠在详情页之上，自己处理返回键；手势/顶栏/胶片条见 [FanartViewer]）。
+    // 进出场自带"图片飞行"（视频预览/大图画廊同款，锚定被点的那张缩略图），不用 PreviewZoomHost 的整屏缩放；
+    // 远张（翻出去太多、缩略图滚出横排视野）退场会把横排滚过来再落，与画廊远页退场同一套。
     val fanarts = data?.fanarts.orEmpty()
     val viewing = viewingFanart
     if (viewing != null && (fanarts.isNotEmpty() || localFanarts.isNotEmpty())) {
-        PreviewZoomHost(
-            onDismissed = { viewingFanart = null },
-            originBounds = fanartBounds[viewing],
-        ) { requestClose ->
-            FanartViewer(
-                pickCodes = fanarts,
-                localFiles = localFanarts,
-                initial = viewing,
-                resolver = container.imageUrlResolver,
-                cacheDir = container.cacheDir,
-                title = data?.movie?.title.orEmpty(),
-                onDismiss = requestClose,
-            )
-        }
+        FanartViewer(
+            pickCodes = fanarts,
+            localFiles = localFanarts,
+            initial = viewing,
+            resolver = container.imageUrlResolver,
+            cacheDir = container.cacheDir,
+            title = data?.movie?.title.orEmpty(),
+            originBoundsAt = { idx ->
+                // 已组合的缩略图用真值；**滚出视野的远张按等宽 stride 现算当前位置**——
+                // 横排正在滚动时这个估算逐帧更新，飞行从退场第一帧就朝它飞（不再按住
+                // 等登记，静止→突然加速的微顿就没有了），滚动结束时估算与真实瓦片重合。
+                fanartBounds[idx] ?: run {
+                    val sb = stripSelfBounds ?: return@run null
+                    val stride = with(density) { 204.dp.toPx() }
+                    val w = with(density) { 196.dp.toPx() }
+                    val scrollAbs = stillStripState.firstVisibleItemIndex * stride +
+                        stillStripState.firstVisibleItemScrollOffset
+                    val x = sb.left + idx * stride - scrollAbs
+                    Rect(x, sb.top, x + w, sb.top + w * 9f / 16f)
+                }
+            },
+            requestScrollTo = { idx ->
+                scope.launch {
+                    // ★ 平滑像素滚动（不用 animateScrollToItem：远距离目标是"瞬移大半程+补最后
+                    //    一段"，背景放亮时列表瞬移一下 = 用户看到的顿挫）。剧照横排是**等宽条目**
+                    //    （196dp + 8dp 间距），stride 直接算出绝对偏移，animateScrollBy 匀速滑过去。
+                    val stride = with(density) { 204.dp.toPx() }
+                    val target = (stride * idx).roundToInt()
+                    val current = stillStripState.firstVisibleItemIndex * stride +
+                        stillStripState.firstVisibleItemScrollOffset
+                    runCatching {
+                        stillStripState.animateScrollBy(
+                            (target - current).toFloat(),
+                            tween(durationMillis = 650),
+                        )
+                    }
+                }
+            },
+            onDismiss = { viewingFanart = null },
+        )
     }
 
     // 详情页直达投屏的设备选择浮层：复用播放页那套发现（电视端 + DLNA 并行）与投递链路
@@ -1107,6 +1285,14 @@ fun MediaDetailScreen(
 /** 剧照预取每次批量解析多少条直链（一次 downurl 能带多个 pick_code；十几张一批就够） */
 private const val FANART_PREFETCH_BATCH = 20
 
+/**
+ * 详情页滚了不超过这么多（dp），退回时先把页面滚回顶部再飞。
+ *
+ * 只覆盖"往上翻了一点点、海报被顶边裁掉一条"的情况（退之前把它挪回来，缩回动效从完整海报起飞）；
+ * 滚得更多说明用户已经在看简介/演员了，海报早不在视野里 —— 那就直接淡出，不折腾。
+ */
+private const val POSTER_NUDGE_MAX_DP = 96
+
 /** 推荐影片一次显示几部：与首页那两排横排的密度一致（再多一屏也看不完，还得横向滑） */
 private const val RECOMMEND_COUNT = 12
 
@@ -1134,7 +1320,7 @@ private fun ActorAvatarRow(
             Column(
                 Modifier
                     .width(72.dp)
-                    .clip(RoundedCornerShape(10.dp))
+                    .clip(RoundedCornerShape(12.dp))
                     .clickable { onClick(actor.name) }
                     .padding(vertical = 4.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,

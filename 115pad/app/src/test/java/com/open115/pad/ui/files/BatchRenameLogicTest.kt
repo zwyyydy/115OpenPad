@@ -32,6 +32,18 @@ class BatchRenameLogicTest {
         assertEquals("" to "", splitExt(""))
     }
 
+    @Test
+    fun `withFixedExt 给主体名补回原后缀且不重复追加`() {
+        assertEquals("片名.mkv", withFixedExt("片名", ".mkv"))
+        // 主体名里本身带点不算后缀，原样保留
+        assertEquals("蜘蛛侠.2002.mkv", withFixedExt("蜘蛛侠.2002", ".mkv"))
+        // 把完整原名（含同后缀）粘进来时不重复追加，大小写不敏感
+        assertEquals("片名.MKV", withFixedExt("片名.MKV", ".mkv"))
+        // 输入别的后缀（只当主体的一部分）仍补回原后缀
+        assertEquals("片名.mp4.mkv", withFixedExt("片名.mp4", ".mkv"))
+        assertEquals("README", withFixedExt("README", ""))
+    }
+
     // ---------------- 序号写法 ----------------
 
     @Test

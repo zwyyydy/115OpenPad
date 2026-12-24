@@ -47,6 +47,8 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -61,11 +63,14 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.activity.compose.BackHandler
 import com.open115.pad.data.FileItem
+import com.open115.pad.data.RenamePreset
+import com.open115.pad.data.RenamePresets
 import com.open115.pad.data.RenameQueue
 import com.open115.pad.data.RenameSpeed
 import com.open115.pad.data.RenameTask
 import com.open115.pad.data.RenameTaskItem
 import com.open115.pad.ui.files.BatchRenameRequest
+import com.open115.pad.ui.files.brief
 import com.open115.pad.ui.files.FindPattern
 import com.open115.pad.ui.files.InsertKind
 import com.open115.pad.ui.files.InsertPosition
@@ -82,6 +87,7 @@ import com.open115.pad.ui.theme.AppColors
 import com.open115.pad.ui.theme.AppChip
 import com.open115.pad.ui.theme.AppCheckbox
 import com.open115.pad.ui.theme.KindBadge
+import com.open115.pad.ui.theme.OverlayBackdropState
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
 
@@ -96,11 +102,14 @@ import kotlinx.coroutines.launch
  * 刻意不用 Dialog：Dialog 窗口会被侧栏宽度内缩，在平板布局下位置和尺寸都不对。
  *
  * @param scope 入队等轻量操作用；真正的执行在 AppContainer 的队列 worker 上
+ * @param presets 规则库。面板顶部的「临时 / 规则名」那一行就是它 ——
+ *   套用过的配置可以存下来复用，同时**不改默认行为**：进来仍是「临时」，配完直接用。
  */
 @Composable
 fun BatchRenamePanel(
     request: BatchRenameRequest,
     queue: RenameQueue,
+    presets: RenamePresets,
     scope: CoroutineScope,
     aiClient: com.open115.pad.data.media.scrape.AiQueryClient,
     aiTemplates: List<com.open115.pad.data.media.scrape.AiPromptTemplate>,
@@ -148,6 +157,35 @@ fun BatchRenamePanel(
         }
     }
 
+    // ---- 规则库：一套配置存下来反复套用，不用每次重配 ----
+    val presetList by presets.list.collectAsState()
+    LaunchedEffect(Unit) { presets.ensureLoaded() }
+    /** 当前套用的规则；null = 一次性（临时）配置 —— 与没有规则库时的行为完全一致 */
+    var applied by remember(selected) { mutableStateOf<RenamePreset?>(null) }
+    var saveDialog by remember { mutableStateOf(false) }
+    var saveName by remember { mutableStateOf("") }
+    /** 正在改名的规则；null = 对话框关着 */
+    var renameTarget by remember { mutableStateOf<RenamePreset?>(null) }
+    var renameName by remember { mutableStateOf("") }
+    var deleteTarget by remember { mutableStateOf<RenamePreset?>(null) }
+
+    /** 逐文件数据不参与"规则是否有改动"的比较，也不该进规则库 */
+    fun normalized(c: RenameConfig) = c.copy(manualByFid = emptyMap())
+
+    fun applyPreset(p: RenamePreset?) {
+        applied = p
+        // 切回「一次性」只是解除绑定、**不清空手上配置** ——
+        // 等价于"把当前这套参数复制成一份临时配置"，比清空安全（用户可能已经填了一半）
+        if (p == null) return
+        // 套用 = 整份配置换成规则里那份；manualByFid 清空 ——
+        // 否则上一批文件的名字会安到这批文件上（fid 根本对不上）
+        config = normalized(p.config)
+        if (p.aiTemplateId.isNotBlank()) aiTpl = p.aiTemplateId
+    }
+
+    /** 套用后又改过参数：提示用户「更新规则」，但绝不自动覆盖（改动可能只是一次性的） */
+    val presetDirty = applied?.let { normalized(config) != normalized(it.config) } ?: false
+
     val previews = remember(rows, config) { computeNewNames(rows, config) }
     val errors = remember(previews) { previews.map { nameError(it.newName) } }
     val dups = remember(previews) { duplicateIndices(previews) }
@@ -169,10 +207,46 @@ fun BatchRenamePanel(
             ?.plus(1)
     }
 
+    val panelBg = AppColors.Card
+    // 面板虽然只占内容区，但底色要同时铺到左侧导航栏下面，避免左栏仍透出原页面/壁纸
+    DisposableEffect(Unit) {
+        OverlayBackdropState.enter(panelBg)
+        onDispose { OverlayBackdropState.exit() }
+    }
+
     // 全屏覆盖面板：实底（scheme 的 surface 在壁纸激活时是半透明的，会透出底下的重命名页）
-    Surface(Modifier.fillMaxSize(), color = AppColors.Card) {
+    Surface(Modifier.fillMaxSize(), color = panelBg) {
         Column(Modifier.fillMaxSize()) {
             TopBar(onDismiss)
+
+            PresetBar(
+                presets = presetList,
+                applied = applied,
+                dirty = presetDirty,
+                onApply = { p ->
+                    applyPreset(p)
+                    // 记一次使用：chips 按最近用的排前面
+                    if (p != null) scope.launch { presets.touch(p.id) }
+                },
+                onSaveNew = {
+                    // 默认名始终不撞名：撞名会被当成"覆盖那条规则"，而覆盖有专门的「更新规则」
+                    saveName = defaultPresetName(config, presetList)
+                    saveDialog = true
+                },
+                onUpdate = { p ->
+                    scope.launch {
+                        val snapshot = normalized(config)
+                        presets.update(p.id, snapshot, aiTpl)
+                        // 刷新 applied：配置换成刚落库那份，否则「有改动」一直亮着
+                        applied = p.copy(config = snapshot, aiTemplateId = aiTpl)
+                    }
+                },
+                onRename = { p ->
+                    renameTarget = p
+                    renameName = p.name
+                },
+                onDelete = { p -> deleteTarget = p },
+            )
 
             LazyColumn(
                 Modifier.weight(1f).fillMaxWidth(),
@@ -270,6 +344,111 @@ fun BatchRenamePanel(
             )
         }
     }
+
+    // ---- 规则对话框：存 / 改名 / 删 ----
+    if (saveDialog) {
+        FadeAlertDialog(
+            onDismissRequest = { saveDialog = false },
+            title = { Text(if (applied == null) "存为规则" else "另存为规则") },
+            text = {
+                Column {
+                    Text(
+                        "把当前这套配置存下来，下次在任意目录点一下规则名就能套用。同名规则会被覆盖。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = AppColors.TextSecondary,
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    OutlinedTextField(
+                        value = saveName,
+                        onValueChange = { saveName = it },
+                        label = { Text("规则名称") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        config.brief(),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = AppColors.TextTertiary,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = saveName.isNotBlank(),
+                    onClick = {
+                        saveDialog = false
+                        val snapshot = normalized(config)
+                        val name = saveName
+                        scope.launch {
+                            val id = presets.save(name, snapshot, aiTpl)
+                            applied = presets.list.value.firstOrNull { it.id == id }
+                        }
+                    },
+                ) { Text("保存") }
+            },
+            dismissButton = {
+                TextButton(onClick = { saveDialog = false }) { Text("取消") }
+            },
+        )
+    }
+
+    renameTarget?.let { target ->
+        FadeAlertDialog(
+            onDismissRequest = { renameTarget = null },
+            title = { Text("规则改名") },
+            text = {
+                OutlinedTextField(
+                    value = renameName,
+                    onValueChange = { renameName = it },
+                    label = { Text("规则名称") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            },
+            confirmButton = {
+                Button(
+                    enabled = renameName.isNotBlank(),
+                    onClick = {
+                        renameTarget = null
+                        scope.launch {
+                            presets.rename(target.id, renameName)
+                            // 重新取一遍：库里才是唯一真值，顺手把「已套用」的标题也刷新
+                            applied = presets.list.value.firstOrNull { it.id == target.id }
+                        }
+                    },
+                ) { Text("保存") }
+            },
+            dismissButton = {
+                TextButton(onClick = { renameTarget = null }) { Text("取消") }
+            },
+        )
+    }
+
+    deleteTarget?.let { target ->
+        FadeAlertDialog(
+            onDismissRequest = { deleteTarget = null },
+            title = { Text("删除规则") },
+            text = {
+                Text("确定删除「${target.name}」？只删这条规则，不动云端文件，也不影响已建的任务。")
+            },
+            confirmButton = {
+                Button(onClick = {
+                    deleteTarget = null
+                    scope.launch {
+                        presets.remove(target.id)
+                        // 删的正是当前套用的那条 → 退回一次性，免得顶着一条已不存在的规则
+                        if (applied?.id == target.id) applyPreset(null)
+                    }
+                }) { Text("删除") }
+            },
+            dismissButton = {
+                TextButton(onClick = { deleteTarget = null }) { Text("取消") }
+            },
+        )
+    }
 }
 
 @Composable
@@ -288,6 +467,92 @@ private fun TopBar(onDismiss: () -> Unit) {
             color = AppColors.TextPrimary,
         )
     }
+}
+
+/**
+ * 规则条：临时（一次性）/ 已存规则 / 存为规则。
+ *
+ * 固定在最上面、不随配置区滚动 —— 参数区往下滚很远，改到一半还得能一眼看到
+ * 自己套的是哪条规则、有没有改动没写回去。
+ */
+@Composable
+private fun PresetBar(
+    presets: List<RenamePreset>,
+    applied: RenamePreset?,
+    dirty: Boolean,
+    onApply: (RenamePreset?) -> Unit,
+    onSaveNew: () -> Unit,
+    onUpdate: (RenamePreset) -> Unit,
+    onRename: (RenamePreset) -> Unit,
+    onDelete: (RenamePreset) -> Unit,
+) {
+    Column(Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, top = 2.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("规则", style = MaterialTheme.typography.labelLarge, color = AppColors.TextSecondary)
+            Spacer(Modifier.width(8.dp))
+            Row(
+                Modifier.weight(1f).horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                // 「一次性」= 现在这种用法：配完即用，不落规则库；点它只是解除规则绑定
+                AppChip("一次性", applied == null, onClick = { onApply(null) })
+                presets.forEach { p ->
+                    AppChip(p.name, applied?.id == p.id, onClick = { onApply(p) })
+                }
+            }
+            TextButton(onClick = onSaveNew) {
+                Icon(Icons.Outlined.Add, contentDescription = null, modifier = Modifier.size(15.dp))
+                Spacer(Modifier.width(4.dp))
+                Text("存为规则", style = MaterialTheme.typography.labelMedium)
+            }
+        }
+        if (applied != null) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    buildString {
+                        append("已套用「${applied.name}」")
+                        when {
+                            dirty -> append(" · 已改动，点「更新规则」才写回")
+                            // 名字本身就是摘要时别重复一遍
+                            applied.brief.isNotBlank() && applied.brief != applied.name ->
+                                append(" · ${applied.brief}")
+                        }
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (dirty) AppColors.AmberFg else AppColors.TextTertiary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                if (dirty) {
+                    TextButton(onClick = { onUpdate(applied) }) {
+                        Text("更新规则", style = MaterialTheme.typography.labelMedium)
+                    }
+                }
+                TextButton(onClick = { onRename(applied) }) {
+                    Text("改名", style = MaterialTheme.typography.labelMedium)
+                }
+                TextButton(onClick = { onDelete(applied) }) {
+                    Text("删除", style = MaterialTheme.typography.labelMedium, color = AppColors.RedFg)
+                }
+            }
+        }
+    }
+}
+
+/**
+ * 默认规则名：模式名 + 序号，取第一个没被占用的。
+ *
+ * 不用摘要当名字有两个理由：摘要很长、且它就在下面一行显示（重复）。
+ * 序号还必须跳过已占用的 —— 默认名撞名会被当成"覆盖那条规则"，用户点保存就误伤了。
+ */
+private fun defaultPresetName(config: RenameConfig, existing: List<RenamePreset>): String {
+    val names = existing.mapTo(HashSet()) { it.name }
+    val base = config.mode.label
+    var i = 1
+    while ("$base $i" in names) i++
+    return "$base $i"
 }
 
 @Composable
@@ -430,7 +695,7 @@ private fun RuleEditor(
     Column(
         Modifier
             .fillMaxWidth()
-            .background(AppColors.GraySoft, RoundedCornerShape(10.dp))
+            .background(AppColors.GraySoft, RoundedCornerShape(12.dp))
             .padding(10.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
@@ -699,6 +964,18 @@ private fun PreviewRow(
                 )
                 if (error != null) {
                     Text(error, style = MaterialTheme.typography.labelSmall, color = AppColors.RedFg)
+                }
+                // ★ 115 服务端限制（实测）：重命名接口对**后缀变更静默忽略**——返回成功但
+                //    云端实际文件名仍是旧后缀。改名涉及后缀变化时提前说明，免得用户以为
+                //    没生效/以为改坏了。
+                val oldSuffix = oldName.substringAfterLast('.', "")
+                val newSuffix = newName.substringAfterLast('.', "")
+                if (changed && !isDir && oldSuffix != newSuffix) {
+                    Text(
+                        "115 不支持修改文件后缀，仅名称部分会生效",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = AppColors.AmberFg,
+                    )
                 }
             }
         }

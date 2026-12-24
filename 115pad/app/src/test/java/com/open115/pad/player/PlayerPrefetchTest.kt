@@ -134,4 +134,63 @@ class PlayerPrefetchTest {
         // 时长未知 → 按大小算
         assertEquals(300L * mb, PlayerCache.dynamicLimitBytes(0L, 6_000L * mb))
     }
+
+    /**
+     * 让路门槛必须跟着"播放器实际能缓冲多少"走。
+     *
+     * 写死 30 秒时，4K（85MB 预算只够 7~24 秒）永远"缓冲不足"，预下载一块都下不了 ——
+     * 日志里反复出现"让路中：缓冲余量=0s"就是这个。这条测试把三种码率的门槛钉死。
+     */
+    @Test
+    fun `让路门槛按码率自适应`() {
+        val mb = 1024 * 1024
+        val budget = 85 * mb // 实测值：maxMemory/6，夹在 48~96MB
+        // 4K 29Mbps：容量 ~24s → 门槛压到 15s 左右（不再卡 30s）
+        val uhd = bufferHeadroomMs(29_000_000, budget)
+        assertTrue("4K 门槛 $uhd 应在 4~29 秒之间", uhd in 4_000L..29_999L)
+        // 1080p 6Mbps：容量够 75 秒 → 仍是 30 秒上限
+        assertEquals(30_000L, bufferHeadroomMs(6_000_000, budget))
+        // 100Mbps 原盘：容量 ~7 秒 → 门槛退到 4 秒出头
+        val remux = bufferHeadroomMs(100_000_000, budget)
+        assertTrue("100Mbps 门槛 $remux 应在 4~8 秒之间", remux in 4_000L..8_000L)
+        // 码率未知：维持老行为
+        assertEquals(30_000L, bufferHeadroomMs(0, budget))
+    }
+
+    /** 水位要给下一块留整块空间（128MB 上限 + 50MB 一块时，95% 只剩 6MB，一块都写不下） */
+    @Test
+    fun `缓存水位按块对齐`() {
+        val mb = 1024L * 1024
+        val chunk = 50 * mb
+        assertEquals(76 * mb, fullAtBytes(128 * mb, chunk))
+        assertEquals(2048 * mb - chunk - 2 * mb, fullAtBytes(2048 * mb, chunk))
+        // 拿不到块大小（HLS 分片）→ 退回 95%
+        assertEquals((128 * mb * 0.95).toLong(), fullAtBytes(128 * mb, 0L))
+    }
+
+    /** 动态挡位的目标占用对齐到整块，并压在水位线以内 */
+    @Test
+    fun `动态预算对齐到整块`() {
+        val mb = 1024L * 1024
+        val chunk = 50 * mb
+        assertEquals(900 * mb, alignedKeepBytes(919 * mb, chunk, 1948 * mb))
+        assertEquals(76 * mb, alignedKeepBytes(128 * mb, chunk, 76 * mb))
+        assertEquals(0L, alignedKeepBytes(0L, chunk, 1948 * mb))
+    }
+
+    @Test
+    fun `seek 目标已在本机时才放宽缓冲圈`() {
+        val ranges = listOf(10_000L..40_000L)
+        // 目标在缓存区间里，且往后 3 秒也在
+        assertTrue(isSeekCoveredByLocalData(12_000L, 100_000L, 0L, ranges))
+        // 靠近区间尾部，余量不够 3 秒：可能要等下一段，不算法命中
+        assertFalse(isSeekCoveredByLocalData(38_000L, 100_000L, 0L, ranges))
+        // 目标在内存缓冲里
+        assertTrue(isSeekCoveredByLocalData(50_000L, 100_000L, 55_000L, emptyList()))
+        // 正好在缓冲边缘：还需要加载后面的数据
+        assertFalse(isSeekCoveredByLocalData(55_000L, 100_000L, 55_000L, emptyList()))
+        // 片尾不足 3 秒：剩下的都在缓存里即可
+        assertTrue(isSeekCoveredByLocalData(98_000L, 100_000L, 0L, listOf(90_000L..100_000L)))
+        assertFalse(isSeekCoveredByLocalData(-1L, 100_000L, 10_000L, ranges))
+    }
 }

@@ -1,5 +1,7 @@
 package com.open115.pad.ui.offline
 
+import com.open115.pad.ui.theme.LiquidTopBar
+
 import android.provider.OpenableColumns
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -10,10 +12,12 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
@@ -22,6 +26,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.CloudDownload
@@ -65,11 +70,15 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.ViewModel
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.viewModelScope
 import com.open115.pad.data.BtTask
 import com.open115.pad.data.DownloadSubmitter
@@ -87,8 +96,11 @@ import com.open115.pad.ui.components.FolderPickerDialog
 import com.open115.pad.ui.components.MagnetShotPreview
 import com.open115.pad.ui.theme.StatusDot
 import com.open115.pad.ui.theme.StatusTone
+import com.open115.pad.util.AppLog as Log
 import com.open115.pad.util.Format
+import com.open115.pad.util.LinkParser
 import com.open115.pad.util.Torrent
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -100,7 +112,6 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -111,6 +122,20 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.draw.clip
 import com.open115.pad.ui.components.FadeAlertDialog
+
+/**
+ * 云下载任务完成后点击跳转到文件页的目标。
+ *
+ * [cid] 要打开的目录；[name] 目录显示名（真实层级由文件页列目录的 path[] 补全）；
+ * [locate] / [locateFid] 要在目录里指认并滚到的产物：优先按 file_id 认（云端产物被改名也能认出），
+ * 没有 id 时退回名称；产物本身就是目录时为 null（直接进入该目录）。
+ */
+data class CloudJumpTarget(
+    val cid: String,
+    val name: String,
+    val locate: String? = null,
+    val locateFid: String? = null,
+)
 
 class OfflineViewModel(
     val api: OpenApi,
@@ -145,13 +170,32 @@ class OfflineViewModel(
     private val _ui = MutableStateFlow(UiState())
     val ui = _ui.asStateFlow()
 
+    /** 同一时刻只允许一个静默合并刷新：手动刷新与自动轮询不会叠成一堆在途请求 */
+    private val mergeMutex = Mutex()
+
     init {
         refresh()
-        // 有进行中的任务时自动轮询；静默刷新按 hash 合并进度，不重置已加载页
-        viewModelScope.launch {
-            while (isActive) {
-                delay(5000)
-                if (_ui.value.tasks.any { it.status == 0 || it.status == 1 }) mergeRefresh()
+    }
+
+    /**
+     * 云下载页可见时由界面驱动自动轮询（见 OfflineBody 的 repeatOnLifecycle）。
+     *
+     * 只在页面处于前台可见时运行，切走/退后台协程随生命周期取消，不再后台空转；
+     * 每次请求结束后再延时，失败指数退避，不会像固定 5 秒循环那样在慢网下叠请求。
+     */
+    suspend fun autoRefreshLoop() {
+        var interval = POLL_INTERVAL_MS
+        while (true) {
+            delay(interval)
+            val hasActive = _ui.value.tasks.any { it.status == 0 || it.status == 1 }
+            if (!hasActive || _ui.value.loading) {
+                interval = POLL_INTERVAL_MS
+                continue
+            }
+            interval = if (mergeRefreshNow()) {
+                POLL_INTERVAL_MS
+            } else {
+                (interval * 2).coerceAtMost(POLL_MAX_BACKOFF_MS)
             }
         }
     }
@@ -174,20 +218,30 @@ class OfflineViewModel(
 
     /** 只刷第一页并把已知任务按 info_hash 合并，保持已加载页不被重置 */
     private fun mergeRefresh() {
-        viewModelScope.launch {
-            try {
-                val p = parseOfflineTasks(api.offlineTasks(page = 1))
-                _ui.update { s ->
-                    val byHash = p.tasks.associateBy { it.infoHash }
-                    val merged = s.tasks.map { t -> byHash[t.infoHash] ?: t }
-                    // 服务端有、本地没有的（例如刚从剪贴板/外部唤起提交的任务）
-                    // 要补进列表——只做 map 替换会把新任务整个丢掉，跳过来也看不到。
-                    val known = merged.mapTo(HashSet()) { it.infoHash }
-                    val fresh = p.tasks.filter { it.infoHash !in known }
-                    s.copy(tasks = fresh + merged, error = null)
-                }
-            } catch (_: Exception) {
+        viewModelScope.launch { mergeRefreshNow() }
+    }
+
+    /** 串行执行一次静默刷新；返回是否成功（供自动轮询做失败退避） */
+    private suspend fun mergeRefreshNow(): Boolean = mergeMutex.withLock {
+        try {
+            val p = parseOfflineTasks(api.offlineTasks(page = 1))
+            _ui.update { s ->
+                val byHash = p.tasks.associateBy { it.infoHash }
+                val merged = s.tasks.map { t -> byHash[t.infoHash] ?: t }
+                // 服务端有、本地没有的（例如刚从剪贴板/外部唤起提交的任务）
+                // 要补进列表——只做 map 替换会把新任务整个丢掉，跳过来也看不到。
+                val known = merged.mapTo(HashSet()) { it.infoHash }
+                val fresh = p.tasks.filter { it.infoHash !in known }
+                s.copy(tasks = fresh + merged, error = null)
             }
+            true
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            // 轮询失败此前完全静默：断网/频控时界面停在旧数据无提示、排障也无痕迹。
+            // 只记日志不打扰界面；error 状态留给用户主动刷新路径（loadPageSync）。
+            Log.w("Offline", "离线任务轮询刷新失败", e)
+            false
         }
     }
 
@@ -382,23 +436,40 @@ class OfflineViewModel(
 
     /**
      * 跳转目标探测（只有已完成任务有产物可跳）：
-     * 先把 file_id 当目录试列一次 —— BT/多文件任务的产物本身就是个目录，直接进去；
-     * 列不出（单文件任务，file_id 是文件 id，open 接口没有按 id 查文件详情的能力）
-     * 就退到 wp_path_id（保存位置目录），文件就在那里。两个都拿不到才返回 null。
+     * 优先打开**保存位置目录**（产物所在的目录），并把产物 file_id / 任务名带上，
+     * 由文件页在列表里指认、滚到对应文件/文件夹 —— 语义是「打开所在目录」，
+     * 不是直接钻进产物文件夹（那样看不到它在目录里的位置）。
+     * 缺保存位置的老任务才退回：file_id 本身是目录就直接打开它。
      */
-    suspend fun resolveJumpTarget(task: OfflineTask): Pair<String, String>? {
+    suspend fun resolveJumpTarget(task: OfflineTask): CloudJumpTarget? {
         if (task.status != 2) return null
         val fid = task.fileId?.takeIf { it.isNotBlank() && it != "0" }
+        val save = task.wpPathId?.takeIf { it.isNotBlank() }
+        if (save != null) {
+            return CloudJumpTarget(
+                cid = save,
+                name = "云下载保存位置",
+                locate = task.name?.takeIf { n -> n.isNotBlank() },
+                locateFid = fid,
+            )
+        }
         if (fid != null) {
             try {
                 val resp = api.files(cid = fid, limit = 1)
-                if (resp.envOk()) return fid to (task.name ?: "云下载目录")
+                if (resp.envOk()) return CloudJumpTarget(fid, task.name ?: "云下载目录")
             } catch (_: Exception) {
-                // file_id 是文件 id → 走保存位置兜底
+                // 列不出且没有保存位置，只能放弃
             }
         }
-        val save = task.wpPathId?.takeIf { it.isNotBlank() }
-        return save?.let { it to "云下载保存位置" }
+        return null
+    }
+
+    companion object {
+        /** 页面可见且有进行中任务时的轮询间隔 */
+        private const val POLL_INTERVAL_MS = 5_000L
+
+        /** 连续失败后的最长退避：别在限速/断网时继续每 5 秒打一次 */
+        private const val POLL_MAX_BACKOFF_MS = 30_000L
     }
 }
 
@@ -421,15 +492,16 @@ fun OfflineScreen(
     expanded: Boolean,
     snackbarHostState: SnackbarHostState,
     /** 点击已完成任务 → 跳到产物/保存位置目录；未接线（无法跳转）时为 null */
-    onJump: ((cid: String, name: String) -> Unit)? = null,
+    onJump: ((CloudJumpTarget) -> Unit)? = null,
 ) {
     var showAdd by remember { mutableStateOf(false) }
     var showMagnetSearch by remember { mutableStateOf(false) }
     val magnetReady by vm.magnetReady.collectAsState()
     com.open115.pad.util.AppLog.d("MAGDBG", "OfflineScreen: magnetReady=$magnetReady")
     Scaffold(
+        containerColor = androidx.compose.ui.graphics.Color.Transparent,
         topBar = {
-            TopAppBar(
+            LiquidTopBar(
                 title = { Text("云下载") },
                 actions = {
                     IconButton(onClick = { vm.refresh() }) {
@@ -464,7 +536,7 @@ fun OfflineScreen(
 fun OfflineEmbedded(
     vm: OfflineViewModel,
     snackbarHostState: SnackbarHostState,
-    onJump: ((cid: String, name: String) -> Unit)? = null,
+    onJump: ((CloudJumpTarget) -> Unit)? = null,
 ) {
     var showAdd by remember { mutableStateOf(false) }
     var showMagnetSearch by remember { mutableStateOf(false) }
@@ -494,7 +566,7 @@ private fun OfflineBody(
     embedded: Boolean,
     showAdd: Boolean,
     onAddDismiss: () -> Unit,
-    onJump: ((cid: String, name: String) -> Unit)? = null,
+    onJump: ((CloudJumpTarget) -> Unit)? = null,
     showMagnetSearch: Boolean = false,
     onMagnetDismiss: () -> Unit = {},
     /** 「添加任务」对话框里的磁力搜索入口（磁力源就绪才非空） */
@@ -502,6 +574,16 @@ private fun OfflineBody(
     magnetReady: Boolean = false,
 ) {
     val ui by vm.ui.collectAsState()
+    // 手机宽度：任务卡收成紧凑版（两行标题、去掉已完成任务的进度占位），列表同屏多露几项
+    val compact = LocalConfiguration.current.screenWidthDp < 600
+    // 自动轮询跟随"页面可见"生命周期：切走 Tab / 退后台即取消，回来重新开始；
+    // 不把循环放在 ViewModel init 里，否则 ViewModel 活着就会一直每 5 秒打接口。
+    val lifecycleOwner = LocalLifecycleOwner.current
+    LaunchedEffect(vm, lifecycleOwner) {
+        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            vm.autoRefreshLoop()
+        }
+    }
     val saveLocation by vm.saveLocation.collectAsState()
     // 「添加任务」里选完种子的画面预览：与磁力搜索浮层共用同一份配置
     val magnetPreviewEnabled by vm.magnetPreviewEnabled.collectAsState()
@@ -562,15 +644,15 @@ private fun OfflineBody(
                     Box(
                         Modifier
                             .weight(1f)
-                            .height(4.dp)
-                            .clip(RoundedCornerShape(2.dp))
-                            .background(com.open115.pad.ui.theme.AppColors.GraySoft),
+                            .height(3.dp)
+                            .clip(RoundedCornerShape(1.5.dp))
+                            .background(com.open115.pad.ui.theme.AppColors.Divider),
                     ) {
                         Box(
                             Modifier
                                 .fillMaxWidth(usedFrac)
-                                .height(4.dp)
-                                .clip(RoundedCornerShape(2.dp))
+                                .height(3.dp)
+                                .clip(RoundedCornerShape(1.5.dp))
                                 .background(com.open115.pad.ui.theme.AppColors.Accent),
                         )
                     }
@@ -618,7 +700,7 @@ private fun OfflineBody(
                         }
                     },
                     singleLine = true,
-                    shape = RoundedCornerShape(24.dp),
+                    shape = RoundedCornerShape(12.dp),
                     textStyle = MaterialTheme.typography.bodyMedium,
                     modifier = Modifier
                         .weight(1f)
@@ -638,19 +720,16 @@ private fun OfflineBody(
                 }
             }
 
-            // 状态筛选：轻量分段胶囊
-            Row(
-                Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp),
-                horizontalArrangement = Arrangement.spacedBy(2.dp),
-            ) {
-                filterOptions.forEach { (label, status) ->
-                    com.open115.pad.ui.theme.AppChip(
-                        label = label,
-                        selected = ui.filter == status,
-                        onClick = { vm.setFilter(status) },
-                    )
-                }
-            }
+            // 状态筛选：iOS 分段控件（轨道+滑块）替换轻量胶囊
+            com.open115.pad.ui.theme.AppSegmented(
+                options = filterOptions.map { it.first },
+                selected = filterOptions.indexOfFirst { it.second == ui.filter }.coerceAtLeast(0),
+                onSelect = { i -> vm.setFilter(filterOptions[i].second) },
+                modifier = Modifier
+                    .padding(horizontal = 12.dp)
+                    .widthIn(max = 440.dp)
+                    .fillMaxWidth(),
+            )
 
             Box(Modifier.weight(1f)) {
                 when {
@@ -695,10 +774,14 @@ private fun OfflineBody(
                                 items = shown,
                                 key = { it.infoHash },
                                 modifier = Modifier.weight(1f),
+                                contentPadding = if (compact) PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                                else PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+                                spacing = if (compact) 8.dp else 12.dp,
                                 onLoadMore = { vm.loadMore() },
                             ) { task ->
                                 TaskCard(
                                     task = task,
+                                    compact = compact,
                                     selectMode = selectMode,
                                     selected = task.infoHash in selected,
                                     onToggleSelect = {
@@ -711,7 +794,7 @@ private fun OfflineBody(
                                     onJump = {
                                         scope.launch {
                                             val target = vm.resolveJumpTarget(task)
-                                            if (target != null) onJump?.invoke(target.first, target.second)
+                                            if (target != null) onJump?.invoke(target)
                                             else notify("该任务没有可跳转的目录")
                                         }
                                     },
@@ -912,6 +995,7 @@ private fun ClearTasksDialog(
 @Composable
 private fun TaskCard(
     task: OfflineTask,
+    compact: Boolean = false,
     selectMode: Boolean,
     selected: Boolean,
     onToggleSelect: () -> Unit,
@@ -939,6 +1023,8 @@ private fun TaskCard(
     ) {
         com.open115.pad.ui.theme.AppCard(
             modifier = Modifier.fillMaxWidth(),
+            contentPadding = if (compact) 12.dp else 16.dp,
+            verticalSpacing = if (compact) 6.dp else 10.dp,
             onClick = {
                 when {
                     selectMode -> onToggleSelect()
@@ -971,7 +1057,7 @@ private fun TaskCard(
                         style = MaterialTheme.typography.bodyMedium,
                         fontWeight = FontWeight.SemiBold,
                         color = C.TextPrimary,
-                        maxLines = 1,
+                        maxLines = if (compact) 2 else 1,
                         overflow = TextOverflow.Ellipsis,
                     )
                     Spacer(Modifier.height(3.dp))
@@ -979,6 +1065,7 @@ private fun TaskCard(
                     // 不再让"下载中 / 2.1 GB / 2026-10-20"三枚胶囊并排成一条色带。
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         StatusDot(statusLabel(task.status), toneOf(task.status))
+                        Spacer(Modifier.width(4.dp))
                         val meta = buildList {
                             if (task.size > 0) add(Format.size(task.size))
                             if (task.addTime > 0) add(Format.dateTime(task.addTime))
@@ -1030,33 +1117,39 @@ private fun TaskCard(
                 }
             }
 
-            // 进度区固定 20dp：只有进行中的任务有内容，但高度一直占着 ——
-            // 两列网格里"有进度条的卡比没进度的高一截"会让每一行都参差。
-            Box(Modifier.fillMaxWidth().height(20.dp), contentAlignment = Alignment.CenterStart) {
-                if (task.status == 1 || task.status == 0) {
-                    val p = Format.percent(task.percentDone) / 100f
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Box(
-                            Modifier
-                                .weight(1f)
-                                .height(4.dp)
-                                .clip(RoundedCornerShape(2.dp))
-                                .background(C.GraySoft),
-                        ) {
+            // 进度区：桌面固定 20dp 保持两列等高；手机只有进行中任务才占位，
+            // 已完成 / 失败卡片直接收掉这块空白
+            val active = task.status == 1 || task.status == 0
+            if (active || !compact) {
+                Box(
+                    Modifier.fillMaxWidth().height(if (compact) 14.dp else 20.dp),
+                    contentAlignment = Alignment.CenterStart,
+                ) {
+                    if (active) {
+                        val p = Format.percent(task.percentDone) / 100f
+                        Row(verticalAlignment = Alignment.CenterVertically) {
                             Box(
                                 Modifier
-                                    .fillMaxWidth(p.coerceIn(0f, 1f))
-                                    .height(4.dp)
-                                    .clip(RoundedCornerShape(2.dp))
-                                    .background(if (task.status == 1) C.Accent else C.AmberFg),
+                                    .weight(1f)
+                                    .height(3.dp)
+                                    .clip(RoundedCornerShape(1.5.dp))
+                                    .background(C.Divider),
+                            ) {
+                                Box(
+                                    Modifier
+                                        .fillMaxWidth(p.coerceIn(0f, 1f))
+                                        .height(3.dp)
+                                        .clip(RoundedCornerShape(1.5.dp))
+                                        .background(if (task.status == 1) C.Accent else C.AmberFg),
+                                )
+                            }
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                Format.percentText(task.percentDone),
+                                style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                                color = C.TextSecondary,
                             )
                         }
-                        Spacer(Modifier.width(8.dp))
-                        Text(
-                            Format.percentText(task.percentDone),
-                            style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
-                            color = C.TextSecondary,
-                        )
                     }
                 }
             }
@@ -1108,6 +1201,12 @@ private fun AddTaskDialog(
     var btPickCode by remember { mutableStateOf("") }
     var btSavePath by remember { mutableStateOf("") }
 
+    // 粘贴文本里常夹着说明文字，服务端按行拆了也不认 —— 先在本地扫一遍。
+    // 放在弹窗 lambda 之外：text 区要展示识别结果、confirm 区要用它提交，两边共用同一份。
+    val cleanedLinks = remember(urls) { LinkParser.extractForSubmit(urls) }
+    val cleanedText = remember(cleanedLinks) { cleanedLinks.joinToString("\n") }
+    val hasCleaned = cleanedLinks.isNotEmpty() && cleanedText != urls.trim()
+
     // 选择 .torrent 文件 → 本地解析出 info_hash → 生成磁力链填入链接框
     val torrentPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
@@ -1148,16 +1247,59 @@ private fun AddTaskDialog(
         onDismissRequest = { if (!btBusy) onDismiss() },
         title = { Text("添加云下载任务") },
         text = {
-            Column {
+            // 粘几百条链接时内容会远超弹窗高度上限（FadeAlertDialog 已限 88% 屏高），
+            // 这里给内容区滚动 + 输入框限高（内部滚），否则下方按钮会被顶出屏幕。
+            Column(Modifier.verticalScroll(rememberScrollState())) {
                 OutlinedTextField(
                     value = urls,
                     onValueChange = { urls = it },
                     label = { Text("链接（每行一个）") },
                     placeholder = { Text("HTTP(S)、FTP、磁力链、电驴") },
                     minLines = 3,
+                    maxLines = 6,
                     modifier = Modifier.fillMaxWidth(),
                 )
+                // 识别出的链接 3 条以内列在下面，点「应用」写回输入框；再多只显示数量。
+                // 提交时哪怕用户没点，也直接用识别结果（有识别结果才用，没识别到保留原文）。
+                if (cleanedLinks.isNotEmpty()) {
+                    Spacer(Modifier.height(6.dp))
+                    Surface(
+                        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.5f),
+                        shape = MaterialTheme.shapes.small,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(Modifier.padding(horizontal = 10.dp, vertical = 6.dp)) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(
+                                    "识别到 ${cleanedLinks.size} 条链接",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                if (hasCleaned) {
+                                    TextButton(onClick = { urls = cleanedText }) { Text("应用") }
+                                }
+                            }
+                            // 3 条以内逐条预览；再多就只留上面那行的数量提示，不再列链接。
+                            // 多条磁力 hash 长得都一样，列 3 条 + "等共 N 条"没有信息量，
+                            // 还把下面的按钮往下顶。
+                            if (cleanedLinks.size <= 3) {
+                                cleanedLinks.forEach { link ->
+                                    Text(
+                                        link,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
                 Spacer(Modifier.height(8.dp))
+                // ★ 按钮一行、说明另起一行整宽放：三个元素挤一行时，窄屏（手机）的说明会被
+                //    压成 3~4 字一列的"竖排"（用户截图报过）。平板宽屏也适用，高度多一行而已。
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     FilledTonalButton(
                         onClick = { torrentPicker.launch(arrayOf("*/*")) },
@@ -1167,15 +1309,15 @@ private fun AddTaskDialog(
                     }
                     onMagnetSearch?.let {
                         Spacer(Modifier.width(8.dp))
-                        TextButton(onClick = it, enabled = !torrentBusy) { Text("磁力搜索…") }
+                        TextButton(onClick = it, enabled = !torrentBusy) { Text("磁力搜索") }
                     }
-                    Spacer(Modifier.width(8.dp))
-                    Text(
-                        "选 .torrent 可勾选文件，或转磁力链整包下载",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
                 }
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    "选 .torrent 可勾选文件，或转磁力链整包下载",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
                 torrent?.let { t ->
                     Spacer(Modifier.height(4.dp))
                     Text(
@@ -1273,7 +1415,11 @@ private fun AddTaskDialog(
         },
         confirmButton = {
             Button(
-                onClick = { onConfirm(urls.trim(), targetCid, targetName) },
+                onClick = {
+                    // 没点「应用」也用识别结果提交（识别不到才退回原文），避免说明文字一起发给服务端
+                    val toSubmit = if (cleanedLinks.isNotEmpty()) cleanedText else urls.trim()
+                    onConfirm(toSubmit, targetCid, targetName)
+                },
                 enabled = urls.isNotBlank() && !torrentBusy && !btBusy,
             ) { Text("添加") }
         },

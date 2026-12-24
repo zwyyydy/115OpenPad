@@ -25,10 +25,10 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.CastConnected
 import androidx.compose.material.icons.outlined.ChevronRight
 import androidx.compose.material.icons.outlined.Close
-import androidx.compose.material.icons.outlined.Forward30
+import androidx.compose.material.icons.outlined.FastForward
+import androidx.compose.material.icons.outlined.FastRewind
 import androidx.compose.material.icons.outlined.Pause
 import androidx.compose.material.icons.outlined.PlayArrow
-import androidx.compose.material.icons.outlined.Replay10
 import androidx.compose.material.icons.outlined.Tv
 import androidx.compose.material.icons.outlined.VolumeDown
 import androidx.compose.material.icons.outlined.VolumeUp
@@ -108,20 +108,8 @@ internal fun CastMenu(
             }
             Spacer(Modifier.height(6.dp))
             when {
-                scanning -> Row(verticalAlignment = Alignment.CenterVertically) {
-                    CircularProgressIndicator(
-                        color = Color.White,
-                        strokeWidth = 2.dp,
-                        modifier = Modifier.size(16.dp),
-                    )
-                    Spacer(Modifier.width(10.dp))
-                    Text(
-                        "正在搜索同一 Wi-Fi 下的电视…",
-                        color = Color.White.copy(alpha = 0.85f),
-                        style = MaterialTheme.typography.bodySmall,
-                    )
-                }
-
+                // 设备先回来的先显示、可点（上次投过的那台会最快冒出来），
+                // 广播窗口还在跑时底下补一行"还在搜"——不用等全部搜完才能动手
                 devices.isNotEmpty() -> Column(
                     Modifier
                         .heightIn(max = 260.dp)
@@ -169,6 +157,39 @@ internal fun CastMenu(
                             )
                         }
                     }
+                    // 已经能点了，但广播窗口还在收：给一行轻提示，别让人以为"就这些"
+                    if (scanning) {
+                        Row(
+                            Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            CircularProgressIndicator(
+                                color = Color.White.copy(alpha = 0.7f),
+                                strokeWidth = 2.dp,
+                                modifier = Modifier.size(14.dp),
+                            )
+                            Spacer(Modifier.width(10.dp))
+                            Text(
+                                "正在搜索更多设备…",
+                                color = Color.White.copy(alpha = 0.6f),
+                                style = MaterialTheme.typography.labelSmall,
+                            )
+                        }
+                    }
+                }
+
+                scanning -> Row(verticalAlignment = Alignment.CenterVertically) {
+                    CircularProgressIndicator(
+                        color = Color.White,
+                        strokeWidth = 2.dp,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Spacer(Modifier.width(10.dp))
+                    Text(
+                        "正在搜索同一 Wi-Fi 下的电视…",
+                        color = Color.White.copy(alpha = 0.85f),
+                        style = MaterialTheme.typography.bodySmall,
+                    )
                 }
 
                 else -> Text(
@@ -247,6 +268,22 @@ internal fun CastRemoteScreen(
     onSubtitle: (Boolean) -> Unit,
     /** 打开在线字幕搜索（选中后由调用方下载并推给电视） */
     onSearchSubtitle: () -> Unit,
+    /**
+     * 电视还没回报时长时用来兜底的总时长。
+     *
+     * 本地文件投屏时平板自己已经解析过这个文件（ExoPlayer 的 duration），而电视端要等
+     * 中转喂够一段元数据才报得出来 —— 那之前进度条会因为 `duration <= 0` 直接禁用，
+     * 表现就是"本地投屏拖不动进度"。云端片没有这个兜底（传 0）也无所谓：
+     * 直链的时长电视很快就有了。
+     */
+    fallbackDurationMs: Long = 0L,
+    /**
+     * 遥控面板「退/进」按钮的步长（毫秒），跟随设置里的「双击快进 / 快退步长」。
+     *
+     * 早先是写死的 10 秒 / 30 秒：设置里改成 5 秒之后，本地播放是 5 秒、投屏面板还是 10/30，
+     * 同一个手势两种结果。图标也因此换成通用的快退/快进（具体秒数写在标签上）。
+     */
+    seekStepMs: Long = 10_000L,
     modifier: Modifier = Modifier,
 ) {
     val progress by CastSession.progress.collectAsState()
@@ -325,10 +362,15 @@ internal fun CastRemoteScreen(
             Spacer(Modifier.height(30.dp))
 
             // 进度（拖动中只显示目标时间，松手才发一次 seek）
-            val duration = progress?.durationMs ?: 0L
+            //
+            // ★ 时长/位置都做兜底：电视端刚起播时 /status 里的 durationMs 还是 0，
+            //   Slider 会因为 duration <= 0 而禁用 → 本地投屏看起来"调不动进度"。
+            //   本地文件的时长平板自己就有（fallbackDurationMs），起播位置在 lastPositionMs。
+            val duration = progress?.durationMs?.takeIf { it > 0L } ?: fallbackDurationMs
+            val remotePositionMs = progress?.positionMs ?: CastSession.lastPositionMs
             var dragFraction by remember { mutableStateOf<Float?>(null) }
             val remoteFraction = if (duration > 0) {
-                ((progress?.positionMs ?: 0L).toFloat() / duration).coerceIn(0f, 1f)
+                (remotePositionMs.toFloat() / duration).coerceIn(0f, 1f)
             } else {
                 0f
             }
@@ -366,17 +408,18 @@ internal fun CastRemoteScreen(
             Spacer(Modifier.height(28.dp))
 
             // 主控三键（与遥控器同一套语义：左退右进中间播放/暂停）
+            val stepSec = (seekStepMs / 1000L).toInt().coerceAtLeast(1)
             Row(
                 horizontalArrangement = Arrangement.spacedBy(40.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 RemoteKey(
-                    icon = Icons.Outlined.Replay10,
-                    label = "退 10 秒",
+                    icon = Icons.Outlined.FastRewind,
+                    label = "退 $stepSec 秒",
                     size = 66.dp,
                     enabled = !external,
                 ) {
-                    onSeek(((progress?.positionMs ?: 0L) - 10_000L).coerceAtLeast(0L))
+                    onSeek((remotePositionMs - seekStepMs).coerceAtLeast(0L))
                 }
                 RemoteKey(
                     icon = if (playing) Icons.Outlined.Pause else Icons.Outlined.PlayArrow,
@@ -387,12 +430,12 @@ internal fun CastRemoteScreen(
                     onClick = onTogglePlay,
                 )
                 RemoteKey(
-                    icon = Icons.Outlined.Forward30,
-                    label = "进 30 秒",
+                    icon = Icons.Outlined.FastForward,
+                    label = "进 $stepSec 秒",
                     size = 66.dp,
                     enabled = !external,
                 ) {
-                    val target = (progress?.positionMs ?: 0L) + 30_000L
+                    val target = remotePositionMs + seekStepMs
                     onSeek(if (duration > 0) target.coerceAtMost(duration) else target)
                 }
             }

@@ -55,6 +55,7 @@ import com.open115.pad.data.media.MovieCard
 import com.open115.pad.data.media.SCAN_MODE_PIPELINE
 import com.open115.pad.data.media.ScanLogEntity
 import com.open115.pad.data.media.ScanReport
+import com.open115.pad.data.media.WatchHistoryRow
 import com.open115.pad.data.media.backgroundSourceOf
 import com.open115.pad.ui.components.GlassCard
 import com.open115.pad.ui.components.MetaChip
@@ -106,9 +107,11 @@ fun MediaRecordsScreen(
     val migTasks by container.migrationQueue.tasks.collectAsState()
     val migActive by container.mediaMigrator.activeTaskId.collectAsState()
     // 观影历史的行由这一层查（副标题计数、清空按钮可用性、清空框里的条数都要用），
-    // 列表本体只管展示 —— 同一个查询别在一页里查两遍
-    val watchRows by container.mediaDatabase.mediaDao().watchHistoryRows()
-        .collectAsState(initial = emptyList())
+    // 列表本体只管展示 —— 同一个查询别在一页里查两遍。
+    // watchHistoryRows 只监听 watch_history；logs 变化（扫描完成）时重新订阅，顺带刷新库内标题/海报。
+    val watchRows by produceState(initialValue = emptyList<WatchHistoryRow>(), logs) {
+        container.mediaDatabase.mediaDao().watchHistoryRows().collect { value = it }
+    }
 
     /** 当前页签（[TAB_SCAN] / [TAB_MIGRATION] / [TAB_HISTORY]） */
     var tab by remember { mutableStateOf(TAB_SCAN) }
@@ -471,6 +474,9 @@ private fun NewMovieTile(card: MovieCard, onClick: () -> Unit) {
                 posterPickCode = card.posterPickCode,
                 backgroundPickCode = backgroundSourceOf(card.fanartPickCode, card.extraFanartPickCodes),
                 modifier = Modifier.fillMaxSize(),
+                // 记录网格和海报墙一样是一屏几十张：取色只为"下次进详情"的占位，
+                // 在网格里做等于让解码队列自己堵自己
+                tone = false,
             )
         }
         Spacer(Modifier.height(4.dp))

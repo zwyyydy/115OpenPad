@@ -1,7 +1,14 @@
 package com.open115.pad.data
 
+import android.content.ContentValues
 import android.content.Context
+import android.net.Uri
+import android.os.Build
+import android.os.Environment
 import android.os.ParcelFileDescriptor
+import android.os.StatFs
+import android.provider.MediaStore
+import android.provider.OpenableColumns
 import com.open115.pad.util.AppLog as Log
 import com.open115.pad.data.media.MediaDatabase
 import com.open115.pad.util.APP_USER_AGENT
@@ -20,6 +27,7 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.InputStream
+import java.io.OutputStream
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -28,25 +36,32 @@ import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
 
 /**
- * 备份进行到哪儿了（kind = null 即空闲）。
+ * 备份/恢复进行到哪儿了（kind = null 即空闲）。
  *
  * 设置页的行内进度条与前台保活的文案（App115.taskActivity）共用这一份 —— 手动备份跑在
  * transferScope 上、页面切走也不停，设置页回来时接上这里就能看到还剩多少。
+ * 恢复与备份共用同一条流：[mode] 区分这次是哪种，UI 据此决定给哪一行显示进度。
  */
 data class BackupProgress(
     val kind: BackupKind? = null,
     val phase: Phase = Phase.Idle,
-    /** 当前阶段自己的 0..100（打包按字节算、上传按分片算），换阶段归零 */
+    /** 当前阶段自己的 0..100（打包按字节算、上传按分片算、恢复按下载/解压字节算），换阶段归零 */
     val percent: Int = 0,
+    val mode: Mode = Mode.Backup,
 ) {
-    enum class Phase { Idle, Packing, Uploading }
+    enum class Phase { Idle, Packing, Reading, Uploading, Downloading, Restoring }
+
+    enum class Mode { Backup, Export, Restore }
 
     val running: Boolean get() = kind != null
 
     val phaseLabel: String
         get() = when (phase) {
             Phase.Packing -> "打包"
+            Phase.Reading -> "读取"
             Phase.Uploading -> "上传"
+            Phase.Downloading -> "下载"
+            Phase.Restoring -> "恢复"
             Phase.Idle -> ""
         }
 }
@@ -57,7 +72,7 @@ data class BackupProgress(
  *
  * | kind | 内容 | 载体 | 恢复方式 |
  * |------|------|------|----------|
- * | CONFIG | 应用配置 | 8 个 DataStore 的 preferences_pb | 覆盖文件 + **重启进程生效** |
+ * | CONFIG | 应用配置 | 9 个 DataStore 的 preferences_pb | 覆盖文件 + **重启进程生效** |
  * | MEDIA | 媒体库（结构数据 + 记录 + 图片缓存） | media.db 十张表导出的 db + media_img 目录整包 | 表按列交集回插、图片合并放回，立即生效 |
  * | OPLOG | 文件操作记录 | op_log DataStore | 覆盖文件 + 重启生效 |
  *
@@ -158,9 +173,12 @@ class BackupManager(
             _progress.value = BackupProgress(kind, BackupProgress.Phase.Packing, 0)
             val packed = withContext(Dispatchers.IO) {
                 runCatching {
-                    buildPayload(kind, tmp) { pct ->
-                        _progress.value = _progress.value.copy(percent = pct)
+                    FileOutputStream(tmp).buffered().use { sink ->
+                        buildPayload(kind, sink) { pct ->
+                            _progress.value = _progress.value.copy(percent = pct)
+                        }
                     }
+                    true
                 }
                     .onFailure { Log.e(TAG, "备份打包异常（${kind.key}）", it) }
                     .getOrElse { false }
@@ -200,6 +218,114 @@ class BackupManager(
         }
     }
 
+    /**
+     * 把 [kind] 的备份 zip 导出到本地 `Download/115OpenPad/`（文件名与云端份同一套命名约定，
+     * 想让某份本地 zip 回云端时改个地方放着即可）。
+     *
+     * 与备份/恢复共用一把互斥锁；进度走同一条 StateFlow（[BackupProgress.Mode.Export]），
+     * 但**不推进 lastAt、不清云端份数** —— 本地导出是副本，云端那份的保留/自动备份语义不变。
+     *
+     * 写入直奔 MediaStore 输出流（API 29+，MEDIA 多 GB 包不再"先落缓存再整包拷一遍"）；
+     * 失败删半成品。API 26-28 退到 App 私有外存 `export/` 目录（免权限，结果里告知路径）。
+     */
+    suspend fun exportLocal(kind: BackupKind): BackupResult {
+        if (!oneAtATime.tryLock()) return BackupResult.Failed("已有备份/导出在进行，等它完成")
+        try {
+            return doExportLocal(kind)
+        } finally {
+            oneAtATime.unlock()
+            _progress.value = BackupProgress()
+        }
+    }
+
+    private suspend fun doExportLocal(kind: BackupKind): BackupResult {
+        val stamp = SimpleDateFormat(STAMP_PATTERN, Locale.US).format(Date())
+        val fileName = "pad_${kind.key}_$stamp.zip"
+        val estimate = payloadSources(kind).sumOf { it.length() }
+
+        // 空间预检：打包只是转个容器，产物 ≈ 源字节和；差一个档位再写就是白忙一场
+        val free = runCatching {
+            StatFs(Environment.getExternalStorageDirectory().absolutePath).availableBytes
+        }.getOrNull()
+        if (free != null && estimate > 0L && free < estimate) {
+            return BackupResult.Failed("本地空间不足：约需 ${Format.size(estimate)}，可用 ${Format.size(free)}")
+        }
+
+        return try {
+            _progress.value = BackupProgress(kind, BackupProgress.Phase.Packing, 0, BackupProgress.Mode.Export)
+
+            // 目的地：API 29+ 直写 Download/115OpenPad/（IS_PENDING 罩着，半成品在文件管理器里不可见）；
+            // 26-28 退 App 私有外存 export/（免权限）
+            val legacy = Build.VERSION.SDK_INT < 29
+            val legacyFile = if (legacy) File(File(context.getExternalFilesDir(null), "export"), fileName) else null
+            val pendingUri = if (!legacy) runCatching {
+                context.contentResolver.insert(
+                    MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                    ContentValues().apply {
+                        put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
+                        put(MediaStore.MediaColumns.MIME_TYPE, "application/zip")
+                        put(MediaStore.MediaColumns.RELATIVE_PATH, "Download/$LOCAL_EXPORT_SUBDIR")
+                        put(MediaStore.MediaColumns.IS_PENDING, 1)
+                    },
+                )
+            }.getOrNull() else null
+            if (!legacy && pendingUri == null) {
+                return BackupResult.Failed("无法写入 Download/$LOCAL_EXPORT_SUBDIR/（MediaStore 拒绝创建文件）")
+            }
+
+            val packed = withContext(Dispatchers.IO) {
+                runCatching {
+                    if (pendingUri != null) {
+                        context.contentResolver.openOutputStream(pendingUri)?.use { sink ->
+                            buildPayload(kind, sink) { pct ->
+                                _progress.value = _progress.value.copy(percent = pct)
+                            }
+                        } ?: error("无法打开 MediaStore 输出流")
+                    } else {
+                        legacyFile!!.parentFile?.mkdirs()
+                        FileOutputStream(legacyFile).buffered().use { sink ->
+                            buildPayload(kind, sink) { pct ->
+                                _progress.value = _progress.value.copy(percent = pct)
+                            }
+                        }
+                    }
+                    true
+                }
+                    .onFailure { Log.e(TAG, "本地导出打包异常（${kind.key}）", it) }
+                    .getOrElse { false }
+            }
+
+            if (!packed) {
+                if (pendingUri != null) runCatching { context.contentResolver.delete(pendingUri, null, null) }
+                return BackupResult.Failed("打包失败（见日志）")
+            }
+
+            if (pendingUri != null) {
+                // 落定：清 IS_PENDING 后文件管理器才看得见；大小从 SIZE 列读回来给结果文案
+                context.contentResolver.update(
+                    pendingUri,
+                    ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) },
+                    null, null,
+                )
+                val size = context.contentResolver.query(
+                    pendingUri, arrayOf(MediaStore.MediaColumns.SIZE), null, null, null,
+                )?.use { c -> if (c.moveToFirst()) c.getLong(0) else 0L } ?: 0L
+                BackupResult.Ok(fileName, size)
+            } else {
+                BackupResult.Ok(fileName, legacyFile!!.length())
+            }
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            Log.w(TAG, "本地导出 ${kind.key} 失败: ${e.message}")
+            BackupResult.Failed(e.message ?: e.toString())
+        }
+    }
+
+    /** 这次导出/备份大概多大（源字节和，MEDIA 的导出库 ≈ media.db 本体大小，量级一致） */
+    suspend fun estimateSize(kind: BackupKind): Long = withContext(Dispatchers.IO) {
+        payloadSources(kind).sumOf { it.length() }
+    }
+
     /** 云端该 kind 的备份文件（新→旧） */
     suspend fun listBackups(kind: BackupKind): List<FileItem> {
         val dir = ensureBackupDir() ?: return emptyList()
@@ -220,6 +346,17 @@ class BackupManager(
     }
 
     suspend fun restore(kind: BackupKind, file: FileItem): RestoreResult {
+        // 恢复和备份共用一把锁：两边都写同一批 DataStore / 媒体库，撞上就是互相踩
+        if (!oneAtATime.tryLock()) return RestoreResult.Failed("已有备份或恢复在进行，等它完成")
+        try {
+            return doRestore(kind, file)
+        } finally {
+            oneAtATime.unlock()
+            _progress.value = BackupProgress()
+        }
+    }
+
+    private suspend fun doRestore(kind: BackupKind, file: FileItem): RestoreResult {
         val pc = file.pc?.takeIf { it.isNotBlank() }
             ?: return RestoreResult.Failed("该备份文件缺少提取码")
         val restoreDir = File(context.cacheDir, "backup_restore").apply {
@@ -227,36 +364,134 @@ class BackupManager(
             mkdirs()
         }
         try {
+            _progress.value = BackupProgress(kind, BackupProgress.Phase.Downloading, 0, BackupProgress.Mode.Restore)
             val zipFile = withContext(Dispatchers.IO) {
                 val url = resolver.downloadUrl(pc)
                 val req = Request.Builder().url(url).header("User-Agent", APP_USER_AGENT).build()
                 okHttpClient.newCall(req).execute().use { resp ->
                     if (!resp.isSuccessful) error("下载失败 HTTP ${resp.code}")
                     val body = resp.body ?: error("下载失败：响应为空")
+                    // 分母优先用列表里的大小（响应头不一定有）；两边都拿不到就只报阶段不报百分比
+                    val expected = file.fs.takeIf { it > 0L }
+                        ?: body.contentLength().takeIf { it > 0L }
                     val out = File(restoreDir, "backup.zip")
+                    var read = 0L
                     body.byteStream().use { input ->
-                        FileOutputStream(out).use { input.copyTo(it) }
+                        FileOutputStream(out).use { sink ->
+                            val buf = ByteArray(DEFAULT_BUFFER_SIZE * 4)
+                            while (true) {
+                                val r = input.read(buf)
+                                if (r < 0) break
+                                sink.write(buf, 0, r)
+                                read += r
+                                if (expected != null) {
+                                    val pct = (read * 100 / expected).toInt().coerceIn(0, 99)
+                                    if (pct != _progress.value.percent) {
+                                        _progress.value = _progress.value.copy(percent = pct)
+                                    }
+                                }
+                            }
+                        }
                     }
                     out
                 }
             }
             if (zipFile.length() == 0L) return RestoreResult.Failed("下载的备份文件为空")
 
-            val result = withContext(Dispatchers.IO) {
-                when (kind) {
-                    BackupKind.CONFIG, BackupKind.OPLOG ->
-                        restoreDatastores(kind, zipFile)
-                    BackupKind.MEDIA ->
-                        restoreMedia(zipFile)
-                }
-            }
-            return result
+            return restoreFromZip(kind, zipFile)
         } catch (e: Exception) {
             if (e is CancellationException) throw e
             Log.w(TAG, "恢复 ${kind.key} 失败: ${e.message}")
             return RestoreResult.Failed("恢复失败：${e.message ?: e.toString()}")
         } finally {
             restoreDir.deleteRecursively()
+        }
+    }
+
+    /**
+     * zip 已在手（云端下载或本地拷贝）后的共用解压/回插入口。
+     *
+     * 恢复进度按"从文件里读掉多少压缩字节"算：ZipInputStream 会整块读底层流，
+     * 对大包（媒体库图片）足够平滑；小包一下就 99，最后直接归零即可。
+     */
+    private suspend fun restoreFromZip(kind: BackupKind, zipFile: File): RestoreResult {
+        _progress.value = _progress.value.copy(phase = BackupProgress.Phase.Restoring, percent = 0)
+        val totalZip = zipFile.length().coerceAtLeast(1L)
+        val tick: (Long) -> Unit = { consumed ->
+            val pct = (consumed * 100 / totalZip).toInt().coerceIn(0, 99)
+            if (pct != _progress.value.percent) {
+                _progress.value = _progress.value.copy(percent = pct)
+            }
+        }
+        return withContext(Dispatchers.IO) {
+            when (kind) {
+                BackupKind.CONFIG, BackupKind.OPLOG ->
+                    restoreDatastores(kind, zipFile, tick)
+                BackupKind.MEDIA ->
+                    restoreMedia(zipFile, tick)
+            }
+        }
+    }
+
+    /**
+     * 从本地选的 zip 恢复 [kind]：把所选文件按字节拷到 cache/backup_restore/import.zip
+     * （与云端恢复同一目录约定），之后走与云端完全相同的解压/回插（[restoreFromZip]）。
+     *
+     * 进度 mode 仍是 Restore —— 设置页「恢复」行与「从本地导入」行会同时亮进度条，
+     * 有意为之（同一条 StateFlow 两行都认 mode），导入行文案写"正在导入"即可。
+     */
+    suspend fun restoreLocal(kind: BackupKind, uri: Uri): RestoreResult {
+        // 恢复和备份共用一把锁（见 [restore]）：两边都写同一批 DataStore / 媒体库
+        if (!oneAtATime.tryLock()) return RestoreResult.Failed("已有备份或恢复在进行，等它完成")
+        try {
+            return try {
+                val restoreDir = File(context.cacheDir, "backup_restore").apply {
+                    deleteRecursively()
+                    mkdirs()
+                }
+                try {
+                    _progress.value = BackupProgress(kind, BackupProgress.Phase.Reading, 0, BackupProgress.Mode.Restore)
+                    val zipFile = withContext(Dispatchers.IO) {
+                        val out = File(restoreDir, "import.zip")
+                        // 分母优先用 SAF 文件自身的大小列，拿不到就只报阶段不报百分比
+                        val expected = context.contentResolver.query(
+                            uri, arrayOf(OpenableColumns.SIZE), null, null, null,
+                        )?.use { c ->
+                            if (c.moveToFirst() && !c.isNull(0)) c.getLong(0).takeIf { it > 0L } else null
+                        }
+                        var read = 0L
+                        context.contentResolver.openInputStream(uri)?.use { input ->
+                            FileOutputStream(out).use { sink ->
+                                val buf = ByteArray(DEFAULT_BUFFER_SIZE * 4)
+                                while (true) {
+                                    val r = input.read(buf)
+                                    if (r < 0) break
+                                    sink.write(buf, 0, r)
+                                    read += r
+                                    if (expected != null) {
+                                        val pct = (read * 100 / expected).toInt().coerceIn(0, 99)
+                                        if (pct != _progress.value.percent) {
+                                            _progress.value = _progress.value.copy(percent = pct)
+                                        }
+                                    }
+                                }
+                            }
+                        } ?: error("无法读取所选文件")
+                        out
+                    }
+                    if (zipFile.length() == 0L) return RestoreResult.Failed("所选备份文件为空")
+                    restoreFromZip(kind, zipFile)
+                } finally {
+                    restoreDir.deleteRecursively()
+                }
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                Log.w(TAG, "本地导入 ${kind.key} 失败: ${e.message}")
+                RestoreResult.Failed("导入失败：${e.message ?: e.toString()}")
+            }
+        } finally {
+            oneAtATime.unlock()
+            _progress.value = BackupProgress()
         }
     }
 
@@ -270,8 +505,12 @@ class BackupManager(
      * 例外是 MEDIA 的库表导出（SQLite CTAS，先建库后拷文件）：那段没法逐字节看，
      * 分母里用 media.db 本体的大小占位（导出产物 ≈ 原库减去索引，量级一致），
      * 真正的字节从"导出文件进 zip"那一步开始计。
+     *
+     * 写进 [out] 输出流：云端备份包一层缓存临时文件，本地导出直奔 MediaStore 输出流
+     * （MEDIA 多 GB 包省掉"先落缓存再拷贝"的一整次复制）。失败以异常抛出，
+     * 半成品的清理由调用方负责。
      */
-    private fun buildPayload(kind: BackupKind, out: File, onProgress: (Int) -> Unit): Boolean {
+    private fun buildPayload(kind: BackupKind, out: OutputStream, onProgress: (Int) -> Unit) {
         val total = payloadSources(kind).sumOf { it.length() }.coerceAtLeast(1L)
         var copied = 0L
         var lastPct = -1
@@ -284,14 +523,12 @@ class BackupManager(
                 onProgress(pct)
             }
         }
-        out.parentFile?.mkdirs()
-        if (out.exists()) out.delete()
-        ZipOutputStream(FileOutputStream(out).buffered()).use { zip ->
+        ZipOutputStream(out.buffered()).use { zip ->
             when (kind) {
                 BackupKind.CONFIG -> packDatastores(
                     zip,
                     // 会话/队列/传输记录不算"配置"：登录态换设备无意义，队列与传输是过程数据
-                    listOf("app", "filter", "files", "download", "pinned", "player", "media", "quick_dirs"),
+                    listOf("app", "filter", "files", "download", "pinned", "player", "media", "quick_dirs", "garbage"),
                     ::tick,
                 )
                 BackupKind.OPLOG -> packDatastores(zip, listOf("op_log"), ::tick)
@@ -314,7 +551,6 @@ class BackupManager(
                 }
             }
         }
-        return out.exists() && out.length() > 0L
     }
 
     /**
@@ -324,7 +560,7 @@ class BackupManager(
     private fun payloadSources(kind: BackupKind): List<File> = when (kind) {
         BackupKind.CONFIG, BackupKind.OPLOG -> {
             val names = if (kind == BackupKind.CONFIG) {
-                listOf("app", "filter", "files", "download", "pinned", "player", "media", "quick_dirs")
+                listOf("app", "filter", "files", "download", "pinned", "player", "media", "quick_dirs", "garbage")
             } else {
                 listOf("op_log")
             }
@@ -419,6 +655,49 @@ class BackupManager(
     // ---------------- 恢复 ----------------
 
     /**
+     * 统计从文件实际读掉的字节（恢复进度的来源）：zip 的读取都经过它，
+     * ZipInputStream 按块读底层流，按"压缩字节消费量"报进度就足够平滑。
+     */
+    private class CountingInputStream(
+        private val src: InputStream,
+        private val tick: (Long) -> Unit,
+    ) : InputStream() {
+        private var count = 0L
+
+        override fun read(): Int {
+            val b = src.read()
+            if (b >= 0) {
+                count += 1
+                tick(count)
+            }
+            return b
+        }
+
+        override fun read(b: ByteArray, off: Int, len: Int): Int {
+            val r = src.read(b, off, len)
+            if (r > 0) {
+                count += r
+                tick(count)
+            }
+            return r
+        }
+
+        override fun skip(n: Long): Long = src.skip(n).also {
+            if (it > 0) {
+                count += it
+                tick(count)
+            }
+        }
+
+        override fun available(): Int = src.available()
+
+        override fun close() = src.close()
+    }
+
+    private fun zipInput(file: File, tick: (Long) -> Unit): ZipInputStream =
+        ZipInputStream(CountingInputStream(FileInputStream(file), tick).buffered())
+
+    /**
      * 恢复 DataStore 类（CONFIG/OPLOG）：解 zip，按白名单覆盖对应 DataStore 的
      * preferences_pb 文件。
      * 调用方要在拿到 needsRestart=true 后提示重启进程。
@@ -426,16 +705,16 @@ class BackupManager(
      * ⚠️ 别在这类 KDoc 里写"目录 + 斜杠 + 星号 + 后缀"这种通配符 —— 斜杠紧跟星号会
      * 开启 Kotlin 的【嵌套块注释】，直接吞掉后面整个文件（本文件实测踩过）。
      */
-    private fun restoreDatastores(kind: BackupKind, zipFile: File): RestoreResult {
+    private fun restoreDatastores(kind: BackupKind, zipFile: File, tick: (Long) -> Unit): RestoreResult {
         val allowed = when (kind) {
             BackupKind.CONFIG -> setOf(
-                "app", "filter", "files", "download", "pinned", "player", "media", "quick_dirs",
+                "app", "filter", "files", "download", "pinned", "player", "media", "quick_dirs", "garbage",
             )
             else -> setOf("op_log")
         }
         val targetDir = File(context.filesDir, "datastore")
         var restored = 0
-        ZipInputStream(FileInputStream(zipFile).buffered()).use { zip ->
+        zipInput(zipFile, tick).use { zip ->
             while (true) {
                 val entry = zip.nextEntry ?: break
                 val m = Regex("^datastore/([a-z_]+)\\.preferences_pb$").find(entry.name)
@@ -462,7 +741,7 @@ class BackupManager(
      * ⚠️ 两处防线：entry 名按 canonicalPath 必须落在目标目录内（zip 从云端下来，防穿越）；
      * db 没解出来就报错返回（旧实现忘了解压这一步，ATTACH 的目标永远不存在，恢复必失败 —— 已修）。
      */
-    private fun restoreMedia(zipFile: File): RestoreResult {
+    private fun restoreMedia(zipFile: File, tick: (Long) -> Unit): RestoreResult {
         val tables = listOf(
             "libraries", "movies", "episodes", "actors",
             "movie_actors", "tags", "movie_tags", "scan_state",
@@ -474,7 +753,7 @@ class BackupManager(
         val imgPrefix = imgDir.canonicalPath + File.separator
         var imgCount = 0
         var imgBytes = 0L
-        ZipInputStream(FileInputStream(zipFile).buffered()).use { zip ->
+        zipInput(zipFile, tick).use { zip ->
             while (true) {
                 val entry = zip.nextEntry ?: break
                 when {
@@ -600,6 +879,9 @@ class BackupManager(
 
         /** 每类保留的最近备份份数 */
         const val KEEP = 3
+
+        /** 本地导出子目录（Download/ 下），与文件下载（util/Downloader）同一套约定 */
+        private const val LOCAL_EXPORT_SUBDIR = "115OpenPad"
 
         /** 小文件直传阈值（与 FolderUploader 一致），超了走分片上传 */
         private const val SMALL_FILE_BYTES = 32L * 1024 * 1024

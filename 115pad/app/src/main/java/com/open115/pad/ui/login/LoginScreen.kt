@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import com.open115.pad.ui.theme.liquidGlass
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -249,7 +250,11 @@ private fun QrAuthPane(vm: LoginViewModel) {
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         } else {
-            Card(Modifier.fillMaxWidth()) {
+            Box(
+                Modifier
+                    .fillMaxWidth()
+                    .liquidGlass(RoundedCornerShape(16.dp), elevation = 8.dp),
+            ) {
                 Column(Modifier.padding(20.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                     val state = qrState
                     if (state != null) {
@@ -317,7 +322,11 @@ private fun ImportTokenPane(vm: LoginViewModel) {
     var refresh by rememberSaveable { mutableStateOf("") }
 
     Column(Modifier.fillMaxWidth()) {
-        Card(Modifier.fillMaxWidth()) {
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .liquidGlass(RoundedCornerShape(16.dp), elevation = 8.dp),
+        ) {
             Column(Modifier.padding(20.dp)) {
                 Text("从令牌工具导入", style = MaterialTheme.typography.titleSmall)
                 Spacer(Modifier.height(4.dp))

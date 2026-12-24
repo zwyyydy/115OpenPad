@@ -6,7 +6,6 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.DefaultHttpDataSource
-import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
@@ -26,14 +25,15 @@ private val SOFTWARE_FIRST_DECODER = MediaCodecSelector { mime, secure, tunnelin
         .sortedBy { it.hardwareAccelerated }
 }
 
-// 缓冲参数照 115pad 播放器（PlayerActivity 的 BUFFER_* 常量，是真机调出来的）：
-// 后退 30s 让"往回拖十几秒"零等待；前向 90s / 192MB 让快进少撞未完成分片；
-// 起播门槛 1.2s 是"seek 后明明有缓存还要转圈"的对策
+// 缓冲参数照 115pad 播放器（真机调出来的）：后退 30s 让"往回拖十几秒"零等待，
+// 前向 90s，起播门槛 1.2s 是"seek 后明明有缓存还要转圈"的对策。
+// ★ **字节预算不再写死**：原来 192MB 固定值 + 固定 30s 后退缓冲，在高码率原盘下
+//   后退缓冲能吃掉几百 MB，把前向缓冲饿死 —— 表现就是"进度条追上才补一小段"。
+//   现在走 TvAdaptiveLoadControl：按堆 + 真实码率算预算，后退缓冲同步折算。
 private const val BACK_BUFFER_MS = 30_000L
 private const val BUFFER_MAX_MS = 90_000
 private const val BUFFER_FOR_PLAYBACK_MS = 1_200
 private const val BUFFER_FOR_REBUFFER_MS = 3_000
-private const val BUFFER_BYTES_CAP = 192 * 1024 * 1024
 
 /** 上游连接超时：与平板侧播放器同一档（15s 连接 / 30s 读） */
 private const val CONNECT_TIMEOUT_MS = 15_000
@@ -63,17 +63,23 @@ internal fun buildTvPlayer(
     if (!request.ua.isNullOrBlank()) {
         httpFactory.setUserAgent(request.ua)
     }
+    // 网页投屏带来的 Referer/Cookie 等：设成默认请求头，HLS 的播放列表与分片都会带上
+    // （User-Agent 已由上面的 ua 统一管，避免同一字段两个来源打架）
+    val extraHeaders = request.headers.filterKeys { !it.equals("User-Agent", ignoreCase = true) }
+    if (extraHeaders.isNotEmpty()) {
+        httpFactory.setDefaultRequestProperties(extraHeaders)
+    }
     val dataSourceFactory = DefaultDataSource.Factory(context, httpFactory)
-    val loadControl = DefaultLoadControl.Builder()
-        .setBackBuffer(BACK_BUFFER_MS.toInt(), true)
-        .setBufferDurationsMs(
-            DefaultLoadControl.DEFAULT_MIN_BUFFER_MS,
-            BUFFER_MAX_MS,
-            BUFFER_FOR_PLAYBACK_MS,
-            BUFFER_FOR_REBUFFER_MS,
-        )
-        .setTargetBufferBytes(BUFFER_BYTES_CAP)
-        .build()
+    // 按堆 + 片源真实码率自适应：低码率转码仍可攒到 75 秒，4K 原盘自动缩短目标与
+    // 后退缓冲，避免字节预算被后退缓冲吃光后"追着进度条缓冲"。TV 无 largeHeap，
+    // 预算会落到 48MB 下限，比原来的 192MB 写死值安全得多。
+    val loadControl = TvAdaptiveLoadControl(
+        byteBudget = TvPlayerMemory.budgetBytes(),
+        maxBufferMs = BUFFER_MAX_MS,
+        playbackMs = BUFFER_FOR_PLAYBACK_MS,
+        rebufferMs = BUFFER_FOR_REBUFFER_MS,
+        backBufferMs = BACK_BUFFER_MS.toInt(),
+    )
     return ExoPlayer.Builder(context)
         .setRenderersFactory(
             DefaultRenderersFactory(context)

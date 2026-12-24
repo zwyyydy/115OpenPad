@@ -304,6 +304,8 @@ internal fun castMimeOf(fileName: String): String {
         "m4a", "aac" -> "audio/mp4"
         "flac" -> "audio/flac"
         "wav" -> "audio/wav"
+        // 网页投屏的 HLS 播放列表：媒体3 只认这个 MIME（与电视端 mimeOfUrl 同一张表）
+        "m3u8" -> "application/x-mpegURL"
         else -> "application/octet-stream"
     }
 }

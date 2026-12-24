@@ -173,14 +173,26 @@ class ScrapeMatchTest {
 
     @Test
     fun `番号形状的连字符保留`() {
-        // 番号的连字符是身份的一部分：拆成 `ABC 123` 在元数据源里搜不到（2026-10-25 用户反馈）
-        assertEquals("ABC-123", ScrapeMatch.cleanQueryTitle("ABC-123 4K"))
-        assertEquals("ABC-123", ScrapeMatch.cleanQueryTitle("ABC-123 1080p"))
-        assertEquals("ABC-123", ScrapeMatch.cleanQueryTitle("ABC-123"))
+        // 番号的连字符是身份的一部分：拆成 `abc 123` 在元数据源里搜不到（用户反馈）
+        assertEquals("abc-123", ScrapeMatch.cleanQueryTitle("abc-123 4K"))
+        assertEquals("abc-123", ScrapeMatch.cleanQueryTitle("abc-123 1080p"))
+        assertEquals("abc-123", ScrapeMatch.cleanQueryTitle("abc-123"))
         // 带画质/字幕后缀的命名：番号主体护住，尾巴照常当分隔符拆（4K 是噪音被丢）
-        assertEquals("ABC-123 C", ScrapeMatch.cleanQueryTitle("ABC-123-4K-C"))
+        assertEquals("abc-123 C", ScrapeMatch.cleanQueryTitle("abc-123-4K-C"))
+        assertEquals("FC2-PPV-1234567", ScrapeMatch.cleanQueryTitle("FC2-PPV-1234567 1080p"))
         // 分隔用途的连字符不受影响：发布组尾巴照旧丢
         assertEquals("Sample Movie 2011", ScrapeMatch.cleanQueryTitle("Sample.Movie.2011-GROUP"))
+    }
+
+    @Test
+    fun `网站广告前缀（域名@）整段删掉`() {
+        // `xxxx.com@1.mp4` 这类广告名：域名@ 连体是真名，检索词里只留真名
+        assertEquals("1", ScrapeMatch.cleanQueryTitle("xxxx.com@1"))
+        assertEquals("abc-123", ScrapeMatch.cleanQueryTitle("xxxx.la@abc-123"))
+        assertEquals("abc-123", ScrapeMatch.cleanQueryTitle("xxx.xyz@abc-123-4K"))
+        // 无点（`ABC@123`）或点后是数字（`Movie.2023@x`）的 @ 不当广告，不能误伤
+        assertEquals("ABC@123@x", ScrapeMatch.cleanQueryTitle("ABC@123@x"))
+        assertEquals("Movie 2023@x", ScrapeMatch.cleanQueryTitle("Movie.2023@x"))
     }
 
     @Test

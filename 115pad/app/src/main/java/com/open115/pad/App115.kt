@@ -7,6 +7,7 @@ import android.os.Bundle
 import com.open115.pad.util.AppLog as Log
 import com.open115.pad.data.AuthApi
 import com.open115.pad.data.AuthInterceptor
+import com.open115.pad.data.BackupProgress
 import com.open115.pad.data.ImageUrlResolver
 import com.open115.pad.data.KeepAliveService
 import com.open115.pad.data.OpenApi
@@ -55,6 +56,8 @@ class App115 : Application() {
         // 先装日志/崩溃采集，再建 AppContainer：启动早期和容器构造里的失败也能落盘
         com.open115.pad.util.AppLog.init(this)
         container = AppContainer(this)
+        // 浏览器脚本（油猴/书签）的本机投屏接口：只绑 127.0.0.1，随进程启动
+        com.open115.pad.cast.ExternalCastServer.start(this, container.castHttpClient)
         registerActivityLifecycleCallbacks(object : ActivityLifecycleCallbacks {
             override fun onActivityStarted(activity: Activity) {
                 if (activity is MainActivity) mainUiStarted++
@@ -70,6 +73,30 @@ class App115 : Application() {
             override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) = Unit
             override fun onActivityDestroyed(activity: Activity) = Unit
         })
+    }
+
+    /**
+     * 系统内存吃紧：先让出图片内存缓存。
+     *
+     * 这份缓存是堆的 40%（见下面 ImageLoader 的配置），海报墙滑得越久越满；而它丢掉的
+     * 代价只是"回列表时重新解码几张图"，播放缓冲/上传分片丢了却救不回来。
+     * 清理点选在**运行中低内存 / 临界**与后台彻底回收：不要一见 BACKGROUND 就清，
+     * 用户切出去再切回来还要重新解码一屏海报。
+     */
+    @Suppress("DEPRECATION") // TRIM_MEMORY_RUNNING_* 在新 SDK 里标了废弃，但仍是低内存的唯一可靠信号
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        when (level) {
+            android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW,
+            android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL,
+            android.content.ComponentCallbacks2.TRIM_MEMORY_COMPLETE,
+            -> com.open115.pad.player.PlayerMemory.trimImageCache(this, "系统内存紧张 level=$level")
+        }
+    }
+
+    override fun onLowMemory() {
+        super.onLowMemory()
+        com.open115.pad.player.PlayerMemory.trimImageCache(this, "系统低内存回调")
     }
 }
 
@@ -130,6 +157,9 @@ class AppContainer(context: Context) {
      */
     val transferScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
+    /** 实验室：115 API 分类访问统计 + 「已达访问上限」现场捕获（设置页可开关） */
+    val apiAccessStats = com.open115.pad.data.ApiAccessStats(context, appPrefs, transferScope)
+
     /** 传输中心的历史记录（本机下载 + 上传） */
     val transferLog = com.open115.pad.data.TransferLog(context)
 
@@ -172,11 +202,18 @@ class AppContainer(context: Context) {
      */
     val castHttpClient: OkHttpClient = OkHttpClient.Builder()
         .addInterceptor { chain ->
-            chain.proceed(
-                chain.request().newBuilder()
-                    .header("User-Agent", com.open115.pad.util.APP_USER_AGENT)
-                    .build()
-            )
+            val req = chain.request()
+            // 网页投屏要带**浏览器自己的 UA**（有的站按 UA 判客户端）：请求里已经显式给了就不覆盖；
+            // 115 投屏那条路（中转回源）会显式带 APP_USER_AGENT，行为不变
+            if (req.header("User-Agent") != null) {
+                chain.proceed(req)
+            } else {
+                chain.proceed(
+                    req.newBuilder()
+                        .header("User-Agent", com.open115.pad.util.APP_USER_AGENT)
+                        .build()
+                )
+            }
         }
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(30, TimeUnit.SECONDS)
@@ -193,6 +230,9 @@ class AppContainer(context: Context) {
     private fun newHttpClient(rateLimited: Boolean): OkHttpClient {
         val builder = OkHttpClient.Builder()
         if (rateLimited) builder.addInterceptor(com.open115.pad.data.RateLimitInterceptor(apiPacer))
+        // 统计挂在限速之后：记的是"真正发出去"的时刻；非限速的扫描 client 也会经过这里，
+        // 但只有 proapi/open 路径会被计入（见 ApiAccessStats.typeOf）。
+        builder.addInterceptor(com.open115.pad.data.ApiAccessStatsInterceptor(apiAccessStats))
         return builder
             .addInterceptor { chain ->
                 chain.proceed(
@@ -208,6 +248,27 @@ class AppContainer(context: Context) {
             .readTimeout(120, TimeUnit.SECONDS) // 二维码状态接口是长轮询
             .build()
     }
+
+    /**
+     * 网页接口（`webapi.115.com`）专用 client。
+     *
+     * **不能复用 [apiOkHttpClient]**：那条链挂的是 Bearer，而网页接口认 cookie、带 Bearer 会
+     * 直接回 990001；反向也一样 —— cookie 不该跟着海报/头像请求发出去。
+     * 限速沿用同一只节拍器（网页接口同样有频控）。
+     */
+    private val webApiClient: OkHttpClient = OkHttpClient.Builder()
+        .addInterceptor(com.open115.pad.data.RateLimitInterceptor(apiPacer))
+        .addInterceptor { chain ->
+            chain.proceed(
+                chain.request().newBuilder()
+                    .header("User-Agent", com.open115.pad.util.APP_USER_AGENT)
+                    .build()
+            )
+        }
+        .addInterceptor(com.open115.pad.data.WebCookieInterceptor(session))
+        .connectTimeout(20, TimeUnit.SECONDS)
+        .readTimeout(60, TimeUnit.SECONDS)
+        .build()
 
     /**
      * 纯第三方的 OkHttpClient（TMDB 搜索 / 海报与缩略图下载）：**绝不挂 115 的鉴权拦截器**。
@@ -238,8 +299,13 @@ class AppContainer(context: Context) {
         .proxySelector(object : java.net.ProxySelector() {
             // 代理只为"出不了国"的第三方站点（TMDB/JS 源抓海外站）服务；
             // 局域网/内网/回环地址（如自建的内网服务）必须直连——走海外代理连不上。
+            // ★ 115 的域名也永远直连（2026-11-20 实锤：手动编辑读 nfo 被推去走海外代理，
+            //   节点不通=「读不到现有 nfo」；国内 CDN 走海外代理既慢又容易被节点规则拦）。
             override fun select(uri: java.net.URI): List<java.net.Proxy> {
                 val host = uri.host.orEmpty()
+                if (host.endsWith("115.com") || host.endsWith("115cdn.net") || host.endsWith("115cdn.com")) {
+                    return listOf(java.net.Proxy.NO_PROXY)
+                }
                 val p = thirdPartyProxy
                 return if (p != null && !isPrivateHost(host)) listOf(p) else listOf(java.net.Proxy.NO_PROXY)
             }
@@ -264,6 +330,31 @@ class AppContainer(context: Context) {
     /** 第三方图片下载（海报字节）用的实例；与 [com.open115.pad.data.media.scrape.MetadataScraper] 共用 */
     val thirdPartyHttpClient: OkHttpClient = newThirdPartyClient()
 
+    /**
+     * 外链播放（别的 App 分享进来的 http(s) 视频地址）专用 client。
+     *
+     * 代理设置与第三方请求**同一份**（设置 → 元数据刮削 → 代理地址）：浏览器里能打开、App 直连超时的站
+     * 配了代理才能播。内网/回环地址仍然直连 —— 走海外代理反而连不上。
+     *
+     * 不复用 [thirdPartyHttpClient]：它有一个**强制改 UA** 的拦截器；这里由播放器统一设 UA。
+     */
+    val playHttpClient: OkHttpClient = OkHttpClient.Builder()
+        .proxySelector(object : java.net.ProxySelector() {
+            override fun select(uri: java.net.URI): List<java.net.Proxy> {
+                val p = thirdPartyProxy
+                return if (p != null && !isPrivateHost(uri.host.orEmpty())) {
+                    listOf(p)
+                } else {
+                    listOf(java.net.Proxy.NO_PROXY)
+                }
+            }
+
+            override fun connectFailed(uri: java.net.URI, sa: java.net.SocketAddress, ioe: java.io.IOException) = Unit
+        })
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(30, TimeUnit.SECONDS)
+        .build()
+
     private fun retrofit(baseUrl: String, client: OkHttpClient = okHttpClient): Retrofit = Retrofit.Builder()
         .baseUrl(baseUrl)
         .client(client)
@@ -276,6 +367,15 @@ class AppContainer(context: Context) {
     /** 115 资源接口：**受限速保护**（文件浏览/搜索、直链解析、各类写操作都走它） */
     val openApi: OpenApi =
         retrofit("https://proapi.115.com/", apiOkHttpClient).create(OpenApi::class.java)
+
+    /**
+     * 网页（cookie）接口：云解压、导出目录树等开放平台没有的能力。
+     * 没连网页会话时调用会得到 990001，这里由 [com.open115.pad.data.WebApi] 统一清会话。
+     */
+    val webApi = com.open115.pad.data.WebApi(webApiClient, session, json)
+
+    /** 网页端扫码登录：只为换 webapi 认的四个 cookie */
+    val webLogin = com.open115.pad.data.WebLogin(okHttpClient, json)
 
     /**
      * 同一套 115 资源接口的**不限速**版本，只给"自己已经管着节流"的后台任务用
@@ -303,6 +403,15 @@ class AppContainer(context: Context) {
         mediaCacheMaxBytes = { mediaCacheMaxBytes },
         mediaCacheEnabled = { mediaCacheEnabled },
         cropStore = posterCropStore,
+    )
+
+    /** 网页能力（云解压 / 导出目录树）：任务在 115 服务端跑，这里只负责提交、轮询、落盘 */
+    val webTools = com.open115.pad.data.WebTools(
+        context = context.applicationContext,
+        webApi = webApi,
+        urls = imageUrlResolver,
+        http = okHttpClient,
+        openApi = openApi,
     )
 
     /**
@@ -334,6 +443,13 @@ class AppContainer(context: Context) {
     /** 批量重命名的持久化任务队列：任务逐条落库，进程被杀后重启能精确续跑 */
     val renameQueue = com.open115.pad.data.RenameQueue(context)
     /**
+     * 批量重命名**规则库**：把一套配置（查找替换/插入/编号…）存下来复用，
+     * 不用每次打开面板重新配一遍。与任务队列分开存 —— 任务是一次执行，规则可以反复套。
+     */
+    val renamePresets = com.open115.pad.data.RenamePresets(context)
+    /** 新入库红点标记的状态存储（设置「新入库红点标记」开关；打开/复制/移动后消点） */
+    val newMarkStore = com.open115.pad.data.NewMarkStore(context, transferScope)
+    /**
      * 队列执行器：一条常驻协程把队列里的任务**顺序**跑完。挂在容器上（而不是面板或
      * ViewModel 里）—— 关面板、切页、切任务页都不该中断它，跟上传一样由 [transferScope] 承载。
      */
@@ -353,6 +469,12 @@ class AppContainer(context: Context) {
 
     /** 弹幕客户端（实验室：弹幕）：对兼容弹弹play 协议的源做匹配与拉取，带 Room 缓存 */
     internal val danmuClient by lazy { com.open115.pad.player.DanmuClient(okHttpClient) }
+
+    /**
+     * 在线搜索字幕的本机 LRU 缓存（5MB，落在 filesDir，系统清 cacheDir 不会带走）。
+     * 没上传云盘的迅雷字幕靠它在再次播放同一视频时自动恢复，不必重新搜索下载。
+     */
+    internal val subtitleCache = com.open115.pad.player.SubtitleCache(File(context.filesDir, "subtitle_cache"))
 
     /**
      * 媒体库缓存设置的两份镜像（设置里改完要立刻生效，不能等重启）。
@@ -379,7 +501,7 @@ class AppContainer(context: Context) {
     )
 
     val mediaScanner = com.open115.pad.data.media.MediaScanner(
-        // ★ 用**不限速**的那一份接口：扫描器自己有按目录数选档的阶梯限速，
+        // ★ 用**不限速**的那份接口：扫描器自己有按目录数选档的阶梯限速，
         //   再叠一层全局间隔就是两套时钟互相顶（见 RateLimitInterceptor）
         bulkOpenApi, okHttpClient, mediaDatabase.mediaDao(), mediaCache,
         // 扫描期顺手把海报字节取到本地：扫完进海报墙/详情页不必再等图
@@ -388,6 +510,10 @@ class AppContainer(context: Context) {
         imageCacheDir = cacheDir,
         // 队列落盘：进程被杀之后重启，没轮到 / 没跑完的扫描接着跑（见 restoreQueue）
         prefs = mediaPrefs,
+        // 目录树扫描（网页 cookie 能力）：开跑时让服务端把库根整棵导出来当比对基准。
+        // 导出失败 / 没会话由扫描器报错终止（不退回增量），这里只管把字节交出去
+        exportTreeBytes = { cid -> webTools.exportTreeBytes(cid).first },
+        videoPreviews = videoPreviews,
     )
 
     /**
@@ -399,6 +525,30 @@ class AppContainer(context: Context) {
     val padSync = com.open115.pad.data.media.PadSync(
         openApi, okHttpClient, mediaDatabase.mediaDao(), mediaScanner, mediaPrefs,
         mediaCache, imageUrlResolver, cacheDir, scope,
+    )
+
+    // ---- 广告垃圾文件规则：标记后，云下载产物与浏览到的老文件自动移入回收站 ----
+
+    /** 规则 / 两个自动清理开关 / 已处理任务（DataStore "garbage"，随 CONFIG 云端备份） */
+    val garbageRules = com.open115.pad.data.GarbageRules(context, scope)
+
+    /** 清扫器：文件页浏览清理与云下载产物清理共用一套匹配与删除逻辑 */
+    val garbageSweeper = com.open115.pad.data.GarbageSweeper(
+        openApi, garbageRules, dirRemovals, opLog,
+        invalidateDirCache = { cid -> dirCache.invalidateDir(cid) },
+        // 删了文件要作废该目录的媒体库扫描状态（115 的目录 upt 不随删除变，不作废会一直跳过重扫）
+        invalidateScanState = { cid -> mediaDatabase.mediaDao().invalidateScanState(cid) },
+    )
+
+    /** 云下载完成后 ≤2 分钟清理产物；规则为空时零请求。启停与 padSync 同一处 */
+    val offlineGarbageWatcher = com.open115.pad.data.OfflineGarbageWatcher(
+        openApi, garbageRules, garbageSweeper, scope,
+    )
+
+    /** 撤销规则：删规则并把这条规则删过的文件从回收站还原 */
+    val garbageRestore = com.open115.pad.data.GarbageRestore(
+        openApi, garbageRules,
+        invalidateDirCache = { cid -> dirCache.invalidateDir(cid) },
     )
 
     // ---- 元数据刮削（TMDB，实验室）：地址与 key 的运行时镜像（设置改完立刻生效） ----
@@ -495,6 +645,7 @@ class AppContainer(context: Context) {
         dao = mediaDatabase.mediaDao(),
         scanner = mediaScanner,
         http = thirdPartyHttpClient,
+        okHttp = okHttpClient,
         source = { scrapeSourceRegistry.currentSource() },
         stillsMax = { mediaPrefs.scrapeStillsMax.first() },
         scope = transferScope,
@@ -661,7 +812,12 @@ class AppContainer(context: Context) {
         combine(inner, backupManager.progress) { base, bp ->
             val extra = bp.takeIf { it.running }?.let {
                 val pct = if (it.percent in 1..99) " ${it.percent}%" else ""
-                "正在备份「${it.kind?.label}」${it.phaseLabel}$pct"
+                val verb = when (it.mode) {
+                    BackupProgress.Mode.Restore -> "正在恢复"
+                    BackupProgress.Mode.Export -> "正在导出"
+                    else -> "正在备份"
+                }
+                "$verb「${it.kind?.label}」${it.phaseLabel}$pct"
             }
             if (extra == null) base else listOfNotNull(base, extra).joinToString(" · ")
         }
@@ -729,6 +885,8 @@ class AppContainer(context: Context) {
             try {
                 authApi.refreshToken(refreshToken)
             } catch (e: Exception) {
+                // 刷新失败此前零痕迹：表现为"被踢回登录页"但根因（断网/代理/DNS）无日志可查
+                Log.w("Session", "token 刷新请求失败", e)
                 null
             }
         }
@@ -737,10 +895,15 @@ class AppContainer(context: Context) {
             coil.ImageLoader.Builder(context)
                 .okHttpClient(okHttpClient)
                 .crossfade(true)
-                // 内存缓存调大：海报墙/作品页一屏几十张竖图，默认 25% 堆内存很快被挤掉，
-                // 快速滑动回看就要重解码 → 露出占位块。给到 40% 让已解码的位图留得住。
+                // 内存缓存 40%（但不超过 160MB）：海报墙一屏几十张竖图，默认 25% 堆内存很快被
+                // 挤掉，快速滑动回看就要重解码 → 露出占位块。
+                // ⚠️ 必须加绝对上限：开了 largeHeap 之后 maxMemory 会变大，纯按比例算会让
+                // 位图缓存涨到几百 MB，把 4K 播放要的余量反吃掉（见 PlayerMemory 的预算）。
                 .memoryCache {
-                    coil.memory.MemoryCache.Builder(context).maxSizePercent(0.40).build()
+                    val cap = (Runtime.getRuntime().maxMemory() * 0.40)
+                        .toLong()
+                        .coerceAtMost(160L * 1024 * 1024)
+                    coil.memory.MemoryCache.Builder(context).maxSizeBytes(cap.toInt()).build()
                 }
                 .build()
         )
@@ -759,6 +922,9 @@ class AppContainer(context: Context) {
                 if (!it) {
                     dirCache.clear()
                     mediaCache.clear()
+                    // 进程内那张"pickCode → 本地路径"的表也要作废：不清的话换账号后
+                    // 界面还会拿着上一账号解析出来的路径去显示（同 id 可能同图）
+                    imageUrlResolver.invalidateResolvedPaths()
                     withContext(Dispatchers.IO) {
                         coil.Coil.imageLoader(context).diskCache?.clear()
                         ImageUrlResolver.clearHugeCache(cacheDir)
@@ -770,6 +936,27 @@ class AppContainer(context: Context) {
                         coil.Coil.imageLoader(context).memoryCache?.clear()
                     }
                 }
+            }
+        }
+
+        // 媒体库删光后的残留清理：库表为空时，海报/简介缓存、观影历史、扫描状态都已无主。
+        // 旧版本删库、系列/分集漏网会留下查不到引用方的孤儿，启动时兜底清一次（有库时不动）。
+        scope.launch(Dispatchers.IO) {
+            runCatching {
+                if (com.open115.pad.data.media.MediaResidue.clearIfNoLibraries(
+                        mediaDatabase.mediaDao(),
+                        mediaCache,
+                        imageUrlResolver,
+                        cacheDir,
+                    )
+                ) {
+                    com.open115.pad.util.AppLog.i(
+                        "MediaResidue",
+                        "启动清理：媒体库为空，已清掉海报/简介缓存、观影历史与扫描残留",
+                    )
+                }
+            }.onFailure {
+                com.open115.pad.util.AppLog.w("MediaResidue", "启动清理失败（下次启动再试）", it)
             }
         }
 
@@ -864,6 +1051,8 @@ class AppContainer(context: Context) {
                     renameWorker.start(transferScope)
                     // 流水线同步：轮询服务器写在 115 里的信号文件（幂等，重复发 true 不会起第二个循环）
                     padSync.start()
+                    // 云下载产物里的广告垃圾：每 2 分钟检查一次（规则为空时零请求）
+                    offlineGarbageWatcher.start()
                     // 云端备份的定时检查：先避让 30 秒（不与扫描/登录抢带宽），之后每小时复查一次。
                     // 每类只查自己的开关与间隔，到点才真的打包上传（见 BackupManager.autoBackupIfDue）。
                     autoBackupJob = scope.launch {
@@ -879,6 +1068,7 @@ class AppContainer(context: Context) {
                 } else {
                     renameWorker.stop()
                     padSync.stop()
+                    offlineGarbageWatcher.stop()
                     // 查重也在列目录：登出后 token 没了，继续跑只会一路失败、白耗频控额度
                     duplicateFinder.stop()
                     versionFinder.stop()

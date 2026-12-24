@@ -37,7 +37,10 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.geometry.isSpecified
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
@@ -47,9 +50,11 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.media3.common.Player
+import com.open115.pad.data.DoubleTapAction
 import com.open115.pad.util.Format
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -58,18 +63,18 @@ import kotlin.math.abs
 import kotlin.math.roundToInt
 import kotlin.math.sign
 
-/** 双击动作：快进 / 快退（左右侧可独立配置） */
-enum class SeekAction { SEEK_FORWARD, SEEK_REWIND }
-
 /**
- * 双击配置：左右区域动作与步长独立可配；中间固定为播放/暂停。
+ * 双击配置：左 / 中 / 右三个区域的动作与步长都可配（设置页「播放器 → 手势」）。
+ * 默认沿用老行为：左快退、中播放暂停、右快进；步长共用设置里的"双击快进/快退"秒数。
  * leftRatio/rightRatio：左右区域判定边界（占容器宽比例），默认前 1/3 与后 1/3。
  */
 data class DoubleTapConfig(
-    val leftAction: SeekAction = SeekAction.SEEK_REWIND,
-    val rightAction: SeekAction = SeekAction.SEEK_FORWARD,
+    val leftAction: DoubleTapAction = DoubleTapAction.REWIND,
+    val middleAction: DoubleTapAction = DoubleTapAction.PLAY_PAUSE,
+    val rightAction: DoubleTapAction = DoubleTapAction.FORWARD,
     val leftSeconds: Int = 10,
-    val rightSeconds: Int = 15,
+    val middleSeconds: Int = 10,
+    val rightSeconds: Int = 10,
     val leftRatio: Float = 1f / 3f,
     val rightRatio: Float = 2f / 3f,
 )
@@ -93,7 +98,7 @@ private const val SINGLE_TAP_SUPPRESS_MS = 700L
 private const val SPEED_DRAG_PX = 400f
 
 /**
- * 双击三区动作：左区快退 / 右区快进 / 中间播放暂停（左右的动作与步长由 [config] 决定）。
+ * 双击三区动作：左 / 中 / 右各按 [config] 执行（默认左快退、中播放暂停、右快进）。
  *
  * 普通手势层与 VR 手势层**共用这一份实现**。VR 里横拖是转视角、捏合是调视场角，
  * 只有"轻点两下"这种零位移操作能安全复用；而两种模式下的双击行为必须完全一致，
@@ -101,7 +106,7 @@ private const val SPEED_DRAG_PX = 400f
  *
  * @param xRatio 双击点的横向比例（0~1）。各手势层用自己 `PointerInputScope` 的宽度算好传进来，
  *               这一层不必关心视图尺寸。
- * @param onFx 水波纹反馈（side -1 左 / 1 右 + 步长文案）；中间区是播放/暂停，不触发
+ * @param onFx 水波纹反馈（side -1 左 / 1 右 / 0 中 + 步长文案）；播放/暂停与无操作不触发
  */
 internal fun applyDoubleTapZone(
     player: Player,
@@ -109,24 +114,40 @@ internal fun applyDoubleTapZone(
     xRatio: Float,
     onFx: (Int, String) -> Unit,
 ) {
-    fun seekZone(side: Int, action: SeekAction, seconds: Int) {
+    val action: DoubleTapAction
+    val seconds: Int
+    val side: Int
+    when {
+        xRatio <= config.leftRatio -> {
+            action = config.leftAction; seconds = config.leftSeconds; side = -1
+        }
+        xRatio >= config.rightRatio -> {
+            action = config.rightAction; seconds = config.rightSeconds; side = 1
+        }
+        else -> {
+            action = config.middleAction; seconds = config.middleSeconds; side = 0
+        }
+    }
+    fun seek(dir: Int) {
+        // 无索引的分段 MP4：ExoPlayer 会把 seek 夹回 0（见 PlayerActivity.notifySeekUnsupported），
+        // 这时别出「+10s」的水波纹给假反馈，干脆什么都不做。
+        if (!player.isCurrentMediaItemSeekable) return
         val dur = player.duration
-        val target = when (action) {
-            SeekAction.SEEK_REWIND ->
-                (player.currentPosition - seconds * 1000L).coerceAtLeast(0L)
-
+        val target = if (dir < 0) {
+            (player.currentPosition - seconds * 1000L).coerceAtLeast(0L)
+        } else {
             // 时长还没解析出来（dur<=0）时不做上界夹逼，否则"快进"会被夹到 0 直接跳回片头
-            SeekAction.SEEK_FORWARD ->
-                (player.currentPosition + seconds * 1000L)
-                    .coerceAtMost(if (dur > 0) dur else Long.MAX_VALUE)
+            (player.currentPosition + seconds * 1000L)
+                .coerceAtMost(if (dur > 0) dur else Long.MAX_VALUE)
         }
         player.seekTo(target)
-        onFx(side, (if (action == SeekAction.SEEK_REWIND) "-" else "+") + "${seconds}s")
+        onFx(side, (if (dir < 0) "-" else "+") + "${seconds}s")
     }
-    when {
-        xRatio <= config.leftRatio -> seekZone(-1, config.leftAction, config.leftSeconds)
-        xRatio >= config.rightRatio -> seekZone(1, config.rightAction, config.rightSeconds)
-        else -> if (player.isPlaying) player.pause() else player.play()
+    when (action) {
+        DoubleTapAction.REWIND -> seek(-1)
+        DoubleTapAction.FORWARD -> seek(1)
+        DoubleTapAction.PLAY_PAUSE -> if (player.isPlaying) player.pause() else player.play()
+        DoubleTapAction.NONE -> Unit
     }
 }
 
@@ -531,25 +552,36 @@ internal fun GestureHudSide(
     ) {
         Icon(icon, contentDescription = null, tint = Color.White)
         Spacer(Modifier.height(8.dp))
+        // 进度填充画在 drawBehind 里（轨道定尺寸，逐帧只重绘不重新测量布局）——
+        // 早先是内层 Box 用 height(barHeight * progress) 逐帧改布局，拖动时每帧一次
+        // measure/layout，叠着视频渲染就读成抖动（与 AppSegmented 的滑条同一坑）。
         Box(
             Modifier
                 .width(5.dp)
                 .height(barHeight)
-                .background(Color.White.copy(alpha = 0.3f), RoundedCornerShape(3.dp)),
-            contentAlignment = Alignment.BottomCenter,
-        ) {
-            Box(
-                Modifier
-                    .width(5.dp)
-                    .height(barHeight * progress.coerceIn(0f, 1f))
-                    .background(Color.White, RoundedCornerShape(3.dp)),
-            )
-        }
+                .background(Color.White.copy(alpha = 0.3f), RoundedCornerShape(3.dp))
+                .drawBehind {
+                    val h = size.height * progress.coerceIn(0f, 1f)
+                    if (h > 0.5f) {
+                        drawRoundRect(
+                            color = Color.White,
+                            topLeft = Offset(0f, size.height - h),
+                            size = Size(size.width, h),
+                            cornerRadius = CornerRadius(3.dp.toPx()),
+                        )
+                    }
+                },
+        )
         Spacer(Modifier.height(8.dp))
         Text(
             label,
             color = Color.White,
             style = MaterialTheme.typography.labelMedium,
+            // ★ 定宽：文字宽度随百分比的位数变（5%→15%→100%），而 Column 以最宽子项
+            //   定宽、右缘又钉在屏幕边 —— 轨道/图标每过一档就被居中重排着左右挪几像素
+            //   （用户报的"小幅左右抖动"）。列宽钉死后文字只在框内变化，轨道不再动。
+            modifier = Modifier.width(68.dp),
+            textAlign = TextAlign.Center,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
@@ -566,7 +598,14 @@ internal fun DoubleTapFxOverlay(fx: DoubleTapFx, modifier: Modifier) {
     Box(modifier.fillMaxSize()) {
         Box(
             Modifier
-                .align(if (fx.side < 0) Alignment.CenterStart else Alignment.CenterEnd)
+                .align(
+                    when {
+                        fx.side < 0 -> Alignment.CenterStart
+                        fx.side > 0 -> Alignment.CenterEnd
+                        // 中区（side = 0）也需要能看到快退/快进反馈：居中显示
+                        else -> Alignment.Center
+                    },
+                )
                 .padding(horizontal = 48.dp)
                 .size(120.dp)
                 .graphicsLayer { alpha = alphaAnim.value }

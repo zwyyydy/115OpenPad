@@ -2,9 +2,14 @@ package com.open115.pad.data.media
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import kotlinx.serialization.decodeFromString
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 
 /**
  * 侧挂素材：剧照（`extrafanart/`）与演员头像（`.actors/`）。
@@ -113,6 +118,33 @@ class SideArtTest {
         assertTrue(isSideArtDirName("x-ExtraFanart"))
     }
 
+    // ---------------- 侧挂素材目录缓存 ----------------
+
+    @Test
+    fun `侧挂素材缓存key_随目录版本与类型变化_无版本信息时不缓存`() {
+        val base = sideArtCacheKey("fanart", "cid1", upt = 10, uet = 20)
+        assertNotNull(base)
+        assertEquals(base, sideArtCacheKey("fanart", "cid1", upt = 10, uet = 20))
+        // 内容增删顶 upt、改名顶 uet；任一个变了都必须重新列目录
+        assertNotEquals(base, sideArtCacheKey("fanart", "cid1", upt = 11, uet = 20))
+        assertNotEquals(base, sideArtCacheKey("fanart", "cid1", upt = 10, uet = 21))
+        assertNotEquals(base, sideArtCacheKey("actors", "cid1", upt = 10, uet = 20))
+        assertNotEquals(base, sideArtCacheKey("fanart", "cid2", upt = 10, uet = 20))
+        assertNull(sideArtCacheKey("fanart", "", upt = 10, uet = 20))
+        assertNull(sideArtCacheKey("fanart", "cid1", upt = 0, uet = 0))
+    }
+
+    @Test
+    fun `侧挂素材文件清单可序列化回读`() {
+        val files = listOf(
+            FileRef(name = "fanart1.jpg", pickCode = "pc1", sizeBytes = 123, upt = 456, fid = "fid1"),
+            FileRef(name = "fanart2.jpg", pickCode = "pc2", sizeBytes = 789, upt = 457, fid = "fid2"),
+        )
+        val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
+        val raw = json.encodeToString(files)
+        assertEquals(files, json.decodeFromString<List<FileRef>>(raw))
+    }
+
     // ---------------- 屏蔽的附加内容目录 ----------------
 
     @Test
@@ -138,7 +170,8 @@ class SideArtTest {
         assertTrue(isIgnoredDirName("behind the scenes(1)"))
         assertTrue(isIgnoredDirName("extrafanart（1）"))
         assertTrue(isIgnoredDirName(".actors (2)"))
-        assertFalse(isIgnoredDirName("ABC-123 某演员(1)"))
+        assertFalse(isIgnoredDirName("abc-123 某演员(1)"))
+        assertFalse(isIgnoredDirName("abc-123 示例演员(1)"))
     }
 
     // ---------------- 分 CD 的资源合成一条 ----------------
@@ -416,6 +449,34 @@ class WorksFilterTest {
         val f = facetsOf(dup) { CardFacets(tags = setOf("动作", "4K")) }
         assertEquals(listOf("4K"), f.kinds.filter { it != "动作" })
         assertEquals(1, f.kinds.count { it == "动作" })
+    }
+
+    @Test
+    fun `或模式_任一维度命中即可`() {
+        // 2024 → a、c；演员乙 → a、b。或起来是 a、b、c
+        assertEquals(
+            listOf("a", "b", "c"),
+            run(WorksFilter(years = setOf(2024), actors = setOf("乙"), mode = FilterMode.OR)),
+        )
+        // 只勾一个维度时三种模式结果相同（同维度内本来就恒为"或"）
+        assertEquals(
+            listOf("a", "b", "d"),
+            run(WorksFilter(kinds = setOf("4K", "示例标签"), mode = FilterMode.OR)),
+        )
+    }
+
+    @Test
+    fun `非模式_排除所有选中的条件`() {
+        // 既不是 2024，也不含动作：只剩 d
+        assertEquals(
+            listOf("d"),
+            run(WorksFilter(years = setOf(2024), kinds = setOf("动作"), mode = FilterMode.NOT)),
+        )
+        // 单维度"非 2024"：b 是 2023、d 无年份，都保留
+        assertEquals(
+            listOf("b", "d"),
+            run(WorksFilter(years = setOf(2024), mode = FilterMode.NOT)),
+        )
     }
 
     @Test

@@ -77,27 +77,41 @@ data class FrameComparison(
 )
 
 /** Bitmap → 9x8 灰度（先缩到 9x8 再读像素；`filter=true` 让缩放变成均值，抗噪） */
-internal fun grayOf(bmp: Bitmap): IntArray {
-    val small = if (bmp.width == HASH_W && bmp.height == HASH_H) {
+internal fun grayOf(bmp: Bitmap): IntArray = grayOfSize(bmp, HASH_W, HASH_H)
+
+/** Bitmap → 任意 w×h 灰度（预览条选帧的亮度统计用 32×18；缩放同样取均值，抗噪） */
+internal fun grayOfSize(bmp: Bitmap, w: Int, h: Int): IntArray {
+    val small = if (bmp.width == w && bmp.height == h) {
         bmp
     } else {
-        Bitmap.createScaledBitmap(bmp, HASH_W, HASH_H, true)
+        Bitmap.createScaledBitmap(bmp, w, h, true)
     }
-    val out = IntArray(HASH_W * HASH_H)
-    for (y in 0 until HASH_H) {
-        for (x in 0 until HASH_W) {
+    val out = IntArray(w * h)
+    for (y in 0 until h) {
+        for (x in 0 until w) {
             val p = small.getPixel(x, y)
             // 亮度用整数近似（0.299R + 0.587G + 0.114B），避免浮点
-            out[y * HASH_W + x] = (299 * ((p shr 16) and 0xFF) + 587 * ((p shr 8) and 0xFF) + 114 * (p and 0xFF)) / 1000
+            out[y * w + x] = (299 * ((p shr 16) and 0xFF) + 587 * ((p shr 8) and 0xFF) + 114 * (p and 0xFF)) / 1000
         }
     }
     if (small !== bmp) small.recycle()
     return out
 }
 
-/** JPEG 字节 → dHash；解不出来返回 null */
+/**
+ * JPEG 字节 → dHash；解不出来返回 null。
+ *
+ * 解码前先按 inSampleSize 把两边都压到 ~128px 以下再交给 [grayOf] 缩到 9x8：
+ * dHash 最终只取 9x8，全尺寸解码（1080p 一帧 ≈8MB 位图）纯属浪费——
+ * 「画面比对」对每个候选要连续抓 N 帧，峰值内存 N×8MB。两条候选走同一降采样路径，哈希可比性不变。
+ */
 internal fun dHashOfJpeg(bytes: ByteArray): Long? = runCatching {
-    val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return null
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+    var sample = 1
+    while (bounds.outWidth / (sample * 2) >= 128 && bounds.outHeight / (sample * 2) >= 128) sample *= 2
+    val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+    val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts) ?: return null
     try {
         dHashOf(grayOf(bmp))
     } finally {

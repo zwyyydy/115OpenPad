@@ -53,6 +53,16 @@ object PinyinText {
         query.lowercase().filter { it.isLetterOrDigit() }
 
     /**
+     * 番号形关键词：归一化后含数字（`080` / `mide080` / `ipx536`），且无 GLOB 元字符
+     * （searchAll 的番号形命中拿关键词拼 GLOB 模式，`* ? [ ]` 会破坏模式）。
+     * 普通中文词/纯英文词不算番号形，走普通子串命中。
+     */
+    fun isCodeLike(query: String): Boolean {
+        val n = normalizeQuery(query)
+        return n.isNotEmpty() && n.any { it.isDigit() } && query.none { it in "*?[]" }
+    }
+
+    /**
      * 老库升级到 v21 后 `titlePinyin` 全是空串：启动时在 IO 线程分批补齐。
      * 每批在同一个事务里写完（见 MediaDao.setMoviePinyinBatch），大库升级时不会把
      * 升级后的第一次搜索拖住。
