@@ -17,8 +17,8 @@ android {
         minSdk = 26
         targetSdk = 35
         // 这里的版本号 = 本次要发布的版本（发版提交在 release 线上做，见 tools/release_notes）
-        versionCode = 10
-        versionName = "0.9.0"
+        versionCode = 11
+        versionName = "0.9.1"
         // 32 位 ABI（armeabi-v7a/x86）全链砍掉：splits 只出 64 位拆分包，
         // 这里管 universal——include 列表不约束 universal，没这行它照样四套全带。
         ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
@@ -46,7 +46,7 @@ android {
             )
             signingConfig = signingConfigs.getByName("debug")
         }
-        // 从源码直接装的 debug 包在「关于」里带 -dev 后缀（0.9.0-dev）：master 的版本号只在
+        // 从源码直接装的 debug 包在「关于」里带 -dev 后缀（0.9.1-dev）：master 的版本号只在
         // 发版时前进，不加后缀的话"开发版"和"已发布的同名版本"在界面上完全分不出来，
         // 装机后看着像"没更新"。发布用的包在 release 线上构建、不受这里影响。
         debug {

@@ -1049,6 +1049,25 @@ private fun PlayerHeroPlaceholder(
     }
 }
 
+/**
+ * 播放列表条目的 LazyList 稳定 key（从 [PlayerScreen] 抽成独立顶层函数，兼作单测入口）：
+ * 身份取 `fid ?: pc`，同一身份多次出现时按出现序补 `#2`/`#3` 消歧。
+ *
+ * 注：0.9.0 发布包里这段内联在巨型 [PlayerScreen] 内触发了 D8 高位寄存器压缩 bug
+ * （`const v286, 1` 被错误压成 `const/16 v30, 1`，引发 VerifyError 进播放即崩），
+ * 抽离独立函数既缩小主方法字节码，也彻底脱离该方法的高寄存器分配区。
+ */
+internal fun playlistQueueKeys(queue: List<PlaylistEntry>): List<String> {
+    val seen = HashMap<String, Int>()
+    return List(queue.size) { i ->
+        val entry = queue[i]
+        val base = entry.fid ?: entry.pc
+        val n = (seen[base] ?: 0) + 1
+        seen[base] = n
+        if (n == 1) base else "$base#$n"
+    }
+}
+
 @Composable
 fun PlayerScreen(
     container: AppContainer,
@@ -1118,14 +1137,7 @@ fun PlayerScreen(
      * 身份用 fid ?: pc；跨库同片进同一队列时两条 pc 会相同（LazyList 重复 key 直接抛异常）
      * → 按出现序补 #2/#3 消歧。队列只会整表替换/删除条目、不会原地改内容，随 playQueue 重算即可。
      */
-    val queueKeys = remember(playQueue) {
-        val seen = HashMap<String, Int>()
-        List(playQueue.size) { i ->
-            val base = playQueue[i].fid ?: playQueue[i].pc
-            val n = seen.merge(base, 1, Int::plus)!!
-            if (n == 1) base else "$base#$n"
-        }
-    }
+    val queueKeys = remember(playQueue) { playlistQueueKeys(playQueue) }
     /**
      * 起播位置覆盖值（在下一次重新加载媒体时生效）：
      * - null → 沿用该视频自己的观看记录（首次从文件页进入时行为不变）
